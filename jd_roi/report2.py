@@ -25,7 +25,8 @@ SPIKE_SVG = (
 )
 
 _NAV_ITEMS = [("/", "控制台"),
-              ("分析报表", [("/report", "区间报表"), ("/vs", "史上最强vs现代最强")]),
+              ("分析报表", [("/report", "区间报表"), ("/vs", "史上最强vs现代最强"),
+                            ("/gmv-spend", "成交额与花费")]),
               ("/ai", "AI 分析台"),
               ("广告情况", [("/paycomm", "CPS花费"), ("/paycomm/spend", "京准通花费"),
                            ("/cashflow", "广告费流水"),
@@ -983,7 +984,8 @@ def _sku_chart_bar(cid, d) -> str:
       <option value="15">前 15</option><option value="30">前 30</option>
       <option value="50">前 50</option><option value="0">全部</option>
     </select></label>
-  <input type="text" class="srch" placeholder="🔍 搜商品名 / SKU（「；」任一命中）"
+  <input type="text" class="srch" placeholder="🔍 搜商品名 / SKU…"
+         title="多词筛选：「；」任一命中，「：」同时命中"
          oninput="skuChartSearch(this)">
   <span class="mini srchcount"></span>
 </div>"""
@@ -1379,7 +1381,7 @@ def page_sku(d) -> str:
   </p>
   <div class="toolbar" id="skuChips">{chips}<span style="width:14px"></span>{achips}
     <span style="width:10px"></span>
-    <input type="text" class="srch" placeholder="🔍 筛选 商品 / SKU / 账号…（「；」任一命中，「：」同时命中）" oninput="applySearch(this)">
+    <input type="text" class="srch" placeholder="🔍 筛选 商品 / SKU / 账号…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="applySearch(this)">
     <span class="mini srchcount"></span>
     <span class="mini" style="margin-left:8px">点表头排序 · 悬停商品名看分店成交 · 悬停 ROI / 到手结算价看「前台口径 vs 到手口径」换算</span>
   </div>
@@ -1583,7 +1585,7 @@ def page_plan(d) -> str:
   </p>
   <div class="toolbar" id="planChips">{achips}
     <span style="width:10px"></span>
-    <input type="text" class="srch" placeholder="🔍 筛选 计划 / 账号 / 类型…（「；」任一命中，「：」同时命中）" oninput="applySearch(this)">
+    <input type="text" class="srch" placeholder="🔍 筛选 计划 / 账号 / 类型…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="applySearch(this)">
     <span class="mini srchcount"></span>
     <span class="mini" style="margin-left:8px">悬停档位看具体建议</span>
   </div>
