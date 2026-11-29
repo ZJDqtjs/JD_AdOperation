@@ -4,3 +4,4 @@ fastapi==0.142.2
 uvicorn[standard]==0.54.0
 apscheduler==3.11.3
 httpx==0.28.1
+msoffcrypto-tool==5.4.2
