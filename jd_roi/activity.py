@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -267,6 +268,8 @@ def fetch_perf_day(page, day: str) -> dict:
 # 按它汇总才能拿到「这个活动自己的订单/GMV/佣金」，这是活动视图的数据来源。
 ORDER_URL = "https://atoms-api.jd.com/union/pop/report/detail/orders?requestFrom=0"
 ORDER_PAGE = "https://jzt.jd.com/jtk/#/order-detail"
+# 订单明细缓存口径版本：v3 起 GMV 取计佣成交额 cosPrice、按 (orderId, skuId) 去重、保留全部 isValid=1 有效单（与 CPS 数据看板同口径）
+ORDER_SCHEMA = 3
 # CPS 花费（数据看板 → 付款佣金）按「订单完成时间」统计；订单明细用完成日筛选后，
 # 逐单 totalCosFee = 佣金 + 团长服务费 + 京东平台技术服务费，与 payCommAmount 完全一致。
 CPS_BASIS = "finishTime"
@@ -305,13 +308,15 @@ def fetch_order_day(page, day: str, max_pages: int = 30) -> dict:
                 time.sleep((3, 8, 18)[retry])
                 retry += 1
                 continue
+            if total == 0 and page_no == 1:
+                complete = True
             break
         retry = 0
         for r in batch:
-            oid = r.get("orderId")
-            if oid in seen:
+            k = (r.get("orderId"), r.get("skuId"))
+            if k in seen:
                 continue
-            seen.add(oid)
+            seen.add(k)
             rows.append(r)
         if total and len(rows) >= total:
             complete = True
@@ -320,7 +325,7 @@ def fetch_order_day(page, day: str, max_pages: int = 30) -> dict:
             complete = True
             break
         page_no += 1
-        time.sleep(0.8)
+        time.sleep(random.uniform(0.8, 1.5))
     acts: dict = {}
     for r in rows:
         try:
@@ -330,29 +335,42 @@ def fetch_order_day(page, day: str, max_pages: int = 30) -> dict:
             if aid == "0":
                 continue
             sid = str(r.get("skuId") or "")
-            gmv = float(r.get("skuPrice") or 0)
+            qty = int(r.get("skuCount") or 0)
             cosfee = float(r.get("cosFee") or 0)
             cpfee = float(r.get("cpFee") or 0)
-            qty = int(r.get("skuCount") or 0)
+            pfee = float(r.get("platformServiceFee") or 0)
+            if r.get("cosPrice") is not None:
+                gmv = float(r.get("cosPrice") or 0)
+            else:
+                gmv = float(r.get("skuPrice") or 0) * max(qty, 1)
         except (TypeError, ValueError):
             continue
         name = str(r.get("cpActName") or r.get("actName") or r.get("planName") or aid)
         e = acts.setdefault(aid, {"actName": name, "orders": 0, "qty": 0, "gmv": 0.0,
-                                  "cosFee": 0.0, "cpFee": 0.0, "skus": {}})
+                                  "cosFee": 0.0, "cpFee": 0.0, "platformFee": 0.0, "skus": {}})
         e["orders"] += 1
         e["qty"] += qty
         e["gmv"] += gmv
         e["cosFee"] += cosfee
         e["cpFee"] += cpfee
+        e["platformFee"] += pfee
         sk = e["skus"].setdefault(sid, {"name": str(r.get("skuName") or sid), "orders": 0,
-                                        "qty": 0, "gmv": 0.0, "cosFee": 0.0, "cpFee": 0.0})
+                                        "qty": 0, "gmv": 0.0, "cosFee": 0.0, "cpFee": 0.0,
+                                        "platformFee": 0.0})
         sk["orders"] += 1
         sk["qty"] += qty
         sk["gmv"] += gmv
         sk["cosFee"] += cosfee
         sk["cpFee"] += cpfee
-    return {"date": day, "fetchedAt": settings.now_iso(), "total": len(rows),
-            "expected": total or None, "complete": complete, "acts": acts}
+        sk["platformFee"] += pfee
+    for a in acts.values():
+        for k in ("gmv", "cosFee", "cpFee", "platformFee"):
+            a[k] = round(float(a[k]), 2)
+        for sk in a["skus"].values():
+            for k in ("gmv", "cosFee", "cpFee", "platformFee"):
+                sk[k] = round(float(sk[k]), 2)
+    return {"date": day, "schema": ORDER_SCHEMA, "fetchedAt": settings.now_iso(),
+            "total": len(rows), "expected": total or None, "complete": complete, "acts": acts}
 
 
 # ---------------------------------------------------------------- CPS 按天（完成日）
@@ -785,6 +803,8 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                             if not p.exists():
                                 return True
                             cached = _read(p, {}) or {}
+                            if int(cached.get("schema") or 1) < ORDER_SCHEMA:
+                                return True
                             # 只补「抓了一半」的天；0 行天可能是真的没单，不用每晚重试
                             return not cached.get("complete") and int(cached.get("total") or 0) > 0
 
