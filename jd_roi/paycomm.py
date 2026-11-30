@@ -80,13 +80,19 @@ UNATTR_IDS = {"shop": -9101, "kw": -9102, "swa": -9103, "other": -9104}
 
 _JS_FETCH = """
 async ({url, payload}) => {
-  const r = await fetch(url, {method:'POST', credentials:'include',
-    headers:{'Content-Type':'application/json',
-             'accept':'application/json, text/plain, */*',
-             'referer':'https://jzt.jd.com/jtk/',
-             'language':'zh_CN','siteid':'0','loginmode':'0'},
-    body: JSON.stringify(payload)});
-  return {status: r.status, text: await r.text()};
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(url, {method:'POST', credentials:'include', signal: ctl.signal,
+      headers:{'Content-Type':'application/json',
+               'accept':'application/json, text/plain, */*',
+               'referer':'https://jzt.jd.com/jtk/',
+               'language':'zh_CN','siteid':'0','loginmode':'0'},
+      body: JSON.stringify(payload)});
+    return {status: r.status, text: await r.text()};
+  } finally {
+    clearTimeout(timer);
+  }
 }
 """
 
@@ -171,13 +177,19 @@ MSA_MAX_BUSINESS = 600000013
 
 _JS_REPORT = """
 async ({url, payload}) => {
-  const r = await fetch(url, {method:'POST', credentials:'include',
-    headers:{'Content-Type':'application/json',
-             'accept':'application/json, text/plain, */*',
-             'referer':'https://jzt.jd.com/report/index.html/',
-             'language':'zh_CN','siteid':'0','loginmode':'0'},
-    body: JSON.stringify(payload)});
-  return {status: r.status, text: await r.text()};
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(url, {method:'POST', credentials:'include', signal: ctl.signal,
+      headers:{'Content-Type':'application/json',
+               'accept':'application/json, text/plain, */*',
+               'referer':'https://jzt.jd.com/report/index.html/',
+               'language':'zh_CN','siteid':'0','loginmode':'0'},
+      body: JSON.stringify(payload)});
+    return {status: r.status, text: await r.text()};
+  } finally {
+    clearTimeout(timer);
+  }
 }
 """
 
@@ -202,25 +214,37 @@ def _post_report(page, url: str, payload: dict, retries: int = 2) -> dict:
 
 _JS_SWA = """
 async ({url, payload}) => {
-  const r = await fetch(url, {method:'POST', credentials:'include',
-    headers:{'Content-Type':'application/json',
-             'accept':'application/json, text/plain, */*',
-             'referer':'https://jzt.jd.com/swa/index.html/',
-             'language':'zh_CN','siteid':'0','loginmode':'0'},
-    body: JSON.stringify(payload)});
-  return {status: r.status, text: await r.text()};
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(url, {method:'POST', credentials:'include', signal: ctl.signal,
+      headers:{'Content-Type':'application/json',
+               'accept':'application/json, text/plain, */*',
+               'referer':'https://jzt.jd.com/swa/index.html/',
+               'language':'zh_CN','siteid':'0','loginmode':'0'},
+      body: JSON.stringify(payload)});
+    return {status: r.status, text: await r.text()};
+  } finally {
+    clearTimeout(timer);
+  }
 }
 """
 
 _JS_ATOMS = """
 async ({url, payload}) => {
-  const r = await fetch(url, {method:'POST', credentials:'include',
-    headers:{'Content-Type':'application/json',
-             'accept':'application/json, text/plain, */*',
-             'referer':'https://jzt.jd.com/msa/',
-             'language':'zh_CN','siteid':'0','loginmode':'0'},
-    body: JSON.stringify(payload)});
-  return {status: r.status, text: await r.text()};
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(url, {method:'POST', credentials:'include', signal: ctl.signal,
+      headers:{'Content-Type':'application/json',
+               'accept':'application/json, text/plain, */*',
+               'referer':'https://jzt.jd.com/msa/',
+               'language':'zh_CN','siteid':'0','loginmode':'0'},
+      body: JSON.stringify(payload)});
+    return {status: r.status, text: await r.text()};
+  } finally {
+    clearTimeout(timer);
+  }
 }
 """
 
@@ -852,7 +876,8 @@ def allocate(jst_rows: list[dict], creative_rows: list[dict], msa_plans: list[di
             "unattrRows": unattr_rows, "hints": {k: v for k, v in hints.items() if v}}
 
 
-def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> dict:
+def fetch_spend(page, start: str, end: str, account_id: int | None = None,
+                on_progress=None) -> dict:
     """按 SKU 抓京准通花费：快车（智能投放/关键词/全站智能推广）+ 全站营销。
 
     四路数据源：
@@ -869,10 +894,19 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     from .scrape_jst_report import fetch as jst_fetch
     from .scrape_jzt import fetch_campaigns
 
+    def say(msg: str) -> None:
+        """每跑完一路报一次进度：接口挂死时页面至少能看到卡在哪一路。"""
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
     if not account_id:
         account_id = int(settings.get_account(None).get("account_id") or 0)
 
     # 快车计划列表：当前页面就在 msa 快车，直接取（spuId 映射）
+    say("读取快车计划列表…")
     camps = fetch_campaigns(page, start, end)
     # 全站智能推广计划涉及的 SPU：要去查「SPU 下生效 SKU」（黑名单除外）
     shop_spus: list[int] = []
@@ -895,6 +929,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     # 不能因为一个报表没权限就把整次查询打挂（例：蛇吞象蔬菜只投全站智能推广，报表中心不可用）
     src_errors: dict[str, str] = {}
     jst: dict = {"rows": []}
+    say("读取智能投放商品报表…")
     try:
         jst = jst_fetch(page, "sku", start, end)
     except Exception as exc:  # noqa: BLE001
@@ -902,6 +937,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     _sleep(DELAY_PAGE)
 
     creatives: list[dict] = []
+    say("读取关键词创意报表…")
     try:
         creatives = fetch_creative_rows(page, start, end, account_id)
     except Exception as exc:  # noqa: BLE001
@@ -909,6 +945,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     _sleep(DELAY_PAGE)
 
     plans: list[dict] = []
+    say("读取快车计划级花费报表…")
     try:
         plans = fetch_msa_plans(page, start, end, account_id)
     except Exception as exc:  # noqa: BLE001
@@ -916,6 +953,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     _sleep(DELAY_PAGE)
 
     swa: list[dict] = []
+    say("读取全站营销报表…")
     try:
         swa = fetch_swa_plans(page, start, end)
     except Exception as exc:  # noqa: BLE001
@@ -923,6 +961,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     _sleep(DELAY_PAGE)
 
     # 推广管理页：关键词创意直接给 skuId；全站营销计划给「实际投放 SKU」
+    say("读取推广管理创意与投放 SKU…")
     try:
         page.goto(MSA_PAGE, wait_until="domcontentloaded", timeout=90000)
         page.wait_for_timeout(6000)
@@ -947,6 +986,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     except Exception:  # noqa: BLE001
         shop_delivery = {}
 
+    say("按 SKU 归集花费…")
     out = allocate(jst.get("rows") or [], creatives, plans, camps.get("rows") or [],
                    swa, kw_skus=kw_skus, swa_delivery=swa_delivery,
                    shop_delivery=shop_delivery)
@@ -958,6 +998,8 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None) -> di
     if src_errors:
         out["totals"]["sourceErrors"] = src_errors
         out["sourceErrors"] = src_errors
+    say(f"京准通花费已取到 {len(out.get('bySku') or {})} 个 SKU"
+        + (f"（{len(src_errors)} 路接口失败，按 0 计）" if src_errors else ""))
     return out
 
 
@@ -1949,7 +1991,8 @@ class PayCommRunner:
         if self.mode == "spend":
             say("正在读取京准通广告花费（快车：智能投放 / 关键词 / 全站智能推广 + 全站营销）…")
             spend = fetch_spend(page, start, end,
-                                settings.get_account(account).get("account_id"))
+                                settings.get_account(account).get("account_id"),
+                                on_progress=say)
             names: dict = {}
             try:
                 # 只借商品列表补商品名（取不到不影响花费数据）
@@ -2136,7 +2179,16 @@ def fetch_into_cache(page, mode: str, account: str, start: str, end: str,
     no_spend = False
     if not rows:
         spend = extra.get("spend") or {}
-        if mode == "spend" and abs(float((spend.get("totals") or {}).get("total") or 0)) < 0.01:
+        totals = spend.get("totals") or {}
+        errs = totals.get("sourceErrors") or {}
+        # 网络类失败（连接挂死、页面被重新导航、请求超时）不能当成「零花费」落缓存：
+        # 一旦写了 noSpend，这个区间以后都会按 0 元复用，只能人工删文件才能纠正。
+        # -301/-203 这类「没开通报表」的业务错误仍然照手册当零花费处理。
+        net_fail = any(
+            any(k in str(v) for k in ("Failed to fetch", "Execution context was destroyed",
+                                      "Timeout", "timeout", "Target closed", "aborted"))
+            for v in errs.values())
+        if mode == "spend" and abs(float(totals.get("total") or 0)) < 0.01 and not net_fail:
             no_spend = True
         else:
             return None

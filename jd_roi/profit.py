@@ -1217,6 +1217,11 @@ class ProfitRunner:
                                     f"{account} 的{label}本地没有 {start} ~ {end} 的缓存，"
                                     f"已在本次查询中自动抓取（{len(got.get('rows') or [])} 个 SKU）"
                                     f"并写入缓存。")
+                            else:
+                                notes.append(
+                                    f"{account} 的{label}自动补抓没有拿到数据"
+                                    f"（接口连接异常或超时），本次该列按 0 计且没有写缓存；"
+                                    f"稍后重新查询会自动再抓一次。")
                         cps_data = paycomm.read_cached("cps", account, start, end)
                         jzt_data = paycomm.read_cached("spend", account, start, end)
                     finally:
