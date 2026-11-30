@@ -374,17 +374,43 @@ def dashboard(request: Request):
         "error": f'<span class="badge b-bad">失败</span>',
     }.get(login_state.get("state"), '<span class="badge b-idle">—</span>')
 
-    busy = "（正在抓取：%s）" % _e(run.get("progress") or "") if run.get("active") else ""
     lock = run.get("lock") or {}
+    # 任务中心过去只看「日抓取/补数」这一条任务线，团长活动、月度利润、花费抓取
+    # 只要占着浏览器登录态，这里仍显示「空闲」，但别的页面会拒绝抓取——两处对不上。
+    # 这里把所有会拿同一把 profile 锁的任务都算进来，如实显示谁在占用。
+    holders: list[str] = []
+    if run.get("active"):
+        holders.append("日抓取/补数")
+    try:
+        if (activity.runtime_status() or {}).get("active"):
+            holders.append("团长活动")
+    except Exception:  # noqa: BLE001
+        pass
+    for _runner, _name in ((_profit, "月度利润"), (_paycomm, "CPS 花费"),
+                           (_paycomm_spend, "京准通花费")):
+        try:
+            if (_runner.snapshot() or {}).get("running"):
+                holders.append(_name)
+        except Exception:  # noqa: BLE001
+            pass
+    if not holders and lock.get("locked") and lock.get("alive"):
+        holders.append("其它抓取")
+    busy = ""
     if run.get("active"):
         task_html = '<span class="badge b-warn">运行中</span>'
+    elif holders:
+        task_html = f'<span class="badge b-warn">占用中（{_e(holders[0])}）</span>'
     elif lock.get("stale"):
         task_html = '<span class="badge b-bad">锁卡死</span>'
     elif run.get("cancelled"):
         task_html = '<span class="badge b-warn">已取消</span>'
     else:
         task_html = '<span class="badge b-ok">空闲</span>'
-    if lock.get("locked") and not run.get("active"):
+    if holders:
+        task_hint = ("浏览器登录态正被 %s 使用（%s 开始），这期间其它抓取会被拒绝；"
+                     "等它结束再查，已有缓存仍可看"
+                     % ("、".join(holders), _e(lock.get("acquiredAt") or "-")))
+    elif lock.get("stale"):
         task_hint = ('抓取锁被占用（持有者 %s，开始于 %s），但没有存活的任务线程'
                      % (_e(lock.get("thread") or lock.get("name") or "未知"),
                         _e(lock.get("acquiredAt") or "-")))
@@ -6821,40 +6847,43 @@ function iso(d){
 }
 function quick(k){
   var end = new Date(), start = new Date();
-  if(k === 'today'){
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
+  var st = $('popStartTime').value || '16:00:00';
+  var et = $('popEndTime').value || '16:00:00';
+  // 起时刻 >= 止时刻（如 16:00:00 ~ 16:00:00）视为跨日截单窗口，切日期时不重置用户设定的截单时刻
+  var crossDay = st >= et;
+  if(k === 'win24'){
+    start.setDate(end.getDate() - 1);
+    $('popStartTime').value = '16:00:00';
+    $('popEndTime').value = '16:00:00';
+  } else if(k === 'today'){
+    if(crossDay) start.setDate(end.getDate() - 1);
   } else if(k === 'yesterday'){
-    start.setDate(end.getDate() - 1);
     end.setDate(end.getDate() - 1);
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
-  } else if(k === 'win24'){
-    start.setDate(end.getDate() - 1);
-    $('popStartTime').value = '16:00:00';
-    $('popEndTime').value = '16:00:00';
+    start.setDate(end.getDate() - (crossDay ? 1 : 0));
   } else if(k === 'd7'){
-    start.setDate(end.getDate() - 6);
-    $('popStartTime').value = '16:00:00';
-    $('popEndTime').value = '16:00:00';
+    start.setDate(end.getDate() - (crossDay ? 7 : 6));
   } else if(k === 'd30'){
-    start.setDate(end.getDate() - 29);
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
+    start.setDate(end.getDate() - (crossDay ? 30 : 29));
   } else if(k === 'month'){
     start = new Date(end.getFullYear(), end.getMonth(), 1);
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
+    if(crossDay) start.setDate(start.getDate() - 1);
   }
   $('popEnd').value = iso(end);
   $('popStart').value = iso(start);
   run();
 }
 function pickDay(day){
-  $('popStart').value = day;
-  $('popEnd').value = day;
-  $('popStartTime').value = '00:00:00';
-  $('popEndTime').value = '23:59:59';
+  var st = $('popStartTime').value || '16:00:00';
+  var et = $('popEndTime').value || '16:00:00';
+  if(st >= et){
+    var d = new Date(day + 'T00:00:00');
+    d.setDate(d.getDate() - 1);
+    $('popStart').value = iso(d);
+    $('popEnd').value = day;
+  } else {
+    $('popStart').value = day;
+    $('popEnd').value = day;
+  }
   run();
 }
 function copyOid(oid){
