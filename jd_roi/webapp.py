@@ -16,6 +16,8 @@
 
 API：
     GET  /api/status            运行状态 / 登录状态 / 最近一次任务
+    GET  /api/cps/days          CPS 按天缓存（团长活动订单明细，完成日口径）
+    GET  /api/cps/skus          区间 CPS 的按 SKU 明细（同上，拼按天缓存）
     GET  /api/coverage          按天数据覆盖情况
     GET  /api/analysis          区间分析 JSON
     GET  /api/industry/status   行业大盘缓存补齐进度
@@ -1844,6 +1846,61 @@ def api_paycomm_spend_cache_delete(account: str | None = None, start: str = "", 
     if not (account and start and end):
         return {"ok": False, "error": "缺少 account / start / end"}
     return _paycomm_spend.delete_cache(account, start, end)
+
+
+@app.get("/api/cps/days")
+def api_cps_days(start: str = "", end: str = "", account: str = ""):
+    """CPS 按天缓存（团长活动订单明细，完成日口径）——ERP「广告利润」直接读这份。
+
+    与「花费一览 → CPS」的区间缓存不同：这里一次抓一天、按天落盘，任意区间/子区间
+    都能拼，不用每换一个区间就整段重抓；夜间任务每天补前一天，所以始终是活的。
+    缺天不报错：返回 missing / pending，调用方按已覆盖的天出数并标出缺口。
+    """
+    s, e = resolve_range(start, end, 30)
+    span = ds.day_span(s, e)
+    if not span:
+        return {"ok": False, "error": "区间为空"}
+    if len(span) > 400:
+        return {"ok": False, "error": "区间过长（最多 400 天）"}
+    keys = [a["key"] for a in settings.ad_accounts()]
+    if account:
+        if account not in keys:
+            return {"ok": False, "error": f"未知账号：{account}"}
+        keys = [account]
+    accounts = [activity.cps_days_summary(k, s, e) for k in keys]
+    return {"ok": True, "mode": "cps", "source": "activity_orders",
+            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "start": s, "end": e, "days": len(span),
+            "today": settings.today().isoformat(),
+            "accounts": accounts,
+            "total": round(sum(float(a.get("total") or 0) for a in accounts), 2)}
+
+
+@app.get("/api/cps/skus")
+def api_cps_skus(account: str = "", start: str = "", end: str = ""):
+    """区间 CPS 的按 SKU 明细（团长活动按天缓存拼出来，完成日口径）。
+
+    ERP 的「成交口径 · SKU」用它把 CPS 拆到 SKU。区间里缺任意一天就整段返回
+    ok=False（不让调用方拿别的区间凑数），ERP 会把这段算作没有明细并提示。
+    """
+    keys = [a["key"] for a in settings.ad_accounts()]
+    key = account or (keys[0] if keys else settings.MAIN_ACCOUNT)
+    if key not in keys:
+        return {"ok": False, "error": f"未知账号：{account}"}
+    s, e = resolve_range(start, end, 30)
+    if s > e:
+        return {"ok": False, "error": "起始日期不能晚于结束日期"}
+    data = activity.cps_payload(key, s, e)
+    if not data:
+        return {"ok": False, "error": "该区间按天缓存不完整"}
+    return {"ok": True, "mode": "cps", "source": "activity_orders",
+            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "account": key, "start": s, "end": e, "total": data.get("total"),
+            "rows": [{"sku": str(r.get("skuId") or ""),
+                      "name": r.get("itemName") or "",
+                      "amount": round(float(r.get("payCommAmount") or 0), 2),
+                      "orders": int(r.get("fiOrderCnt") or 0)}
+                     for r in data.get("rows") or [] if str(r.get("skuId") or "")]}
 
 
 # ================================================================ 缓存管理（二级页）

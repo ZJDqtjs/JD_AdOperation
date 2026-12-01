@@ -13,6 +13,9 @@
   signups.json            报名明细（按 optTime+活动+SKU 去重，增量合并）
   activities.json         已报名活动快照 + 团长名称/能力分（只增不删，历史报名能反查团长）
   perf/<YYYY-MM-DD>.json  当天出单概览 / 团长 / 商品效果（按天可加总）
+  cpsdays/<YYYY-MM-DD>.json 当天「订单完成」的全部有效订单 → 按 SKU 的 CPS 费用
+                          （完成日口径，与数据看板付款佣金一致；一次抓一天，
+                          任意区间/子区间都能拼，ERP 广告利润直接读这份）
   state.json              最近一次抓取信息
 """
 from __future__ import annotations
@@ -546,6 +549,75 @@ def cps_payload(key: str, start: str, end: str) -> dict | None:
             "finishedAt": settings.now_iso(),
             "savedAt": (time.strftime("%Y-%m-%d %H:%M", time.localtime(latest))
                         if latest else None)}
+
+
+def cps_day_info(key: str, day: str) -> dict | None:
+    """某账号某天的 CPS 日缓存摘要（total / orders / skus / savedAt）。
+
+    只读文件、不发请求；缓存文件不存在或日期对不上时返回 None。
+    是否「可用」（complete 且当天已结束）由调用方拿 complete + cps_day_good 判断。
+    """
+    p = cps_day_path(key, day)
+    d = _read(p, None)
+    if not isinstance(d, dict) or str(d.get("date") or "") != day:
+        return None
+    try:
+        saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+    except OSError:
+        saved = None
+    return {"date": day,
+            "total": round(float(d.get("total") or 0), 2),
+            "orders": int(d.get("orders") or 0),
+            "skus": len(d.get("skus") or {}),
+            "complete": bool(d.get("complete")),
+            "savedAt": saved}
+
+
+def cps_days_summary(key: str, start: str, end: str) -> dict:
+    """按天汇总区间内的 CPS 花费（完成日口径），给 ERP 广告利润 / 月度利润直接读。
+
+    与 cps_payload 的区别：缺天不返回 None，而是把缺的日期摊开成 missing / pending，
+    调用方能按「已覆盖的天」先出数、把缺口标出来——ERP 的广告利润就是这么用的。
+    当天（今天）还在结算，算 pending 不算缺。
+    """
+    today = settings.today().isoformat()
+    daily: list[dict] = []
+    saved_at = None
+    for day in _days(start, end):
+        info = cps_day_info(key, day)
+        good = bool(info and info["complete"] and day < today)
+        if good and info.get("savedAt"):
+            saved_at = max(saved_at or "", str(info["savedAt"]))
+        daily.append({"date": day, "good": good,
+                      "total": info["total"] if good else None})
+    covered = [d for d in daily if d["good"]]
+    # 连续的「可用天」合成段：ERP 拼区间时按段算金额，断一天就分成两段
+    runs: list[dict] = []
+    run: dict | None = None
+    for d in daily:
+        if d["good"]:
+            if run is None:
+                run = {"start": d["date"], "end": d["date"], "days": 0, "total": 0.0}
+            run["end"] = d["date"]
+            run["days"] += 1
+            run["total"] = round(float(run["total"]) + float(d["total"] or 0), 2)
+            continue
+        if run is not None:
+            runs.append(run)
+            run = None
+    if run is not None:
+        runs.append(run)
+    return {"key": key,
+            "label": settings.get_account(key).get("label") or key,
+            "days": len(daily),
+            "covered_days": len(covered),
+            "total": round(sum(float(d["total"] or 0) for d in covered), 2),
+            "savedAt": saved_at,
+            "missing": [d["date"] for d in daily
+                        if not d["good"] and d["date"] < today],
+            "pending": [d["date"] for d in daily if d["date"] >= today],
+            "runs": runs,
+            "daily": daily}
 
 
 def fetch_cps_into_cache(page, key: str, start: str, end: str,
