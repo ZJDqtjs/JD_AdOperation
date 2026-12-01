@@ -6805,8 +6805,11 @@ function render(j){
 var TIMER = null;
 function run(){
   msg('读取本地订单缓存…');
-  fetch('/api/pop/orders?' + params()).then(function(r){ return r.json(); })
-    .then(render).catch(function(e){ msg('查询失败：' + e, true); });
+  fetch('/api/pop/orders?' + params()).then(function(r){
+    return r.json().catch(function(){
+      return {ok: false, error: '服务返回异常（HTTP ' + r.status + '），请稍后重试'};
+    });
+  }).then(render).catch(function(e){ msg('查询失败：' + e, true); });
 }
 function debounce(){
   clearTimeout(TIMER);
@@ -6845,6 +6848,11 @@ function iso(d){
   var m = d.getMonth() + 1, day = d.getDate();
   return d.getFullYear() + '-' + (m < 10 ? '0' : '') + m + '-' + (day < 10 ? '0' : '') + day;
 }
+function shiftDay(d, n){
+  var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - n);
+  return x;
+}
 function quick(k){
   var end = new Date(), start = new Date();
   var st = $('popStartTime').value || '16:00:00';
@@ -6852,21 +6860,21 @@ function quick(k){
   // 起时刻 >= 止时刻（如 16:00:00 ~ 16:00:00）视为跨日截单窗口，切日期时不重置用户设定的截单时刻
   var crossDay = st >= et;
   if(k === 'win24'){
-    start.setDate(end.getDate() - 1);
+    start = shiftDay(end, 1);
     $('popStartTime').value = '16:00:00';
     $('popEndTime').value = '16:00:00';
   } else if(k === 'today'){
-    if(crossDay) start.setDate(end.getDate() - 1);
+    if(crossDay) start = shiftDay(end, 1);
   } else if(k === 'yesterday'){
-    end.setDate(end.getDate() - 1);
-    start.setDate(end.getDate() - (crossDay ? 1 : 0));
+    end = shiftDay(end, 1);
+    start = shiftDay(end, crossDay ? 1 : 0);
   } else if(k === 'd7'){
-    start.setDate(end.getDate() - (crossDay ? 7 : 6));
+    start = shiftDay(end, crossDay ? 7 : 6);
   } else if(k === 'd30'){
-    start.setDate(end.getDate() - (crossDay ? 30 : 29));
+    start = shiftDay(end, crossDay ? 30 : 29);
   } else if(k === 'month'){
     start = new Date(end.getFullYear(), end.getMonth(), 1);
-    if(crossDay) start.setDate(start.getDate() - 1);
+    if(crossDay) start = shiftDay(start, 1);
   }
   $('popEnd').value = iso(end);
   $('popStart').value = iso(start);
@@ -7294,6 +7302,9 @@ def api_pop_orders(start: str = "", end: str = "", keyword: str = "",
     except ValueError:
         return JSONResponse({"ok": False, "error": "日期格式应为 YYYY-MM-DD"},
                             headers={"Cache-Control": "no-store"})
+    if not span:
+        return JSONResponse({"ok": False, "error": "开始日期不能晚于结束日期"},
+                            headers={"Cache-Control": "no-store"})
     if len(span) > 200:
         return JSONResponse({"ok": False, "error": "区间最长 200 天，请缩小范围"},
                             headers={"Cache-Control": "no-store"})
@@ -7323,6 +7334,8 @@ def api_pop_orders_export(start: str = "", end: str = "", keyword: str = "",
         span = ds.day_span(start, end)
     except ValueError:
         return JSONResponse({"ok": False, "error": "日期格式应为 YYYY-MM-DD"}, status_code=400)
+    if not span:
+        return JSONResponse({"ok": False, "error": "开始日期不能晚于结束日期"}, status_code=400)
     if len(span) > 200:
         return JSONResponse({"ok": False, "error": "区间最长 200 天，请缩小范围"}, status_code=400)
 
@@ -7465,6 +7478,8 @@ def api_pop_orders_run(start: str = "", end: str = "", account: str = ""):
         span = ds.day_span(start, end)
     except ValueError:
         return {"ok": False, "error": "日期格式应为 YYYY-MM-DD"}
+    if not span:
+        return {"ok": False, "error": "开始日期不能晚于结束日期"}
     if len(span) > 92:
         return {"ok": False, "error": "一次最多抓 92 天，请缩小范围"}
     key = account if account in [a["key"] for a in accs] else None
