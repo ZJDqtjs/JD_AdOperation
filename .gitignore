@@ -46,6 +46,8 @@ tmp/
 .preview/
 # 一次性排查脚本与 agent 上下文文档（含真实 SKU / 经营数字，不入库）
 docs/AI_CONTEXT.md
+# 京准通操作手册：含真实 account_id / SKU 成本 / 预算与调整记录，只留本地交接
+docs/京准通优化操作手册.md
 scripts/probe_sz_range_vs_day.py
 
 # ---- 测试残留的临时目录（tempfile.mkdtemp 应自行清理；此处兜底防误入库）----
