@@ -794,18 +794,20 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                "accounts": {}}
     err = None
     try:
-        for acc in accs:
+        for acc_i, acc in enumerate(accs, 1):
             key = acc["key"]
             label = acc.get("label") or key
+            head = f"[{label}]（{acc_i}/{len(accs)}）"
             rec = {"label": label, "signups": 0, "activities": 0, "perfDays": 0,
                    "cpsDays": 0, "errors": []}
             summary["accounts"][key] = rec
-            _RUNNING["progress"] = f"[{label}] 团长活动抓取中…"
+            _RUNNING["progress"] = f"{head}启动浏览器…"
             log(f"[{label}] 团长活动抓取：报名日志 {start}~{end}，效果 {perf_start}~{perf_end}")
             pw = ctx = None
             try:
                 pw, ctx = launch_profile(headless=settings.HEADLESS, account=key)
                 page = ctx.new_page()
+                _RUNNING["progress"] = f"{head}登录检查…"
                 page.goto(JZT_HOME, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(5000)
                 if not (has_login(ctx) and session_ok(page)):
@@ -814,16 +816,22 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                     continue
 
                 # --- 团长招商活动页 ---
+                _RUNNING["progress"] = f"{head}打开团长招商活动页…"
                 page.goto(JTK_URL, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(6000)
                 unions = {}
                 if _jtk_ok(page):
+                    _RUNNING["progress"] = f"{head}读取已报名活动…"
                     applied = fetch_applied(page, verbose=log)
                     union_ids = [a.get("cpUnionId") for a in applied]
+                    _RUNNING["progress"] = f"{head}读取团长信息（{len(union_ids)} 个）…"
                     unions = fetch_unions(page, union_ids)
                     merged = _merge_activities(key, applied, unions)
                     rec["activities"] = len(applied)
-                    for day in _days(perf_start, perf_end):
+                    _perf_days = list(_days(perf_start, perf_end))
+                    for _j, day in enumerate(_perf_days, 1):
+                        _RUNNING["progress"] = (f"{head}效果 {_j}/{len(_perf_days)} 天（{day}）"
+                                                f"，已报名 {rec['activities']} 个活动")
                         try:
                             perf = fetch_perf_day(page, day)
                             # 团长名补进当天数据，页面不用再查一次
@@ -838,10 +846,15 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                     # 订单明细 → 活动维度。必须先进「订单明细」页等它初始化，
                     # 否则接口会偶发返回空包（会话/身份还没挂上）。
                     try:
+                        _RUNNING["progress"] = f"{head}打开订单明细页…"
                         page.goto("https://jzt.jd.com/jtk/#/order-detail",
                                   wait_until="domcontentloaded", timeout=90000)
                         page.wait_for_timeout(12000)
-                        for day in _days(data_start, data_end):
+                        _order_days = list(_days(data_start, data_end))
+                        for _j, day in enumerate(_order_days, 1):
+                            _RUNNING["progress"] = (
+                                f"{head}订单明细 {_j}/{len(_order_days)} 天（{day}）"
+                                f"，已写 {rec.get('orderDays', 0)} 天")
                             path = acct_dir(key) / "orders" / f"{day}.json"
                             try:
                                 od = fetch_order_day(page, day)
@@ -888,7 +901,9 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                                 page.wait_for_timeout(9000)
                             except Exception:  # noqa: BLE001
                                 pass
-                            for day in _missing:
+                            for _j, day in enumerate(_missing, 1):
+                                _RUNNING["progress"] = (
+                                    f"{head}补漏订单 {_j}/{len(_missing)} 天（{day}）")
                                 try:
                                     od = fetch_order_day(page, day)
                                     p = _odir / f"{day}.json"
@@ -903,9 +918,13 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                         # CPS 按天：同一页面按「订单完成日」再查一遍，逐单 totalCosFee
                         # 与数据看板付款佣金同口径。抓过就跳过，月度利润任意子区间可直接复用。
                         if settings.CPS_DAYS_ENABLED:
-                            for day in _days(data_start, data_end):
+                            _cps_days = list(_days(data_start, data_end))
+                            for _j, day in enumerate(_cps_days, 1):
                                 if cps_day_good(key, day):
                                     continue
+                                _RUNNING["progress"] = (
+                                    f"{head}CPS {_j}/{len(_cps_days)} 天（{day}）"
+                                    f"，已写 {rec.get('cpsDays', 0)} 天")
                                 got = None
                                 for _try in range(2):
                                     try:
@@ -938,6 +957,7 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                     unions = merged.get("unions") or {}
 
                 # --- 操作日志-活动 ---
+                _RUNNING["progress"] = f"{head}读取报名日志（{start} ~ {end}）…"
                 page.goto(LOG_URL, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(6000)
                 rows, errors = query_signup_log(page, start, end, verbose=log)
