@@ -196,10 +196,13 @@ _SPEC_NOISE = ("净重", "礼盒装", "礼盒", "特级", "精选", "新鲜", "�
 def _spec_grams(text: str) -> float:
     """取名称里的规格克重：净重2斤→1000、1000g→1000、1.2kg→1200、3斤→1500；取不到返回 0。
 
-    取**第一个**命中的规格（「4.5斤50g＋」是「4.5斤装、单果50g+」，取 4.5斤）。
+    优先取「净重」后面的数字（商品名常写成「单果60g+ 净重3斤」，第一个数字是单果不是规格）；
+    没有「净重」再取**第一个**命中的规格（「4.5斤50g＋」是「4.5斤装、单果50g+」，取 4.5斤）。
     """
-    s = str(text or "").lower().replace(" ", "").replace("净重", "")
-    m = re.search(r"(\d+(?:\.\d+)?)(kg|公斤|千克|斤|g|克)", s)
+    s = str(text or "").lower().replace(" ", "")
+    m = re.search(r"净重(\d+(?:\.\d+)?)(kg|公斤|千克|斤|g|克)", s)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)(kg|公斤|千克|斤|g|克)", s)
     if not m:
         return 0.0
     v = float(m.group(1))
@@ -210,8 +213,8 @@ def _spec_grams(text: str) -> float:
 
 
 def _spec_core(text: str) -> str:
-    """去规格数字与包装/修饰词后的商品主干：精选黑牛肝菌2斤 → 黑牛肝菌。"""
-    s = re.sub(r"[\d.]+", "", str(text or "").lower())
+    """去规格数字、空格与包装/修饰词后的商品主干：精选黑牛肝菌2斤 → 黑牛肝菌。"""
+    s = re.sub(r"[\d.]+", "", str(text or "").lower()).replace(" ", "")
     for w in _SPEC_NOISE:
         s = s.replace(w, "")
     return s.strip()
@@ -223,7 +226,14 @@ def _name_comparable(name: str) -> bool:
 
 
 def _row_matches_sku(sku_name: str, row: dict) -> tuple[bool, str]:
-    """成本行是否属于这个 SKU：规格必须一致，名称主干也要对得上。返回 (是否可用, 原因)。"""
+    """成本行是否属于这个 SKU：**只认规格**，规格取不到时不做判断。
+
+    为什么不比名称：同一商品在 ERP 与京东的叫法经常不同
+    （「京鲜生云南干七彩花生净重2斤」vs「京鲜生七彩花生2斤」、
+    「文玩小南瓜8个装·墨西哥彩葫芦」vs「墨西哥葫芦8个」），
+    拿名称当拒绝条件一上线就误伤 36 个正确成本行，全部回落全店口径。
+    实际遇到的两次错行（黑牛肝菌2斤、天麻3斤）都是**规格对不上**，规格判据已覆盖。
+    """
     nm = str(sku_name or "").strip()
     rn = str((row or {}).get("_name") or "").strip()
     if not (_name_comparable(nm) and _name_comparable(rn)):
@@ -231,9 +241,6 @@ def _row_matches_sku(sku_name: str, row: dict) -> tuple[bool, str]:
     g_sku, g_row = _spec_grams(nm), _spec_grams(rn)
     if g_sku and g_row and abs(g_sku - g_row) > 1:
         return False, f"规格不符（SKU「{nm}」{g_sku:g}g ≠ 成本行「{rn}」{g_row:g}g）"
-    c_sku, c_row = _spec_core(nm), _spec_core(rn)
-    if c_sku and c_row and not (c_sku == c_row or c_sku in c_row or c_row in c_sku):
-        return False, f"名称不符（SKU「{nm}」≠ 成本行「{rn}」）"
     return True, ""
 
 

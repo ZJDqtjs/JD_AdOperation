@@ -157,6 +157,34 @@ def main() -> int:
     check("回落口径没到手结算价（不误显示 0 到手率）",
           a.sku_cost_of("9999", 25.0, M, COSTS, {})["settleRate"], 0.0)
 
+    # [9] 成本行规格校验：ERP 商品编码挂错时不能拿别人的成本算保本
+    print("\n[9] 成本行按规格校验（ERP 编码挂错 / 同名不同写法）")
+    costs2 = {"default": {"shipping": 5.0, "package": 0.0, "labor": 0.0, "returnRate": 0.05},
+              "skus": {
+                  # 2斤黑牛肝菌的编码被挂成 250g 香蕈菌（真实事故）
+                  "2001": {"supply": 19.81, "supplyGross": 20.34, "shipping": 3.23,
+                           "package": 3.03, "labor": 0.8, "_goodsCost": 9.92,
+                           "_qty": 0.0, "_source": "sale", "_name": "新鲜香蕈菌250g"},
+                  # 同商品的 1000g 行，应被按规格找回来
+                  "2002": {"supply": 54.52, "supplyGross": 56.0, "shipping": 3.83,
+                           "package": 2.2, "labor": 0.8, "_goodsCost": 38.0,
+                           "_qty": 113.0, "_source": "sale", "_name": "新鲜黑牛肝菌1000g"},
+                  # 同一商品、名称写法不同（比名称会误伤，必须能用）
+                  "2003": {"supply": 33.12, "supplyGross": 34.0, "shipping": 3.41,
+                           "package": 1.85, "labor": 0.7, "_goodsCost": 19.0,
+                           "_qty": 296.0, "_source": "sale", "_name": "京鲜生七彩花生2斤"},
+              }}
+    c9 = a.sku_cost_of("2001", 59.9, M, costs2, {}, "京鲜生精选 黑牛肝菌 净重2斤")
+    check("挂错行 → 按规格改用 1000g 行", c9["costMatch"], "2002")
+    check("改用后保本 = 59.9/(54.52−38−3.83−2.2−0.8)", c9["breakeven"], 6.18)
+    check("挂错行有 costWarn", "规格不符" in (c9["costWarn"] or ""), True)
+    c9b = a.sku_cost_of("2003", 38.15, M, costs2, {}, "京鲜生云南干七彩花生净重2斤")
+    check("同规格、名称写法不同 → 照常采用", c9b["costMatch"], "2003")
+    check("同规格不产生提示", c9b["costWarn"], "")
+    c9c = a.sku_cost_of("2002", 40.0, M, costs2, {}, "京鲜生天麻 单果60g+ 净重3斤")
+    check("规格不符且无同规格行 → 回落全店口径", c9c["costSource"], "store")
+    check("回落时保留原因", "规格不符" in (c9c["costWarn"] or ""), True)
+
     print("\n" + ("ALL GREEN" if not FAILS else "FAILURES: " + ", ".join(FAILS)))
     return 0 if not FAILS else 1
 
