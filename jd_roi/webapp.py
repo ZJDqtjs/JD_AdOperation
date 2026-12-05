@@ -6585,7 +6585,7 @@ POP_CSS = """
 POP_JS = r"""
 (function(){
 var INIT = window.POP_INIT || {};
-var STATE = {status: '', skus: [], skuLabels: {}, prodView: 'cards', lastData: null};
+var STATE = {statuses: [], skus: [], skuLabels: {}, prodView: 'cards', lastData: null};
 function $(id){ return document.getElementById(id); }
 function esc(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
@@ -6639,7 +6639,7 @@ function params(extra){
   p.set('start_time', $('popStartTime').value || '16:00:00');
   p.set('end_time', $('popEndTime').value || '16:00:00');
   p.set('keyword', ($('popKw').value || '').trim());
-  p.set('status', STATE.status || '');
+  p.set('status', STATE.statuses.join(','));
   p.set('sku', STATE.skus.join(','));
   if($('popAcc') && $('popAcc').value) p.set('account', $('popAcc').value);
   if(extra){
@@ -6665,20 +6665,22 @@ function renderStatuses(j){
   var list = j.byStatus || [];
   var allOrders = 0, allItems = 0, allAmt = 0;
   list.forEach(function(s){ allOrders += s.orders || 0; allItems += s.items || 0; allAmt += s.amount || 0; });
+  var noStatus = !STATE.statuses.length;
   var cards = [];
   cards.push(
-    '<button type="button" class="st-card' + (!STATE.status ? ' active' : '') + '" onclick="POP.pickStatus(\'\')">'
-    + '<div class="st-top"><span>全部订单</span><span class="st-hint">' + (!STATE.status ? '已选 ✓' : '点选') + '</span></div>'
+    '<button type="button" class="st-card' + (noStatus ? ' active' : '') + '" onclick="POP.clearStatus()">'
+    + '<div class="st-top"><span>全部订单</span><span class="st-hint">' + (noStatus ? '已选 ✓' : '点选') + '</span></div>'
     + '<div class="st-cnt">' + num(allOrders) + '<span style="font-size:12px;font-weight:500;color:var(--muted);margin-left:3px">单</span></div>'
     + '<div class="st-sub">' + num(allItems) + ' 件 · ' + money(allAmt) + '</div>'
     + '</button>'
   );
   list.forEach(function(s){
     var pct = allOrders > 0 ? Math.round((s.orders || 0) * 100 / allOrders) : 0;
-    var active = STATE.status === s.status ? ' active' : '';
+    var active = STATE.statuses.indexOf(s.status) >= 0 ? ' active' : '';
     var tone = statusTone(s.status);
     cards.push(
-      '<button type="button" class="st-card ' + tone + active + '" onclick="POP.pickStatus(' + qarg(s.status) + ')">'
+      '<button type="button" class="st-card ' + tone + active + '" title="单击筛选，Ctrl/⌘ + 单击多选" '
+      + 'onclick="POP.pickStatus(' + qarg(s.status) + ',event)">'
       + '<div class="st-top"><span>' + esc(s.status) + ' · ' + pct + '%</span><span class="st-hint">' + (active ? '已选 ✓' : '点选') + '</span></div>'
       + '<div class="st-cnt">' + num(s.orders) + '<span style="font-size:12px;font-weight:500;color:var(--muted);margin-left:3px">单</span></div>'
       + '<div class="st-sub">' + num(s.items) + ' 件 · ' + money(s.amount) + '</div>'
@@ -6688,19 +6690,23 @@ function renderStatuses(j){
   $('popStatusStrip').innerHTML = cards.join('');
   var sel = $('popStatus');
   if(sel){
+    var multi = STATE.statuses.length > 1;
     var opts = '<option value="">全部状态 (' + num(allOrders) + '单)</option>';
+    if(multi){
+      opts += '<option value="__multi__">已选 ' + STATE.statuses.length + ' 种状态（多选）</option>';
+    }
     list.forEach(function(s){
       opts += '<option value="' + esc(s.status) + '">' + esc(s.status) + ' (' + num(s.orders) + '单)</option>';
     });
     sel.innerHTML = opts;
-    sel.value = STATE.status || '';
+    sel.value = multi ? '__multi__' : (STATE.statuses[0] || '');
   }
 }
 
 function renderProducts(j){
   var list = j.byProduct || [];
   $('popProdCount').textContent = '共 ' + list.length + ' 种货物'
-    + (STATE.status ? '（' + STATE.status + '）' : '')
+    + (STATE.statuses.length ? '（' + STATE.statuses.join('+') + '）' : '')
     + (STATE.skus.length ? ' · 已选 ' + STATE.skus.length + ' 种' : '');
   var maxOrders = list.length ? Math.max.apply(null, list.map(function(x){ return x.orders || 0; })) : 1;
 
@@ -6765,8 +6771,11 @@ function renderProducts(j){
 
 function renderActiveFilters(){
   var chips = [];
-  if(STATE.status){
-    chips.push('<button type="button" class="fchip" onclick="POP.pickStatus(\'\')">状态：' + esc(STATE.status) + ' ×</button>');
+  STATE.statuses.forEach(function(st){
+    chips.push('<button type="button" class="fchip" onclick="POP.removeStatus(' + qarg(st) + ')">状态：' + esc(st) + ' ×</button>');
+  });
+  if(STATE.statuses.length > 1){
+    chips.push('<button type="button" class="fchip" onclick="POP.clearStatus()">清空状态筛选</button>');
   }
   if(STATE.skus.length && STATE.skus.length <= 6){
     STATE.skus.forEach(function(sid){
@@ -6890,17 +6899,40 @@ function debounce(){
   clearTimeout(TIMER);
   TIMER = setTimeout(run, 300);
 }
-function pickStatus(st){
-  STATE.status = (STATE.status === st && st !== '') ? '' : st;
-  if($('popStatus')) $('popStatus').value = STATE.status;
+function pickStatus(st, ev){
+  st = String(st == null ? '' : st);
+  var multi = !!(ev && (ev.ctrlKey || ev.metaKey));
+  var idx = STATE.statuses.indexOf(st);
+  if(multi){
+    if(idx >= 0) STATE.statuses.splice(idx, 1);
+    else STATE.statuses.push(st);
+  } else if(idx >= 0 && STATE.statuses.length === 1){
+    STATE.statuses = [];
+  } else {
+    STATE.statuses = [st];
+  }
+  refreshPickUI();
+  run();
+}
+function removeStatus(st){
+  var idx = STATE.statuses.indexOf(String(st == null ? '' : st));
+  if(idx >= 0) STATE.statuses.splice(idx, 1);
+  refreshPickUI();
+  run();
+}
+function clearStatus(){
+  STATE.statuses = [];
+  refreshPickUI();
   run();
 }
 function onStatusSelect(st){
-  STATE.status = st || '';
+  if(st === '__multi__') return;   // 下拉框里的「已选 N 种」占位项，不改选择
+  STATE.statuses = st ? [st] : [];
+  refreshPickUI();
   run();
 }
 function refreshPickUI(){
-  if(STATE.lastData){ renderProducts(STATE.lastData); renderActiveFilters(); }
+  if(STATE.lastData){ renderStatuses(STATE.lastData); renderProducts(STATE.lastData); renderActiveFilters(); }
 }
 function pickSku(sid, label, ev){
   sid = String(sid == null ? '' : sid);
@@ -7095,7 +7127,7 @@ function openSmsModal(){
   $('smsModalScope').textContent = '当前导出范围：'
     + ($('popStart').value || '') + ' ' + ($('popStartTime').value || '')
     + ' ~ ' + ($('popEnd').value || '') + ' ' + ($('popEndTime').value || '')
-    + ' · 状态：' + (STATE.status || '全部') + '（共 ' + cnt + ' 单）';
+    + ' · 状态：' + (STATE.statuses.length ? STATE.statuses.join('+') : '全部') + '（共 ' + cnt + ' 单）';
   try {
     var savedPwd = localStorage.getItem('pop_jd_export_pwd') || '';
     if(savedPwd && !$('smsPwdInput').value) $('smsPwdInput').value = savedPwd;
@@ -7194,7 +7226,8 @@ function fetchNow(){
 }
 window.POP = {
   run: run, fetchNow: fetchNow, quick: quick, debounce: debounce,
-  pickStatus: pickStatus, onStatusSelect: onStatusSelect, pickSku: pickSku,
+  pickStatus: pickStatus, onStatusSelect: onStatusSelect,
+  removeStatus: removeStatus, clearStatus: clearStatus, pickSku: pickSku,
   removeSku: removeSku, clearSku: clearSku, clearKw: clearKw,
   toggleProdView: toggleProdView, pickDay: pickDay, copyOid: copyOid,
   exportExcel: exportExcel, openSmsModal: openSmsModal, closeSmsModal: closeSmsModal,
@@ -7249,7 +7282,7 @@ def pop_orders_page(request: Request):
       <div class="eyebrow">{report2.SPIKE_SVG}订单工作台</div>
       <h1>POP 店订单</h1>
       <div class="metaline">
-        <span>按状态 &amp; 货物直观盘点单量，点选即筛订单明细</span><span class="dot"></span>
+        <span>按状态 &amp; 货物直观盘点单量，点选即筛订单明细（Ctrl/⌘ 多选）</span><span class="dot"></span>
         <span>支持按「待出库」版式一键导出发货 Excel</span>
       </div>
     </div>
@@ -7471,7 +7504,7 @@ def api_pop_orders_export(start: str = "", end: str = "", keyword: str = "",
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     xlsx = pop_orders.build_export_xlsx(rows, consignee_map=cons_map)
-    prefix = status.strip() if status.strip() else "POP订单"
+    prefix = status.strip().replace(",", "+") if status.strip() else "POP订单"
     e_md = span[-1][5:].replace("-", ".")
     filename = f"{prefix}{e_md}.xlsx"
     headers = {
@@ -7514,7 +7547,7 @@ def api_pop_orders_jd_export_start(start: str = "", end: str = "",
             acc_obj,
             start_dt=f"{span[0]} {st}",
             end_dt=f"{span[-1]} {et}",
-            status_name=status,
+            status_name=status if "," not in status else "",  # 多选状态时京东侧导出全部，下载后再按多选过滤
             reuse_latest=bool(reuse_latest),
             log=_log_progress,
         )
@@ -7559,7 +7592,7 @@ def api_pop_orders_jd_export_finish(task_id: str = "", password: str = "",
         return JSONResponse({"ok": False, "error": "当前筛选条件下没有可导出的订单"}, status_code=400)
 
     xlsx = pop_orders.build_export_xlsx(rows, consignee_map=cons_map)
-    prefix = status.strip() if status.strip() else "POP订单"
+    prefix = status.strip().replace(",", "+") if status.strip() else "POP订单"
     e_md = span[-1][5:].replace("-", ".")
     filename = f"{prefix}{e_md}.xlsx"
     headers = {
