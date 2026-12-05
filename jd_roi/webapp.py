@@ -6515,6 +6515,7 @@ POP_CSS = """
 .prod-card .pc-bar{height:4px;border-radius:99px;background:var(--soft);overflow:hidden}
 .prod-card .pc-bar i{display:block;height:100%;border-radius:99px;background:var(--accent);opacity:.78}
 .prod-card .pc-tags{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.prod-card .pc-pick{font-size:10.5px;font-weight:600;color:var(--accent);margin-left:auto;white-space:nowrap}
 .pc-tag{font-size:10.5px;padding:1px 6px;border-radius:999px;background:var(--canvas);
   color:var(--muted);border:1px solid var(--hair);font-family:var(--mono)}
 .pc-tag.t-pending{background:var(--tealbg);color:var(--tealink);border-color:transparent;font-weight:600}
@@ -6584,7 +6585,7 @@ POP_CSS = """
 POP_JS = r"""
 (function(){
 var INIT = window.POP_INIT || {};
-var STATE = {status: '', sku: '', skuLabel: '', prodView: 'cards', lastData: null};
+var STATE = {status: '', skus: [], skuLabels: {}, prodView: 'cards', lastData: null};
 function $(id){ return document.getElementById(id); }
 function esc(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
@@ -6592,6 +6593,7 @@ function esc(s){
   });
 }
 function qarg(s){ return esc(JSON.stringify(String(s == null ? '' : s))); }
+function isPicked(sid){ return STATE.skus.indexOf(String(sid == null ? '' : sid)) >= 0; }
 function num(n){ return (n == null || isNaN(n)) ? '—' : Number(n).toLocaleString('zh-CN'); }
 function money(n){
   if(n == null || isNaN(n)) return '—';
@@ -6638,7 +6640,7 @@ function params(extra){
   p.set('end_time', $('popEndTime').value || '16:00:00');
   p.set('keyword', ($('popKw').value || '').trim());
   p.set('status', STATE.status || '');
-  p.set('sku', STATE.sku || '');
+  p.set('sku', STATE.skus.join(','));
   if($('popAcc') && $('popAcc').value) p.set('account', $('popAcc').value);
   if(extra){
     Object.keys(extra).forEach(function(k){ p.set(k, extra[k]); });
@@ -6697,7 +6699,9 @@ function renderStatuses(j){
 
 function renderProducts(j){
   var list = j.byProduct || [];
-  $('popProdCount').textContent = '共 ' + list.length + ' 种货物' + (STATE.status ? '（' + STATE.status + '）' : '');
+  $('popProdCount').textContent = '共 ' + list.length + ' 种货物'
+    + (STATE.status ? '（' + STATE.status + '）' : '')
+    + (STATE.skus.length ? ' · 已选 ' + STATE.skus.length + ' 种' : '');
   var maxOrders = list.length ? Math.max.apply(null, list.map(function(x){ return x.orders || 0; })) : 1;
 
   if(STATE.prodView === 'table'){
@@ -6705,12 +6709,12 @@ function renderProducts(j){
     $('popProdTblWrap').style.display = 'block';
     var rows = list.slice(0, 300).map(function(p, i){
       var sid = p.skuId || p.name || '';
-      var active = STATE.sku === sid ? ' style="background:var(--amberbg)"' : '';
+      var active = isPicked(sid) ? ' style="background:var(--amberbg)"' : '';
       var sc = p.statusCounts || {};
       var tags = Object.keys(sc).map(function(st){
         return '<span class="pc-tag ' + tagCls(st) + '">' + esc(st) + ' ' + num(sc[st]) + '</span>';
       }).join(' ');
-      return '<tr' + active + ' style="cursor:pointer" onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ')">'
+      return '<tr' + active + ' style="cursor:pointer" onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ',event)">'
         + '<td class="n">' + (i + 1) + '</td>'
         + '<td class="l"><div class="pname">' + (p.img ? '<img loading="lazy" src="' + esc(p.img) + '">' : '')
         + '<div><div><b>' + esc(p.shortSpec || p.name) + '</b></div>'
@@ -6732,7 +6736,7 @@ function renderProducts(j){
   }
   var html = list.slice(0, 60).map(function(p){
     var sid = p.skuId || p.name || '';
-    var active = STATE.sku === sid ? ' active' : '';
+    var active = isPicked(sid) ? ' active' : '';
     var pct = Math.max(4, Math.round((p.orders || 0) * 100 / Math.max(maxOrders, 1)));
     var sc = p.statusCounts || {};
     var orderKeys = ['待出库', '锁定', '未付款', '已出库', '已完成', '已取消'];
@@ -6743,8 +6747,8 @@ function renderProducts(j){
     var tags = keys.map(function(st){
       return '<span class="pc-tag ' + tagCls(st) + '">' + esc(st) + ' ' + num(sc[st]) + '</span>';
     }).join('');
-    return '<button type="button" class="prod-card' + active + '" title="' + esc(p.name) + '" '
-      + 'onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ')">'
+    return '<button type="button" class="prod-card' + active + '" title="' + esc(p.name) + '（单击筛选，Ctrl/⌘ + 单击多选）" '
+      + 'onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ',event)">'
       + '<div class="pc-top">'
       + (p.img ? '<img loading="lazy" src="' + esc(p.img) + '">' : '')
       + '<div class="pc-title"><div class="pc-spec">' + esc(p.shortSpec || p.name) + '</div>'
@@ -6753,7 +6757,7 @@ function renderProducts(j){
       + '<div class="pc-items">' + num(p.items) + ' 件 · ' + money(p.amount) + '</div></div>'
       + '</div>'
       + '<div class="pc-bar"><i style="width:' + pct + '%"></i></div>'
-      + '<div class="pc-tags">' + tags + '</div>'
+      + '<div class="pc-tags">' + tags + (active ? '<span class="pc-pick">已选 ✓</span>' : '') + '</div>'
       + '</button>';
   }).join('');
   $('popProdGrid').innerHTML = html;
@@ -6764,8 +6768,17 @@ function renderActiveFilters(){
   if(STATE.status){
     chips.push('<button type="button" class="fchip" onclick="POP.pickStatus(\'\')">状态：' + esc(STATE.status) + ' ×</button>');
   }
-  if(STATE.sku){
-    chips.push('<button type="button" class="fchip" onclick="POP.pickSku(\'\',\'\')">货物：' + esc(STATE.skuLabel || STATE.sku) + ' ×</button>');
+  if(STATE.skus.length && STATE.skus.length <= 6){
+    STATE.skus.forEach(function(sid){
+      chips.push('<button type="button" class="fchip" onclick="POP.removeSku(' + qarg(sid) + ')">货物：'
+        + esc(STATE.skuLabels[sid] || sid) + ' ×</button>');
+    });
+  } else if(STATE.skus.length){
+    chips.push('<button type="button" class="fchip" onclick="POP.clearSku()">货物：已选 '
+      + STATE.skus.length + ' 种 ×</button>');
+  }
+  if(STATE.skus.length > 1){
+    chips.push('<button type="button" class="fchip" onclick="POP.clearSku()">清空货物筛选</button>');
   }
   var kw = ($('popKw').value || '').trim();
   if(kw){
@@ -6860,13 +6873,18 @@ function render(j){
 }
 
 var TIMER = null;
+var SEQ = 0;
 function run(){
+  var my = ++SEQ;
   msg('读取本地订单缓存…');
   fetch('/api/pop/orders?' + params()).then(function(r){
     return r.json().catch(function(){
       return {ok: false, error: '服务返回异常（HTTP ' + r.status + '），请稍后重试'};
     });
-  }).then(render).catch(function(e){ msg('查询失败：' + e, true); });
+  }).then(function(j){
+    if(my !== SEQ) return;   // 连点多选时丢弃过期响应，避免旧结果覆盖新选择
+    render(j);
+  }).catch(function(e){ if(my === SEQ) msg('查询失败：' + e, true); });
 }
 function debounce(){
   clearTimeout(TIMER);
@@ -6881,14 +6899,46 @@ function onStatusSelect(st){
   STATE.status = st || '';
   run();
 }
-function pickSku(sid, label){
-  if(STATE.sku === sid){
-    STATE.sku = '';
-    STATE.skuLabel = '';
+function refreshPickUI(){
+  if(STATE.lastData){ renderProducts(STATE.lastData); renderActiveFilters(); }
+}
+function pickSku(sid, label, ev){
+  sid = String(sid == null ? '' : sid);
+  var multi = !!(ev && (ev.ctrlKey || ev.metaKey));
+  var idx = STATE.skus.indexOf(sid);
+  if(multi){
+    if(idx >= 0){
+      STATE.skus.splice(idx, 1);
+      delete STATE.skuLabels[sid];
+    } else {
+      STATE.skus.push(sid);
+      STATE.skuLabels[sid] = label || sid;
+    }
+  } else if(idx >= 0 && STATE.skus.length === 1){
+    STATE.skus = [];
+    STATE.skuLabels = {};
   } else {
-    STATE.sku = sid;
-    STATE.skuLabel = label || sid;
+    STATE.skus = [sid];
+    STATE.skuLabels = {};
+    STATE.skuLabels[sid] = label || sid;
   }
+  refreshPickUI();
+  run();
+}
+function removeSku(sid){
+  sid = String(sid == null ? '' : sid);
+  var idx = STATE.skus.indexOf(sid);
+  if(idx >= 0){
+    STATE.skus.splice(idx, 1);
+    delete STATE.skuLabels[sid];
+  }
+  refreshPickUI();
+  run();
+}
+function clearSku(){
+  STATE.skus = [];
+  STATE.skuLabels = {};
+  refreshPickUI();
   run();
 }
 function clearKw(){
@@ -7144,7 +7194,8 @@ function fetchNow(){
 }
 window.POP = {
   run: run, fetchNow: fetchNow, quick: quick, debounce: debounce,
-  pickStatus: pickStatus, onStatusSelect: onStatusSelect, pickSku: pickSku, clearKw: clearKw,
+  pickStatus: pickStatus, onStatusSelect: onStatusSelect, pickSku: pickSku,
+  removeSku: removeSku, clearSku: clearSku, clearKw: clearKw,
   toggleProdView: toggleProdView, pickDay: pickDay, copyOid: copyOid,
   exportExcel: exportExcel, openSmsModal: openSmsModal, closeSmsModal: closeSmsModal,
   startSmsExport: startSmsExport, finishSmsExport: finishSmsExport
@@ -7247,7 +7298,7 @@ def pop_orders_page(request: Request):
 <div class="card" style="margin-bottom:14px">
   <div class="pop-prod-head">
     <h2 style="margin:0">货物单量分布 <span class="tagline" id="popProdCount">—</span>
-      <span class="tagline">点选卡片可筛选下方订单明细</span></h2>
+      <span class="tagline">点选卡片可筛选下方订单明细 · 按住 Ctrl/⌘ 多选</span></h2>
     <span class="qrow" style="margin:0">
       <button type="button" class="chip active" id="btnViewCards" onclick="POP.toggleProdView('cards')">卡片视图</button>
       <button type="button" class="chip" id="btnViewTable" onclick="POP.toggleProdView('table')">表格视图</button>
