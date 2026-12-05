@@ -274,7 +274,7 @@ def finalize(collected: dict[int, dict], costs: dict | None = None) -> list[dict
         amt = float(c.get("szAmt") or 0)
         name = c.get("itemName") or ""
         front = round(amt / qty, 2) if qty else 0.0
-        cp = analyze2.sku_cost_of(str(sid), front, model, costs, units)
+        cp = analyze2.sku_cost_of(str(sid), front, model, costs, units, name)
         supply = float(cp.get("supply") or 0)
         gpo = float(cp.get("grossPerOrder") or 0)
         r = {"skuId": int(sid), "itemName": name, "category": catalog.category_of(name),
@@ -327,7 +327,8 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
             qty = int(r.get("qty") or 0)
             amt = float(r.get("szAmt") or 0)
             front = r.get("frontPrice") or (round(amt / qty, 2) if qty else 0)
-            cp = analyze2.sku_cost_of(str(r["skuId"]), float(front or 0), model, costs, units)
+            cp = analyze2.sku_cost_of(str(r["skuId"]), float(front or 0), model, costs, units,
+                                      r.get("itemName") or "")
             supply = float(cp.get("supply") or 0)
             gpo = float(cp.get("grossPerOrder") or 0)
             if r.get("supply") != round(supply, 2) or r.get("grossPerOrder") != round(gpo, 2):

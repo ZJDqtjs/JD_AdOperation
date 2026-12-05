@@ -580,8 +580,11 @@ def _cost_tip(s) -> str:
     """保本线旁边那个悬停：这条线是怎么来的，一眼能看到成本明细。"""
     cp = s.get("costParams") or {}
     if s.get("costSource") != "erp":
-        return (f"未接入该 SKU 真实成本：保本线按全店 Excel 口径 {_n(s.get('breakeven')):.2f}；"
-                f"毛利/件 = 前台件单价 × 全店毛利率")
+        tip = (f"未接入该 SKU 真实成本：保本线按全店 Excel 口径 {_n(s.get('breakeven')):.2f}；"
+               f"毛利/件 = 前台件单价 × 全店毛利率")
+        if cp.get("costWarn"):
+            tip = f"⚠ {cp.get('costWarn')}。{tip}"
+        return tip
     be_txt = ("、<b>每件亏本 ⇒ 不存在保本 ROI（投得越多亏得越多）</b>"
               if _n(s.get("breakeven")) <= 0
               else f" ⇒ 保本 {_n(s.get('breakeven')):.2f}、放量 {_n(s.get('growLine')):.2f}")
@@ -599,6 +602,9 @@ def _cost_tip(s) -> str:
         tip += f"；单位换算 ×{_n(cp.get('unitFactor'))}（{cp.get('unitFactorSource')}）"
     if cp.get("unitWarn"):
         tip += f"；⚠ {cp.get('unitWarn')}"
+    if cp.get("costWarn"):
+        # 成本行与本 SKU 规格/品名不符（已被规格校验拦下并按规格换行或回落）——必须让人看见
+        tip = f"⚠ {cp.get('costWarn')}；{tip}"
     if cp.get("erpName"):
         tip += f"；ERP 品名 {cp.get('erpName')}"
     return tip
@@ -661,14 +667,28 @@ def _natural_ok(m) -> bool:
     return sz > 0 and ad <= sz * 1.1
 
 
-def _be_txt(be, starred=False) -> str:
-    """保本 ROI 显示：≤0 表示每件毛利为负，保本线不存在 —— 显示「亏本」而不是 0.00。"""
+def _be_txt(be, starred=False, warn="") -> str:
+    """保本 ROI 显示：≤0 表示每件毛利为负，保本线不存在 —— 显示「亏本」而不是 0.00。
+
+    warn 非空表示这条保本线的成本行与本 SKU 的规格/品名不符（已被校验拦下），
+    数字后面挂个 ⚠，鼠标悬停能看到原因和实际用的成本行。
+    """
     b = _n(be)
+    flag = (f'<span class="mini" style="color:var(--redink)" title="{_e(warn)}"> ⚠</span>'
+            if warn else "")
     if b <= 0:
         return ('<span class="mini" style="color:var(--redink)" '
                 'title="每件到手结算价 − 货款 − 运费 − 包材 − 人工 ≤ 0：卖一件亏一件，'
-                '不存在保本 ROI（投得越多亏得越多）">亏本</span>')
-    return f'{b:.2f}{"*" if starred else ""}'
+                '不存在保本 ROI（投得越多亏得越多）">亏本</span>' + flag)
+    return f'{b:.2f}{"*" if starred else ""}{flag}'
+
+
+def _cost_flag(s) -> str:
+    """成本行与本 SKU 规格/品名不符时，在 SKU 号后面挂个 ⚠（悬停看原因）。"""
+    w = (s.get("costParams") or {}).get("costWarn") or ""
+    if not w:
+        return ""
+    return f'<span style="color:var(--redink)" title="{_e(w)}"> ⚠ 成本行不符</span>'
 
 
 def _sku_row(i, s, labels) -> str:
@@ -707,14 +727,14 @@ def _sku_row(i, s, labels) -> str:
         f'data-sum-cost="{_n(cur["cost"]):.2f}" data-sum-amt="{_n(cur["amt"]):.2f}">'
         f'<td class="mono">{i}</td>'
         f'<td class="l"><div class="prod">{img}<div><div class="nm" title="{_e(s["name"])}｜{_e(shops)}">'
-        f'{_e(s["name"])}</div><div class="sid">{_e(s["skuId"])}</div></div></div></td>'
+        f'{_e(s["name"])}</div><div class="sid">{_e(s["skuId"])}{_cost_flag(s)}</div></div></div></td>'
         f'<td class="l">{pills or "—"}</td>'
         f'<td class="mono" data-v="{_n(cur["cost"])}" title="{_e(_cost_split_tip(s, cur))}">'
         f'{_money(cur["cost"])}</td>'
         f'<td class="mono" data-v="{_n(cur["amt"])}">{_money(cur["amt"])}</td>'
         f'<td class="mono {_roi_cls(roi, be)}" data-v="{roi}" title="{_e(_roi_tip(s, roi, be))}">{roi:.2f}</td>'
         f'<td class="mono" data-v="{be}" title="{_e(_cost_tip(s))}">'
-        f'{_be_txt(be, starred=(s.get("costSource") != "erp"))}</td>'
+        f'{_be_txt(be, starred=(s.get("costSource") != "erp"), warn=(s.get("costParams") or {}).get("costWarn") or "")}</td>'
         f'<td class="mono" data-v="{_n(cur["ord"])}">{int(_n(cur["ord"]))}</td>'
         f'<td class="mono" data-v="{_n(cur["cpa"])}">{_num(cur["cpa"], 2)}</td>'
         f'<td class="mono" data-v="{_n(s.get("unitPrice"))}" '
@@ -1609,7 +1629,7 @@ def page_action(d) -> str:
         f'<tr><td class="l"><b>{_e(s["name"])}</b></td><td class="mono" data-v="{_n(s["cost"])}">¥{_money(s["cost"])}</td>'
         f'<td class="mono down" data-v="{_n(s["roi"])}">{_n(s["roi"]):.2f}</td>'
         f'<td class="mono" data-v="{_n(s["breakeven"])}">'
-        f'{_be_txt(s["breakeven"], starred=(s.get("costSource") != "erp"))}</td>'
+        f'{_be_txt(s["breakeven"], starred=(s.get("costSource") != "erp"), warn=(s.get("costParams") or {}).get("costWarn") or "")}</td>'
         f'<td class="mono" data-v="{_n(s["netProfit"])}">¥{_money(s["netProfit"])}</td>'
         f'<td class="l">{_e(_sku_advice(next(x for x in d["skus"] if x["skuId"] == s["skuId"])))}</td></tr>'
         for s in stop)
@@ -1617,7 +1637,7 @@ def page_action(d) -> str:
         f'<tr><td class="l"><b>{_e(s["name"])}</b></td><td class="mono" data-v="{_n(s["cost"])}">¥{_money(s["cost"])}</td>'
         f'<td class="mono up" data-v="{_n(s["roi"])}">{_n(s["roi"]):.2f}</td>'
         f'<td class="mono" data-v="{_n(s["breakeven"])}">'
-        f'{_be_txt(s["breakeven"], starred=(s.get("costSource") != "erp"))}</td>'
+        f'{_be_txt(s["breakeven"], starred=(s.get("costSource") != "erp"), warn=(s.get("costParams") or {}).get("costWarn") or "")}</td>'
         f'<td class="mono" data-v="{_n(s.get("growLine"))}">{_n(s.get("growLine")):.2f}</td>'
         f'<td class="mono" data-v="{_n(s.get("grossPerOrder"))}">{_num(s.get("grossPerOrder"), 1)}</td>'
         f'<td class="mono" data-v="{_n(s["cost"]) * 0.3}">¥{_money(_n(s["cost"]) * 0.3)}</td>'
@@ -1763,8 +1783,8 @@ def _cost_block(d) -> str:
                                f'本期花费 ¥{_money(x.get("cost"))}）' for x in neg[:6]) + '。')
     warn = cov.get("unitWarn") or []
     if warn:
-        parts.append('<b>成本口径待确认</b>（这些 SKU 的 ERP 数字与商智对不上，按 1:1 计算，'
-                     '结论请抽查后再落地）：' +
+        parts.append('<b>成本口径待确认</b>（这些 SKU 的 ERP 成本行与商品名/规格或件数对不上，'
+                     '已按规格纠正或回落全店口径，结论请抽查后再落地）：' +
                      "；".join(f'{_e(x.get("name") or x.get("skuId"))} — { _e(x.get("warn"))}' for x in warn[:6]) + '。')
     miss = cov.get("missing") or []
     if miss:
