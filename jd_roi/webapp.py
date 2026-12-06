@@ -2891,16 +2891,21 @@ function maobao(){
       if(!d.ok){ $('mbBody').innerHTML='<div class="warn">'+esc(d.error||'测算失败')+'</div>'; return; }
       var groups=d.groups||[], tot=d.total||{};
       var estimate=0; groups.forEach(function(g){ estimate += (g.shortfall||0); });
-      $('mbBody').innerHTML =
-        '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
-        + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
-        + '<div class="tm" style="margin:0">'
-        + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
-        + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
-        + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
-        + '<div class="hint" style="margin:8px 0 0">商智成交额多为券前/含补贴价，返利单收入是券后实付，'
-        + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
-        + mbActualCard(d.actual, estimate)
+      var hasRules = !!(d.rules && Object.keys(d.rules).length);
+      var estCard = hasRules
+        ? '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+          + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
+          + '<div class="tm" style="margin:0">'
+          + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
+          + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
+          + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
+          + '<div class="hint" style="margin:8px 0 0">商智成交额多为券前/含补贴价，返利单收入是券后实付，'
+          + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
+        : '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+          + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
+          + '<div class="hint" style="margin:0">该账号没有登记毛保线，只测算京东毛利，不判定补差。</div></div>';
+      $('mbBody').innerHTML = estCard
+        + ((hasRules || d.actual) ? mbActualCard(d.actual, estimate) : '')
         + '<div class="grid g2" style="margin-top:14px">'+groups.map(mbCard).join('')+'</div>'
         + '<div class="tm" style="margin-top:14px"><span>合计：成交 <b>'+fmt(tot.qty,'int')+'</b> 件</span>'
         + '<span>商智成交额 <b>¥'+fmt(tot.sale,'money')+'</b></span>'
@@ -2908,9 +2913,10 @@ function maobao(){
         + '<span>扣点前采购额 <b>¥'+fmt(tot.cost,'money')+'</b></span>'
         + '<span>京东毛利 <b>¥'+fmt(tot.profit,'money')+'</b></span>'
         + '<span>毛利率 <b>'+mbPct(tot.margin)+'</b></span>'
-        + '<span>预估补差合计 <b>¥'+fmt(estimate,'money')+'</b></span></div>'
+        + (hasRules ? '<span>预估补差合计 <b>¥'+fmt(estimate,'money')+'</b></span>' : '')
+        + '</div>'
         + mbTable(groups);
-      msg('毛保诊断：预估补差 ¥'+fmt(estimate,'money'));
+      msg(hasRules ? '毛保诊断：预估补差 ¥'+fmt(estimate,'money') : '毛保诊断：该账号未配置毛保线');
     })
     .catch(function(err){ $('mbBody').innerHTML='<div class="warn">'+esc(String(err))+'</div>'; });
 }
@@ -3139,7 +3145,7 @@ def _mb_bill_card(actual: dict, estimate: float) -> str:
         + ('<div class="tblwrap long" style="margin-top:12px"><table><thead><tr>'
            '<th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
            '<th class="n">收入</th><th class="n">成本</th><th class="n">毛利率</th>'
-           '<th class="n">10% 缺口</th></tr></thead><tbody>' + top
+           f'<th class="n">{_mb_num(t.get("threshold"), "pct")} 缺口</th></tr></thead><tbody>' + top
            + '</tbody></table></div>' if top else '')
         + '</div>')
 
@@ -3199,19 +3205,28 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         '<label class="fld">导入返利单 <input type="file" name="file" accept=".xlsx" required></label>'
         '<button class="btn mini" type="submit">导入并校准</button></form>')
 
-    return (
-        f'<div class="hint" style="margin:0 0 12px">{_e(acc_label)} · {_e(start)} ~ {_e(end)}'
-        + (f' · 利润缓存 {_e(saved_at)}' if saved_at else '') + '</div>'
-        + warn
-        + '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+    est_card = (
+        '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
         '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
         '<div class="tm" style="margin:0">'
         f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(estimate)}</b></span>'
         f'<span>收入系数 <b>{_mb_num(factor)}</b>（默认，逐 SKU 见表）</span>'
         f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
         '<div class="hint" style="margin:8px 0 0">商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
-        '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>'
-        + _mb_bill_card(actual, estimate)
+        '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>')
+    no_rule_card = (
+        '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+        '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
+        '<div class="hint" style="margin:0">该账号没有登记毛保线，只测算京东毛利，不判定补差。'
+        '需要判定时，在 <code>jd_roi/maobao.py</code> 的 <code>ACCOUNT_RULES</code> / '
+        '<code>LABEL_RULES</code> 里补上温层毛保线即可。</div></div>')
+
+    return (
+        f'<div class="hint" style="margin:0 0 12px">{_e(acc_label)} · {_e(start)} ~ {_e(end)}'
+        + (f' · 利润缓存 {_e(saved_at)}' if saved_at else '') + '</div>'
+        + warn
+        + (est_card if diag.get("rules") else no_rule_card)
+        + (_mb_bill_card(actual, estimate) if (diag.get("rules") or actual) else "")
         + '<div class="grid g2" style="margin-top:14px">' + "".join(_mb_group_card(g) for g in groups) + '</div>'
         + '<div class="tm" style="margin-top:14px">'
         f'<span>合计：成交 <b>{_mb_num(total.get("qty"), "int")}</b> 件</span>'
@@ -3220,7 +3235,8 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         f'<span>扣点前采购额 <b>¥{_mb_num(total.get("cost"))}</b></span>'
         f'<span>京东毛利额 <b>¥{_mb_num(total.get("profit"))}</b></span>'
         f'<span>京东毛利率 <b>{_mb_num(total.get("margin"), "pct")}</b></span>'
-        f'<span>预估补差合计 <b>¥{_mb_num(estimate)}</b></span></div>'
+        + (f'<span>预估补差合计 <b>¥{_mb_num(estimate)}</b></span>' if diag.get("rules") else "")
+        + '</div>'
         + table + upload
     )
 
@@ -3341,10 +3357,21 @@ async def maobao_import_bill(request: Request):
     acc = str(form.get("account") or "")
     start = str(form.get("start") or "")
     end = str(form.get("end") or "")
+    # account 直接进文件名，必须是已配置的账号 key，否则会把路径写歪
+    keys = [a["key"] for a in settings.ad_accounts()]
+    if acc not in keys:
+        print(f"[毛保] 忽略非法账号的上传: {acc!r}")
+        return RedirectResponse("/maobao", status_code=303)
+    back = f"/maobao?account={acc}&start={start}&end={end}"
     if not upload or not hasattr(upload, "read"):
-        return RedirectResponse(f"/maobao?account={acc}&start={start}&end={end}", status_code=303)
+        return RedirectResponse(back, status_code=303)
     raw = await upload.read()
-    suffix = Path(str(getattr(upload, "filename", "") or "bill.xlsx")).suffix or ".xlsx"
+    if not raw or len(raw) > 15 * 1024 * 1024:
+        print(f"[毛保] 返利单为空或超过 15MB（{len(raw or b'')} 字节），已忽略")
+        return RedirectResponse(back, status_code=303)
+    suffix = Path(str(getattr(upload, "filename", "") or "bill.xlsx")).suffix.lower()
+    if suffix not in (".xlsx", ".xlsm"):
+        suffix = ".xlsx"
     path = settings.TMP_DIR / f"maobao_bill_{acc}_{int(time.time())}{suffix}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(raw)
@@ -3359,6 +3386,10 @@ async def maobao_import_bill(request: Request):
             start, end = s, e
     except Exception as exc:  # noqa: BLE001
         print(f"[毛保] 导入返利单失败: {exc}")
+        try:  # 坏文件不留在 tmp 里
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
     return RedirectResponse(f"/maobao?account={acc}&start={start}&end={end}", status_code=303)
 
 

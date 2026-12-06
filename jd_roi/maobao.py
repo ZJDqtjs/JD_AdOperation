@@ -297,7 +297,9 @@ def diagnose(rows: list[dict], account_key: str | None = None,
     收入 = 商智成交额 × 收入系数（校准表优先）；
     成本 = 扣点前供货价 supplyGross（缺失时按 supply / 0.94 反推）。
     """
-    rules = rules_for(account_key, account_label) or DEFAULT_RATES
+    # 没配置毛保线的账号（如沛沛佳干货）不能套默认 10%/18%：那会把正常毛利
+    # 算成「补差」。保留空规则，页面只展示毛利，threshold=None 不判定触发。
+    rules = rules_for(account_key, account_label) or {}
     key = str(account_key or account_label or "")
     default_factor = factor_for(account_key, account_label)
     skus = (costs or {}).get("skus") or {}
@@ -365,8 +367,9 @@ def diagnose(rows: list[dict], account_key: str | None = None,
         qty_est = qty * qty_f
         cost = qty_est * unit_cost
         profit = revenue - cost
-        threshold = float(rules.get(temp) or 0)
-        sf = threshold * revenue - profit
+        raw_thr = rules.get(temp)
+        threshold = float(raw_thr) if raw_thr is not None else None
+        sf = (threshold * revenue - profit) if threshold is not None else 0.0
         item.update({
             "temp": temp, "unitProfit": round(profit / qty_est, 2) if qty_est else None,
             "sale": round(sale, 2), "revenue": round(revenue, 2),
@@ -387,9 +390,13 @@ def diagnose(rows: list[dict], account_key: str | None = None,
     for t in ("frozen", "normal"):
         g = groups[t]
         margin = (g["profit"] / g["revenue"]) if g["revenue"] else None
-        threshold = float(rules.get(t) or 0)
-        shortfall = max(0.0, threshold * g["revenue"] - g["profit"]) if margin is not None else 0.0
-        triggered = bool(margin is not None and margin < threshold) if threshold else False
+        raw_thr = rules.get(t)
+        threshold = float(raw_thr) if raw_thr is not None else None
+        if threshold is None or margin is None:
+            shortfall, triggered = 0.0, False
+        else:
+            shortfall = max(0.0, threshold * g["revenue"] - g["profit"])
+            triggered = margin < threshold
         g.update({
             "qty": g["qty"], "sale": round(g["sale"], 2),
             "revenue": round(g["revenue"], 2), "cost": round(g["cost"], 2),
