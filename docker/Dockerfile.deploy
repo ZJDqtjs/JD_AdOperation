@@ -10,12 +10,17 @@
 #   docker build -f docker/Dockerfile.deploy \
 #     --build-arg BASE_IMAGE=jd-roi:latest -t jd-roi:new .
 #
-# 换依赖（requirements.txt 变更）时仍需用根目录 Dockerfile 完整重建。
+# requirements.txt 有新增依赖时也走这个文件：会在基底镜像上补装 requirements，
+# 已满足的包直接跳过；只有连 PyPI 都访问不了时才需要根目录 Dockerfile 全量重建。
 
 ARG BASE_IMAGE=jd-roi:latest
 FROM ${BASE_IMAGE}
 
-# 只覆盖代码；config-default / entrypoint.sh / requirements 沿用基底镜像
+# 先装依赖再加代码，改了代码不会让依赖层失效
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+# 只覆盖代码；config-default / entrypoint.sh 沿用基底镜像
 COPY jd_roi /app/jd_roi
 
 # 冒烟：能 import 就说明依赖与新代码都就位（构建期失败比上线后白屏好）
