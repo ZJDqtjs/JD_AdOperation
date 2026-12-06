@@ -652,12 +652,35 @@ def _match_kw(order: dict, kw: str) -> bool:
     return match_query(hay, kw)
 
 
-def _match_sku(order: dict, sku: str) -> bool:
+def _sku_set(sku) -> set:
+    """把 sku 过滤条件解析成集合：支持单个字符串、逗号分隔字符串（多选）、列表。"""
     if not sku:
+        return set()
+    if isinstance(sku, str):
+        parts = sku.split(",")
+    else:
+        parts = [str(x) for x in sku]
+    return {p.strip() for p in parts if p and p.strip()}
+
+
+def _status_set(status) -> set:
+    """把 status 过滤条件解析成集合：支持单个状态、逗号分隔（多选）、列表。"""
+    if not status:
+        return set()
+    if isinstance(status, str):
+        parts = status.split(",")
+    else:
+        parts = [str(x) for x in status]
+    return {p.strip() for p in parts if p and p.strip()}
+
+
+def _match_sku(order: dict, sku) -> bool:
+    wanted = _sku_set(sku)
+    if not wanted:
         return True
     for it in (order.get("items") or []):
-        sid = it.get("skuId") or it.get("name") or ""
-        if sid == sku:
+        sid = str(it.get("skuId") or it.get("name") or "")
+        if sid in wanted:
             return True
     return False
 
@@ -668,13 +691,22 @@ _STATUS_ORDER = ["待出库", "锁定", "未付款", "已出库", "已完成", "
 def summary(start: str, end: str, keyword: str = "", status: str = "",
             key: str | None = None, start_time: str = "", end_time: str = "",
             sku: str = "") -> dict:
-    """读本地缓存，按区间 + 时刻 + 商品/关键词/状态过滤后汇总（纯本地，不发请求）。"""
+    """读本地缓存，按区间 + 时刻 + 商品/关键词/状态过滤后汇总（纯本地，不发请求）。
+    sku 传单个 skuId，或用逗号拼接多个 skuId 做多选（命中所选 SKU 任一即算）。
+    status 同理：单个状态名，或逗号拼接多个状态名（命中任一即算）。"""
     start, end = ds.norm_day(start), ds.norm_day(end)
     days = ds.day_span(start, end)
     accs = _accounts(key)
     kw = (keyword or "").strip().lower()
-    status = (status or "").strip()
-    sku = (sku or "").strip()
+    if isinstance(status, str):
+        status = status.strip()
+    else:
+        status = ",".join(sorted(_status_set(status)))
+    status_set = _status_set(status)
+    if isinstance(sku, str):
+        sku = sku.strip()
+    else:
+        sku = ",".join(sorted(_sku_set(sku)))
     # 下单时间 = 起日期 + 起时刻 ~ 止日期 + 止时刻（默认两边 16:00:00 就是跨日 24 小时窗口）
     st = _norm_time(start_time, "00:00:00")
     et = _norm_time(end_time, "23:59:59")
@@ -741,11 +773,11 @@ def summary(start: str, end: str, keyword: str = "", status: str = "",
                     ss["items"] += _i(o.get("skuTotalNum"))
                     ss["amount"] += _f(o.get("amount"))
 
-                # 再按状态过滤
-                if status and o.get("status") != status:
+                # 再按状态过滤（可多选，命中任一即可）
+                if status_set and st_name not in status_set:
                     continue
 
-                # 商品汇总：跟随时间 + 关键词 + 状态（但不受单个 SKU 选中限制，方便在货物之间点选切换）
+                # 商品汇总：跟随时间 + 关键词 + 状态（但不受 SKU 选中限制，方便在货物之间点选切换）
                 items = o.get("items") or []
                 base_amt = sum(_f(it.get("jdPrice")) * _i(it.get("num")) for it in items)
                 for it in items:

@@ -1,18 +1,25 @@
 # -*- coding: utf-8 -*-
 """京东毛保（毛利保证）测算。
 
-口径（与利润页「SKU 明细」同一份数据）：
-    平均前台价     利润行的 frontPrice（商智成交额 ÷ 成交件数）
-    扣点后采购价   利润行的 supply（ERP 到手结算价，已扣点）
-    京东毛利/件    = 平均前台价 − 扣点后采购价
-    京东毛利率     = Σ 成交件数 × 京东毛利/件 ÷ Σ 成交件数 × 扣点后采购价
-    触发毛保       = 毛利率 < 该温层的毛保线
-    需补利润       = 毛保线 × 总结算采购额 − 实际毛利额（触发时，京东要向我们要回的差额）
+2026-12 修正口径（用返利单 250860006 对账后）：
+    京东毛保 = 毛保线 × 收入 − (收入 − 成本)
+    收入     返利单里的「收入」= 消费者券后实付/京东实际销售金额；
+             商智成交额通常是券前/含补贴价，只能当预估，用 revenueFactor 折算。
+    成本     返利单里的「成本」≈ 扣点前供货价 supplyGross；
+             旧的「扣点后 supply」会系统性低估成本约 6%。
+    范围     按温层对应不同返利单（雨润禾常温 10%、冷冻 18%）；
+             整张返利单汇总后判定，高毛利 SKU 可以抵低毛利 SKU。
 
-雨润禾（账号 key=b）：常温品 10%、冷冻品 18%。
-温层判定：先查已登记的 SKU；未登记的按商品名关键词判断，默认常温。
+毛保表次月才下传，所以页面默认显示「预估毛保」；导入返利单后显示
+「实际毛保」并把每张 SKU 的 收入/商智成交额 比例写进校准表，
+下个月起预估会自动用上个月的校准系数。
 """
 from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from . import settings
 
 # 雨润禾的毛保线：低于该毛利率，京东会要求补到这条线
 ACCOUNT_RULES = {
@@ -21,6 +28,18 @@ ACCOUNT_RULES = {
 LABEL_RULES = {
     "雨润禾": {"normal": 0.10, "frozen": 0.18},
 }
+DEFAULT_RATES = {"normal": 0.10, "frozen": 0.18}
+
+# 商智成交额 → 京东毛保收入 的默认折算系数。
+# 2026-11 雨润禾返利单实测：13 个 SKU 的收入比商智成交额低约 13%，
+# 双11 低价期单 SKU 可低 16%+。没有校准表时先按 0.94 保守预估。
+REVENUE_FACTORS = {
+    "b": 0.94,
+    "雨润禾": 0.94,
+}
+DEFAULT_REVENUE_FACTOR = 1.0
+PLATFORM_RATE = 0.06          # supply = supplyGross × (1 - 扣点)
+CALIB_MIN, CALIB_MAX = 0.60, 1.40   # 校准系数范围，防止异常单把系数带飞
 
 TEMP_LABEL = {"frozen": "冷冻品", "normal": "常温品"}
 
@@ -77,12 +96,18 @@ def temp_of(sku_id, item_name: str = "") -> str:
 def page_rules(accounts: list[dict]) -> dict:
     """传给页面的规则（账号 key → 毛保线），以及温层判定表。"""
     rules = {}
+    factors = {}
     for a in accounts or []:
+        key = str(a.get("key"))
         r = rules_for(a.get("key"), a.get("label"))
         if r:
-            rules[str(a.get("key"))] = r
+            rules[key] = r
+        f = factor_for(a.get("key"), a.get("label"))
+        if f != DEFAULT_REVENUE_FACTOR:
+            factors[key] = f
     return {
         "rules": rules,
+        "factors": factors,
         "skuTypes": dict(SKU_TEMP),
         "normalWords": list(NORMAL_WORDS),
         "frozenWords": list(FROZEN_WORDS),
@@ -90,15 +115,200 @@ def page_rules(accounts: list[dict]) -> dict:
     }
 
 
+def factor_for(account_key=None, account_label=None) -> float:
+    key = str(account_key or "")
+    if key in REVENUE_FACTORS:
+        return float(REVENUE_FACTORS[key])
+    label = str(account_label or "")
+    if label in REVENUE_FACTORS:
+        return float(REVENUE_FACTORS[label])
+    return DEFAULT_REVENUE_FACTOR
+
+
+def _calib_path() -> Path:
+    return settings.DATA_DIR / "maobao_calib.json"
+
+
+def _bills_path() -> Path:
+    return settings.DATA_DIR / "maobao_bills.json"
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_calib() -> dict:
+    """{accountKey: {skuId: 收入/商智成交额}}"""
+    return _read_json(_calib_path())
+
+
+def calib_factor(account_key, sku_id, fallback: float) -> float:
+    v = (load_calib().get(str(account_key or "")) or {}).get(str(sku_id))
+    if isinstance(v, dict):
+        v = v.get("rev")
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return fallback
+    return f if CALIB_MIN <= f <= CALIB_MAX else fallback
+
+
+def bill_key(account_key: str, start: str, end: str) -> str:
+    return f"{account_key}|{start}|{end}"
+
+
+def load_bill(account_key: str, start: str, end: str) -> dict | None:
+    return _read_json(_bills_path()).get(bill_key(account_key, start, end))
+
+
+def import_bill(path: str | Path, rows: list[dict] | None = None,
+                account_key: str = "", rate: float | None = None) -> dict:
+    """读取返利单明细 xlsx，汇总收入/成本；有利润行时顺便校准收入系数。
+
+    返利单的「业务时间」决定它归属的区间，返回 total.start/end。
+    """
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    ws = wb["返利单明细"] if "返利单明细" in wb.sheetnames else wb.worksheets[0]
+    agg: dict[str, dict] = {}
+    bill_nos: set[str] = set()
+    dmin = dmax = ""
+    for r in ws.iter_rows(min_row=2, values_only=True):
+        if not r or not r[0]:
+            continue
+        sku = str(r[0]).strip()
+        try:
+            rev = float(r[1] or 0)
+            cost = float(r[2] or 0)
+            qty = float(r[5] or 0)
+        except (TypeError, ValueError):
+            continue
+        a = agg.setdefault(sku, {"qty": 0.0, "revenue": 0.0, "cost": 0.0,
+                                  "itemName": r[9] or ""})
+        a["qty"] += qty
+        a["revenue"] += rev
+        a["cost"] += cost
+        day = str(r[4] or "")[:10]
+        if len(day) == 10:
+            dmin = day if not dmin or day < dmin else dmin
+            dmax = day if not dmax or day > dmax else dmax
+        if r[19]:
+            bill_nos.add(str(r[19]).strip())
+    wb.close()
+
+    rate = float(rate if rate is not None else (DEFAULT_RATES.get("normal") or 0.10))
+    items = []
+    for sku, a in agg.items():
+        profit = a["revenue"] - a["cost"]
+        sf = rate * a["revenue"] - profit
+        items.append({"skuId": sku, "itemName": a["itemName"], "qty": int(a["qty"]),
+                      "revenue": round(a["revenue"], 2), "cost": round(a["cost"], 2),
+                      "profit": round(profit, 2),
+                      "margin": (profit / a["revenue"]) if a["revenue"] else None,
+                      "shortfall": round(sf, 2)})
+    items.sort(key=lambda x: -x["shortfall"])
+    rev = sum(a["revenue"] for a in agg.values())
+    cost = sum(a["cost"] for a in agg.values())
+    total = {"qty": int(sum(a["qty"] for a in agg.values())),
+             "revenue": round(rev, 2), "cost": round(cost, 2),
+             "profit": round(rev - cost, 2),
+             "margin": ((rev - cost) / rev) if rev else None,
+             "threshold": rate,
+             "shortfall": round(max(0.0, rate * rev - (rev - cost)), 2)}
+    out = {"ok": True, "billNo": "/".join(sorted(bill_nos)) or "—",
+           "start": dmin, "end": dmax, "items": items, "total": total,
+           "source": Path(path).name}
+
+    # 校准：收入 / 商智成交额
+    if rows and account_key:
+        sale_by_sku: dict[str, float] = {}
+        for r in rows or []:
+            try:
+                q = float(r.get("qty") or 0)
+                f = float(r.get("frontPrice") or 0)
+            except (TypeError, ValueError):
+                continue
+            if q > 0 and f > 0:
+                sale_by_sku[str(r.get("skuId"))] = sale_by_sku.get(str(r.get("skuId")), 0) + q * f
+        calib = load_calib()
+        bucket = calib.setdefault(str(account_key), {})
+        qty_by_sku: dict[str, float] = {}
+        for r in rows or []:
+            try:
+                q = float(r.get("qty") or 0)
+            except (TypeError, ValueError):
+                continue
+            if q > 0:
+                qty_by_sku[str(r.get("skuId"))] = qty_by_sku.get(str(r.get("skuId")), 0) + q
+        for it in items:
+            sale = sale_by_sku.get(it["skuId"]) or 0
+            if sale > 0:
+                ratio = it["revenue"] / sale
+                if CALIB_MIN <= ratio <= CALIB_MAX:
+                    entry = {"rev": round(ratio, 4)}
+                    q0 = qty_by_sku.get(it["skuId"]) or 0
+                    if q0 > 0 and it["qty"] > 0:
+                        entry["qty"] = round(it["qty"] / q0, 4)
+                        entry["cost"] = round(it["cost"] / it["qty"], 2)
+                    bucket[it["skuId"]] = entry
+        _write_json(_calib_path(), calib)
+
+    bills = _read_json(_bills_path())
+    bills[bill_key(str(account_key), dmin, dmax)] = out
+    _write_json(_bills_path(), bills)
+    return out
+
+
+def scan_docs_bills(account_key: str = "", rate: float | None = None,
+                    rows: list[dict] | None = None) -> list[dict]:
+    """自动导入 docs/ 与数据目录里还没导入过的「毛保-返利单号」明细表。"""
+    done = {(x.get("source") or "") for x in _read_json(_bills_path()).values()}
+    out = []
+    folders = [Path(settings.BASE_DIR) / "docs", Path(settings.DATA_DIR)]
+    seen: set[str] = set()
+    for folder in folders:
+        if not folder.exists():
+            continue
+        for p in sorted(folder.glob("*毛保*返利单号*.xlsx")):
+            if p.name in done or p.name in seen or p.name.startswith("~$"):
+                continue
+            seen.add(p.name)
+            try:
+                out.append(import_bill(p, rows=rows, account_key=account_key, rate=rate))
+            except Exception:  # noqa: BLE001  坏文件不阻断页面
+                continue
+    return out
+
+
 def diagnose(rows: list[dict], account_key: str | None = None,
-             account_label: str | None = None) -> dict:
-    """按温层汇总毛利并判定毛保；返回可直接渲染的字典。"""
-    rules = rules_for(account_key, account_label)
+             account_label: str | None = None, costs: dict | None = None,
+             start: str = "", end: str = "") -> dict:
+    """按温层汇总毛利并判定毛保；返回可直接渲染的字典。
+
+    收入 = 商智成交额 × 收入系数（校准表优先）；
+    成本 = 扣点前供货价 supplyGross（缺失时按 supply / 0.94 反推）。
+    """
+    # 没配置毛保线的账号（如沛沛佳干货）不能套默认 10%/18%：那会把正常毛利
+    # 算成「补差」。保留空规则，页面只展示毛利，threshold=None 不判定触发。
+    rules = rules_for(account_key, account_label) or {}
+    key = str(account_key or account_label or "")
+    default_factor = factor_for(account_key, account_label)
+    skus = (costs or {}).get("skus") or {}
+    calib = load_calib().get(key) or {}
     groups = {
         "frozen": {"temp": "frozen", "label": TEMP_LABEL["frozen"], "qty": 0,
-                   "sale": 0.0, "settle": 0.0, "profit": 0.0, "items": []},
+                   "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []},
         "normal": {"temp": "normal", "label": TEMP_LABEL["normal"], "qty": 0,
-                   "sale": 0.0, "settle": 0.0, "profit": 0.0, "items": []},
+                   "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []},
     }
     skipped: list[dict] = []
     for r in rows or []:
@@ -110,49 +320,106 @@ def diagnose(rows: list[dict], account_key: str | None = None,
             continue
         if qty <= 0:
             continue
+        sid = str(r.get("skuId"))
+        entry = calib.get(sid)
+        qty_f = 1.0
+        unit_cost = None
+        if isinstance(entry, dict):
+            rev_f = entry.get("rev", default_factor)
+            qty_f = entry.get("qty", 1.0)
+            unit_cost = entry.get("cost")
+        else:
+            rev_f = entry if entry is not None else default_factor
+        try:
+            rev_f = float(rev_f)
+            qty_f = float(qty_f)
+        except (TypeError, ValueError):
+            rev_f, qty_f = default_factor, 1.0
+        if not CALIB_MIN <= rev_f <= CALIB_MAX:
+            rev_f = default_factor
+        if not 0.5 <= qty_f <= 2.0:
+            qty_f = 1.0
+        c = skus.get(sid) or {}
+        try:
+            gross = float(c.get("supplyGross") or 0)
+        except (TypeError, ValueError):
+            gross = 0.0
+        if gross <= 0:
+            gross = supply / (1 - PLATFORM_RATE) if supply > 0 else 0.0
+        try:
+            unit_cost = float(unit_cost) if unit_cost else gross
+        except (TypeError, ValueError):
+            unit_cost = gross
+
         item = {"skuId": r.get("skuId"), "itemName": r.get("itemName") or "",
-                "qty": qty, "frontPrice": round(front, 2), "supply": round(supply, 2)}
-        if front <= 0 or supply <= 0:
-            item["reason"] = "缺平均前台价" if front <= 0 else "缺扣点后采购价"
+                "qty": qty, "qtyEst": round(qty * qty_f, 1),
+                "frontPrice": round(front, 2),
+                "supply": round(supply, 2), "supplyGross": round(gross, 2),
+                "unitCost": round(unit_cost, 2),
+                "factor": round(rev_f, 4), "qtyFactor": round(qty_f, 4)}
+        if front <= 0 or gross <= 0:
+            item["reason"] = "缺平均前台价" if front <= 0 else "缺扣点前供货价"
             skipped.append(item)
             continue
         temp = temp_of(r.get("skuId"), r.get("itemName") or "")
         sale = qty * front
-        settle = qty * supply
-        profit = sale - settle
-        item.update({"temp": temp, "unitProfit": round(front - supply, 2),
-                     "sale": round(sale, 2), "settle": round(settle, 2),
-                     "profit": round(profit, 2),
-                     "margin": (profit / settle) if settle else None})
+        revenue = sale * rev_f
+        qty_est = qty * qty_f
+        cost = qty_est * unit_cost
+        profit = revenue - cost
+        raw_thr = rules.get(temp)
+        threshold = float(raw_thr) if raw_thr is not None else None
+        sf = (threshold * revenue - profit) if threshold is not None else 0.0
+        item.update({
+            "temp": temp, "unitProfit": round(profit / qty_est, 2) if qty_est else None,
+            "sale": round(sale, 2), "revenue": round(revenue, 2),
+            "cost": round(cost, 2), "settle": round(cost, 2),
+            "profit": round(profit, 2),
+            "margin": (profit / revenue) if revenue else None,
+            "threshold": threshold, "shortfall": round(sf, 2),
+        })
         g = groups[temp]
         g["qty"] += qty
         g["sale"] += sale
-        g["settle"] += settle
+        g["revenue"] += revenue
+        g["cost"] += cost
         g["profit"] += profit
         g["items"].append(item)
 
     out_groups = []
-    for key in ("frozen", "normal"):
-        g = groups[key]
-        margin = (g["profit"] / g["settle"]) if g["settle"] else None
-        threshold = (rules or {}).get(key)
-        triggered = bool(threshold is not None and margin is not None and margin < threshold)
-        shortfall = max(0.0, threshold * g["settle"] - g["profit"]) if triggered else 0.0
+    for t in ("frozen", "normal"):
+        g = groups[t]
+        margin = (g["profit"] / g["revenue"]) if g["revenue"] else None
+        raw_thr = rules.get(t)
+        threshold = float(raw_thr) if raw_thr is not None else None
+        if threshold is None or margin is None:
+            shortfall, triggered = 0.0, False
+        else:
+            shortfall = max(0.0, threshold * g["revenue"] - g["profit"])
+            triggered = margin < threshold
         g.update({
             "qty": g["qty"], "sale": round(g["sale"], 2),
-            "settle": round(g["settle"], 2), "profit": round(g["profit"], 2),
+            "revenue": round(g["revenue"], 2), "cost": round(g["cost"], 2),
+            "settle": round(g["cost"], 2), "profit": round(g["profit"], 2),
             "margin": margin, "threshold": threshold,
             "triggered": triggered, "shortfall": round(shortfall, 2),
         })
-        g["items"].sort(key=lambda x: -(x.get("profit") or 0))
+        g["items"].sort(key=lambda x: -(x.get("shortfall") or 0))
         out_groups.append(g)
 
     total = {
         "qty": sum(g["qty"] for g in out_groups),
         "sale": round(sum(g["sale"] for g in out_groups), 2),
-        "settle": round(sum(g["settle"] for g in out_groups), 2),
+        "revenue": round(sum(g["revenue"] for g in out_groups), 2),
+        "cost": round(sum(g["cost"] for g in out_groups), 2),
+        "settle": round(sum(g["cost"] for g in out_groups), 2),
         "profit": round(sum(g["profit"] for g in out_groups), 2),
     }
-    total["margin"] = (total["profit"] / total["settle"]) if total["settle"] else None
+    total["margin"] = (total["profit"] / total["revenue"]) if total["revenue"] else None
+    actual = load_bill(key, start, end)
     return {"ok": True, "rules": rules, "groups": out_groups,
-            "total": total, "skipped": skipped}
+            "total": total, "skipped": skipped,
+            "factors": {k: (v.get("rev", default_factor) if isinstance(v, dict) else v)
+                        for k, v in calib.items()},
+            "defaultFactor": default_factor, "actual": actual,
+            "estimated": True}

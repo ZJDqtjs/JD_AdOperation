@@ -177,12 +177,117 @@ def sku_margin(aov: float, m: dict) -> dict:
 GROW_FACTOR = 1.25        # 放量线 = 保本线 × 1.25（例：全店口径 4.00 → 5.00）
 
 
-def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict | None = None) -> dict:
+# ---------------- 成本行 ↔ SKU 的规格校验 ----------------
+# 供货方按 skuId 返回成本行，但 ERP 里商品编码有可能挂在别的商品上：
+# 实测 100152947174（精选黑牛肝菌2斤）在成本表里叫「新鲜香蕈菌250g」，
+# 只按 skuId 取行就会拿 250g 香蕈菌的成本去算 2斤 的保本（算出 21.14，真实 6.18）。
+# 所以取到行之后必须校验「规格 + 名称主干」，对不上就拒绝，再按规格找回正确的行。
+_SPEC_UNITS = (("kg", 1000.0), ("公斤", 1000.0), ("千克", 1000.0),
+               ("斤", 500.0), ("g", 1.0), ("克", 1.0))
+# 主干归一化要去掉的词：包装/修饰 + **单位本身**。
+# 单位必须删（「精选黑牛肝菌2斤」主干应是「黑牛肝菌」，而不是「黑牛肝菌斤」），
+# 否则「黑牛肝菌斤」和「黑牛肝菌g」会被判成名称不符，把本来正确的成本行也拒掉。
+# 顺序上 kg 要排在 g 前面，避免 "1.2kg" 先被 g 吃掉留下 "1.2k"。
+_SPEC_NOISE = ("净重", "礼盒装", "礼盒", "特级", "精选", "新鲜", "有机", "冷冻", "速冻", "干货",
+               "公斤", "千克", "kg", "斤", "克", "g",
+               "袋", "包", "盒", "箱", "个", "件", "份", "装", "＋", "+")
+
+
+def _spec_grams(text: str) -> float:
+    """取名称里的规格克重：净重2斤→1000、1000g→1000、1.2kg→1200、3斤→1500；取不到返回 0。
+
+    优先取「净重」后面的数字（商品名常写成「单果60g+ 净重3斤」，第一个数字是单果不是规格）；
+    没有「净重」再取**第一个**命中的规格（「4.5斤50g＋」是「4.5斤装、单果50g+」，取 4.5斤）。
+    """
+    s = str(text or "").lower().replace(" ", "")
+    m = re.search(r"净重(\d+(?:\.\d+)?)(kg|公斤|千克|斤|g|克)", s)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)(kg|公斤|千克|斤|g|克)", s)
+    if not m:
+        return 0.0
+    v = float(m.group(1))
+    for unit, mul in _SPEC_UNITS:
+        if m.group(2) == unit:
+            return round(v * mul, 1)
+    return 0.0
+
+
+def _spec_core(text: str) -> str:
+    """去规格数字、空格与包装/修饰词后的商品主干：精选黑牛肝菌2斤 → 黑牛肝菌。"""
+    s = re.sub(r"[\d.]+", "", str(text or "").lower()).replace(" ", "")
+    for w in _SPEC_NOISE:
+        s = s.replace(w, "")
+    return s.strip()
+
+
+def _name_comparable(name: str) -> bool:
+    """名字里得真有中文才值得比：上游没有真实名时会用「SKU 123456」占位，比了全是假不符。"""
+    return bool(name) and re.search(r"[\u4e00-\u9fa5]", str(name)) is not None
+
+
+def _row_matches_sku(sku_name: str, row: dict) -> tuple[bool, str]:
+    """成本行是否属于这个 SKU：**只认规格**，规格取不到时不做判断。
+
+    为什么不比名称：同一商品在 ERP 与京东的叫法经常不同
+    （「京鲜生云南干七彩花生净重2斤」vs「京鲜生七彩花生2斤」、
+    「文玩小南瓜8个装·墨西哥彩葫芦」vs「墨西哥葫芦8个」），
+    拿名称当拒绝条件一上线就误伤 36 个正确成本行，全部回落全店口径。
+    实际遇到的两次错行（黑牛肝菌2斤、天麻3斤）都是**规格对不上**，规格判据已覆盖。
+    """
+    nm = str(sku_name or "").strip()
+    rn = str((row or {}).get("_name") or "").strip()
+    if not (_name_comparable(nm) and _name_comparable(rn)):
+        return True, ""                       # 名字缺失/是占位符 → 不做判断，保持原行为
+    g_sku, g_row = _spec_grams(nm), _spec_grams(rn)
+    if g_sku and g_row and abs(g_sku - g_row) > 1:
+        return False, f"规格不符（SKU「{nm}」{g_sku:g}g ≠ 成本行「{rn}」{g_row:g}g）"
+    return True, ""
+
+
+def _find_row_by_spec(costs: dict, sku_name: str, exclude_sid: str) -> tuple[dict, str]:
+    """按「规格 + 主干词」在成本表里找回正确的那行（同一商品换了链接时用）。
+
+    多个命中分两种：全是同名（同一商品的多个链接）→ 取销量最大的那条；
+    名字不同（多个商品都叫这个规格）→ 不猜，宁可回落全店口径。
+    """
+    c = _spec_core(sku_name)
+    if not c:
+        return {}, ""
+    g = _spec_grams(sku_name)
+    hits: list = []
+    for code, r in ((costs or {}).get("skus") or {}).items():
+        if str(code) == str(exclude_sid) or not isinstance(r, dict):
+            continue
+        rn = str(r.get("_name") or "").strip()
+        if not _name_comparable(rn) or _f(r.get("supply")) <= 0:
+            continue
+        g_row = _spec_grams(rn)
+        if g and g_row and abs(g_row - g) > 1:
+            continue
+        rc = _spec_core(rn)
+        if not (rc == c or c in rc or rc in c):
+            continue
+        hits.append((str(code), r))
+    if not hits:
+        return {}, ""
+    if len({str(r.get("_name") or "") for _, r in hits}) > 1:
+        return {}, ""                          # 多个不同商品都命中，不猜
+    hits.sort(key=lambda x: -_f(x[1].get("_qty")))
+    return hits[0][1], hits[0][0]
+
+
+def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict | None = None,
+                sku_name: str = "") -> dict:
     """取某个 SKU 的真实保本线；ERP 里查不到就回落全店口径（Excel / COST_MODEL）。
 
     unit_price 用「**前台件单价**」（商智成交额÷件数 = 消费者实付），没有件数就退回客单价：
     京准通 ROI 的分子就是这个前台成交额，分母必须与它同口径；
     到手结算价 supply 只是我们从中真正拿到的那部分（到手率一般 70%~95%），不能拿来当分母。
+
+    sku_name：该 SKU 的名称（商智口径）。**必须传** —— 用来校验成本行的规格/品名是否真的
+    属于这个 SKU：ERP 里商品编码可能挂错（实测 2斤黑牛肝菌的成本行叫「新鲜香蕈菌250g」），
+    只按 skuId 取行会把保本线算成 21.14（真实 6.18）。校验不过会按规格找回正确的行，
+    找不到则回落全店口径并在 costWarn 里说明，报表据此标 ⚠。
 
     units：每 1 个「京东售卖件」等于几个 ERP 计量单位（袋/盒）。默认 1；
     实测 1 才成立（按 ERP÷商智 的件数比换算会让到手结算价高于消费者实付），
@@ -192,16 +297,34 @@ def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict |
     units = units if units is not None else settings.costs_unit_map()
     d = (costs or {}).get("default") or {}
     row = ((costs or {}).get("skus") or {}).get(str(sid)) or {}
+    # 取到行先做「规格 + 品名」校验：对不上就拒绝，再按规格找回正确的行
+    cost_warn, cost_match = "", ""
+    if row:
+        ok, why = _row_matches_sku(sku_name, row)
+        if ok:
+            cost_match = str(sid)
+        else:
+            fb, fb_sid = _find_row_by_spec(costs, sku_name, str(sid))
+            if fb:
+                row = fb
+                cost_match = fb_sid
+                cost_warn = f"{why}，已按规格改用成本行 {fb_sid}「{fb.get('_name')}」"
+            else:
+                row = {}
+                cost_warn = f"{why}，且找不到同规格成本行，暂用全店口径"
     price = _f(unit_price)
     if price <= 0:
         price = _f(row.get("price")) or _f(m.get("refPrice")) or 1.0
     supply = _f(row.get("supply"))
     goods = _f(row.get("_goodsCost"), _f(row.get("goodsCost"), _f(d.get("goodsCost"))))
-    if supply <= 0 or goods <= 0:                   # 没接入该 SKU → 全店口径
+    if supply <= 0 or goods <= 0:                   # 没接入该 SKU（或被规格校验拒掉）→ 全店口径
         out = sku_margin(_f(unit_price) or _f(m.get("refPrice")), m)
         out["priceBasis"] = "store"
         out["unitFactor"] = 1.0
         out["unitFactorSource"] = "n/a"
+        out["costWarn"] = cost_warn
+        out["costMatch"] = ""
+        out["erpName"] = (row or {}).get("_name") or ""
         return out
     k = _f(row.get("unitsPerSale"))
     kf = "erp"
@@ -247,6 +370,8 @@ def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict |
         "erpName": row.get("_name") or "",
         "erpSource": row.get("_source") or "",
         "erpQty": _f(row.get("_qty")),
+        "costWarn": cost_warn,      # 成本行被规格校验拒掉的说明（报表标 ⚠）
+        "costMatch": cost_match,    # 实际采用的成本行 skuId（可能不等于本 SKU，见 costWarn）
         "unitFactor": round(k, 2),
         "unitFactorSource": kf,
         "priceBasis": "unit" if _f(unit_price) > 0 else "fallback",
@@ -699,7 +824,7 @@ def sku_rows(accts, model, costs=None):
             if e and _f(e.get("qty")) > 0:
                 unit_price = round(_f(e["amt"]) / _f(e["qty"]), 2)
                 break
-        cost = sku_cost_of(sid, unit_price or aovRef, model, costs, units)
+        cost = sku_cost_of(sid, unit_price or aovRef, model, costs, units, name)
         if not unit_price:
             # 商智该 SKU 在区间内没有成交件数：退到「广告客单价」，样本小时会很飘
             # （例：3 单 230 元 → 76.5，而商智真实前台件单价 56）。页面要标出来。
@@ -824,8 +949,14 @@ def _cost_coverage(skus: list, costs: dict) -> dict:
     erp = [s for s in skus if s.get("costSource") == "erp"]
     erp_cost = sum(_own(s) for s in erp)
     zero = [s for s in erp if _f(s.get("breakeven")) <= 0]
-    warn = [{"skuId": s["skuId"], "name": s["name"], "warn": (s.get("costParams") or {}).get("unitWarn")}
-            for s in erp if (s.get("costParams") or {}).get("unitWarn")]
+
+    def _warns(s):
+        """该 SKU 的成本口径提示：先报「成本行与本 SKU 不符」，再报单位/件数体检。"""
+        cp = s.get("costParams") or {}
+        return "；".join(x for x in (cp.get("costWarn"), cp.get("unitWarn")) if x)
+
+    warn = [{"skuId": s["skuId"], "name": s["name"], "warn": _warns(s)}
+            for s in skus if _warns(s)]
     missing = [{"skuId": s["skuId"], "name": s["name"], "cost": _own(s)}
                for s in skus if s.get("costSource") != "erp" and _own(s) > 0]
     missing.sort(key=lambda x: -x["cost"])

@@ -16,6 +16,8 @@
 
 API：
     GET  /api/status            运行状态 / 登录状态 / 最近一次任务
+    GET  /api/cps/days          CPS 按天缓存（团长活动订单明细，完成日口径）
+    GET  /api/cps/skus          区间 CPS 的按 SKU 明细（同上，拼按天缓存）
     GET  /api/coverage          按天数据覆盖情况
     GET  /api/analysis          区间分析 JSON
     GET  /api/industry/status   行业大盘缓存补齐进度
@@ -374,17 +376,43 @@ def dashboard(request: Request):
         "error": f'<span class="badge b-bad">失败</span>',
     }.get(login_state.get("state"), '<span class="badge b-idle">—</span>')
 
-    busy = "（正在抓取：%s）" % _e(run.get("progress") or "") if run.get("active") else ""
     lock = run.get("lock") or {}
+    # 任务中心过去只看「日抓取/补数」这一条任务线，团长活动、月度利润、花费抓取
+    # 只要占着浏览器登录态，这里仍显示「空闲」，但别的页面会拒绝抓取——两处对不上。
+    # 这里把所有会拿同一把 profile 锁的任务都算进来，如实显示谁在占用。
+    holders: list[str] = []
+    if run.get("active"):
+        holders.append("日抓取/补数")
+    try:
+        if (activity.runtime_status() or {}).get("active"):
+            holders.append("团长活动")
+    except Exception:  # noqa: BLE001
+        pass
+    for _runner, _name in ((_profit, "月度利润"), (_paycomm, "CPS 花费"),
+                           (_paycomm_spend, "京准通花费")):
+        try:
+            if (_runner.snapshot() or {}).get("running"):
+                holders.append(_name)
+        except Exception:  # noqa: BLE001
+            pass
+    if not holders and lock.get("locked") and lock.get("alive"):
+        holders.append("其它抓取")
+    busy = ""
     if run.get("active"):
         task_html = '<span class="badge b-warn">运行中</span>'
+    elif holders:
+        task_html = f'<span class="badge b-warn">占用中（{_e(holders[0])}）</span>'
     elif lock.get("stale"):
         task_html = '<span class="badge b-bad">锁卡死</span>'
     elif run.get("cancelled"):
         task_html = '<span class="badge b-warn">已取消</span>'
     else:
         task_html = '<span class="badge b-ok">空闲</span>'
-    if lock.get("locked") and not run.get("active"):
+    if holders:
+        task_hint = ("浏览器登录态正被 %s 使用（%s 开始），这期间其它抓取会被拒绝；"
+                     "等它结束再查，已有缓存仍可看"
+                     % ("、".join(holders), _e(lock.get("acquiredAt") or "-")))
+    elif lock.get("stale"):
         task_hint = ('抓取锁被占用（持有者 %s，开始于 %s），但没有存活的任务线程'
                      % (_e(lock.get("thread") or lock.get("name") or "未知"),
                         _e(lock.get("acquiredAt") or "-")))
@@ -1820,6 +1848,61 @@ def api_paycomm_spend_cache_delete(account: str | None = None, start: str = "", 
     return _paycomm_spend.delete_cache(account, start, end)
 
 
+@app.get("/api/cps/days")
+def api_cps_days(start: str = "", end: str = "", account: str = ""):
+    """CPS 按天缓存（团长活动订单明细，完成日口径）——ERP「广告利润」直接读这份。
+
+    与「花费一览 → CPS」的区间缓存不同：这里一次抓一天、按天落盘，任意区间/子区间
+    都能拼，不用每换一个区间就整段重抓；夜间任务每天补前一天，所以始终是活的。
+    缺天不报错：返回 missing / pending，调用方按已覆盖的天出数并标出缺口。
+    """
+    s, e = resolve_range(start, end, 30)
+    span = ds.day_span(s, e)
+    if not span:
+        return {"ok": False, "error": "区间为空"}
+    if len(span) > 400:
+        return {"ok": False, "error": "区间过长（最多 400 天）"}
+    keys = [a["key"] for a in settings.ad_accounts()]
+    if account:
+        if account not in keys:
+            return {"ok": False, "error": f"未知账号：{account}"}
+        keys = [account]
+    accounts = [activity.cps_days_summary(k, s, e) for k in keys]
+    return {"ok": True, "mode": "cps", "source": "activity_orders",
+            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "start": s, "end": e, "days": len(span),
+            "today": settings.today().isoformat(),
+            "accounts": accounts,
+            "total": round(sum(float(a.get("total") or 0) for a in accounts), 2)}
+
+
+@app.get("/api/cps/skus")
+def api_cps_skus(account: str = "", start: str = "", end: str = ""):
+    """区间 CPS 的按 SKU 明细（团长活动按天缓存拼出来，完成日口径）。
+
+    ERP 的「成交口径 · SKU」用它把 CPS 拆到 SKU。区间里缺任意一天就整段返回
+    ok=False（不让调用方拿别的区间凑数），ERP 会把这段算作没有明细并提示。
+    """
+    keys = [a["key"] for a in settings.ad_accounts()]
+    key = account or (keys[0] if keys else settings.MAIN_ACCOUNT)
+    if key not in keys:
+        return {"ok": False, "error": f"未知账号：{account}"}
+    s, e = resolve_range(start, end, 30)
+    if s > e:
+        return {"ok": False, "error": "起始日期不能晚于结束日期"}
+    data = activity.cps_payload(key, s, e)
+    if not data:
+        return {"ok": False, "error": "该区间按天缓存不完整"}
+    return {"ok": True, "mode": "cps", "source": "activity_orders",
+            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "account": key, "start": s, "end": e, "total": data.get("total"),
+            "rows": [{"sku": str(r.get("skuId") or ""),
+                      "name": r.get("itemName") or "",
+                      "amount": round(float(r.get("payCommAmount") or 0), 2),
+                      "orders": int(r.get("fiOrderCnt") or 0)}
+                     for r in data.get("rows") or [] if str(r.get("skuId") or "")]}
+
+
 # ================================================================ 缓存管理（二级页）
 # 四类缓存各自的落盘文件：paycomm_*.json / paycomm_spend_*.json / profit_*.json / industry_*.json
 CACHE_KINDS = [("all", "全部"), ("cps", "CPS 花费"), ("spend", "京准通花费"),
@@ -2727,137 +2810,115 @@ function sort(k){
 }
 
 /* ---------------- 毛保诊断（京东毛保） ---------------- */
-function mbConf(){ return (INIT.maobao || {}); }
-function mbRules(){
-  var key = $('pfAcc').value;
-  return (mbConf().rules || {})[key] || null;
-}
-function mbTemp(r){
-  var C = mbConf(), sid = String(r.skuId == null ? '' : r.skuId);
-  if((C.skuTypes || {})[sid]) return C.skuTypes[sid];
-  var nm = String(r.itemName || ''), i;
-  for(i=0;i<(C.normalWords || []).length;i++){
-    if(nm.indexOf(C.normalWords[i]) >= 0) return 'normal';
-  }
-  for(i=0;i<(C.frozenWords || []).length;i++){
-    if(nm.indexOf(C.frozenWords[i]) >= 0) return 'frozen';
-  }
-  return 'normal';
-}
+/* ---------------- 毛保诊断（京东毛保） ---------------- */
 function mbPct(v){
   var n = num(v); if(n===null) return '—';
   return (n*100).toFixed(2) + '%';
 }
-function mbGroupCard(g, rules){
-  var line = (rules && g.threshold!=null) ? mbPct(g.threshold) : '未配置';
-  var verdict;
-  if(!rules || g.threshold==null) verdict = '<span class="badge b-idle">未配置毛保线</span>';
-  else if(g.settle<=0) verdict = '<span class="badge b-idle">无结算数据</span>';
-  else if(g.triggered) verdict = '<span class="badge b-bad">触发毛保</span>';
-  else verdict = '<span class="badge b-ok">达标</span>';
-  return '<div class="card" style="margin-top:0">'
-    + '<h2 style="margin:0 0 10px;font-size:16px">'+esc(g.label)
-      + ' <span class="tagline">毛保线 '+esc(line)+'</span> '+verdict+'</h2>'
+function mbCard(g){
+  var line = (g.threshold==null) ? '未配置' : mbPct(g.threshold);
+  var verdict = (g.threshold==null) ? '<span class="badge b-idle">未配置毛保线</span>'
+    : ((g.revenue||0)<=0) ? '<span class="badge b-idle">无收入数据</span>'
+    : g.triggered ? '<span class="badge b-bad">触发毛保</span>'
+    : '<span class="badge b-ok">达标</span>';
+  var sf = g.triggered ? '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(g.shortfall,'money')+'</b></span>' : '';
+  return '<div class="card" style="margin-top:0"><h2 style="margin:0 0 10px;font-size:16px">'
+    + esc(g.label||'') + ' <span class="tagline">毛保线 '+esc(line)+'</span> '+verdict+'</h2>'
     + '<div class="tm" style="margin:0">'
-      + '<span>成交件数 <b>'+fmt(g.qty,'int')+'</b></span>'
-      + '<span>前台成交额 <b>¥'+fmt(g.sale,'money')+'</b></span>'
-      + '<span>结算采购额 <b>¥'+fmt(g.settle,'money')+'</b></span>'
-      + '<span>京东毛利额 <b>¥'+fmt(g.profit,'money')+'</b></span>'
-      + '<span>京东毛利率 <b>'+mbPct(g.margin)+'</b></span>'
-      + (rules && g.triggered ? '<span>需补利润 <b style="color:var(--redink)">¥'+fmt(g.shortfall,'money')+'</b></span>' : '')
+    + '<span>成交件数 <b>'+fmt(g.qty,'int')+'</b></span>'
+    + '<span>商智成交额 <b>¥'+fmt(g.sale,'money')+'</b></span>'
+    + '<span>预估毛保收入 <b>¥'+fmt(g.revenue,'money')+'</b></span>'
+    + '<span>扣点前采购额 <b>¥'+fmt(g.cost,'money')+'</b></span>'
+    + '<span>京东毛利额 <b>¥'+fmt(g.profit,'money')+'</b></span>'
+    + '<span>京东毛利率 <b>'+mbPct(g.margin)+'</b></span>' + sf
     + '</div></div>';
 }
 function mbTable(groups){
-  var rows = [];
-  groups.forEach(function(g){ g.items.forEach(function(it){ rows.push(it); }); });
-  if(!rows.length) return '<div class="hint" style="padding:12px 0">没有可用于测算的 SKU：需要同时有平均前台价与扣点后采购价。</div>';
-  var h = '<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
+  var rows=[];
+  (groups||[]).forEach(function(g){ (g.items||[]).forEach(function(it){ rows.push(it); }); });
+  if(!rows.length) return '<div class="hint" style="padding:12px 0">没有可用于测算的 SKU。</div>';
+  var h='<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
     + '<th class="l noSort">温层</th><th class="l noSort">SKU</th><th class="l noSort">商品名称</th>'
-    + '<th class="n noSort">成交件数</th><th class="n noSort">平均前台价</th><th class="n noSort">扣点后采购价</th>'
-    + '<th class="n noSort">京东毛利/件</th><th class="n noSort">京东毛利额</th><th class="n noSort">结算采购额</th>'
-    + '<th class="n noSort">毛利率</th></tr></thead><tbody>';
+    + '<th class="n noSort">商智件数</th><th class="n noSort">预估结算件数</th>'
+    + '<th class="n noSort">商智成交额</th><th class="n noSort">收入系数</th>'
+    + '<th class="n noSort">预估毛保收入</th><th class="n noSort">结算单价</th>'
+    + '<th class="n noSort">采购额</th><th class="n noSort">京东毛利</th><th class="n noSort">毛利率</th>'
+    + '<th class="n noSort">单SKU缺口</th></tr></thead><tbody>';
   rows.forEach(function(it){
     h += '<tr><td class="l">'+(it.temp==='frozen'?'冷冻':'常温')+'</td>'
       + '<td class="l"><b>'+esc(it.skuId)+'</b></td>'
       + '<td class="l nm" title="'+esc(it.itemName)+'">'+esc(it.itemName||'—')+'</td>'
       + '<td class="n">'+fmt(it.qty,'int')+'</td>'
-      + '<td class="n">¥'+fmt(it.frontPrice,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.supply,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.unitProfit,'money')+'</td>'
+      + '<td class="n">'+fmt(it.qtyEst,'int')+'</td>'
+      + '<td class="n">¥'+fmt(it.sale,'money')+'</td>'
+      + '<td class="n">'+fmt(it.factor)+'</td>'
+      + '<td class="n">¥'+fmt(it.revenue,'money')+'</td>'
+      + '<td class="n">¥'+fmt(it.unitCost,'money')+'</td>'
+      + '<td class="n">¥'+fmt(it.cost,'money')+'</td>'
       + '<td class="n">¥'+fmt(it.profit,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.settle,'money')+'</td>'
-      + '<td class="n">'+mbPct(it.margin)+'</td></tr>';
+      + '<td class="n">'+mbPct(it.margin)+'</td>'
+      + '<td class="n">'+fmt(it.shortfall,'money')+'</td></tr>';
   });
   return h+'</tbody></table></div>';
 }
+function mbActualCard(a, estimate){
+  if(!a) return '<div class="card" style="margin-top:14px;border-left:4px solid var(--amber)">'
+    + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保：尚未导入返利单</h2>'
+    + '<div class="hint" style="margin:0">返利单次月下传。上面是<b>预警预估</b>；收到后到「毛保诊断」页导入返利单，'
+    + '页面会自动重算实际补差并校准收入系数。</div></div>';
+  var t=a.total||{}, diff=(t.shortfall||0)-(estimate||0);
+  return '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
+    + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 '+esc(a.billNo||'')
+    + ' <span class="tagline">'+esc(a.start||'')+' ~ '+esc(a.end||'')+'</span></h2>'
+    + '<div class="tm" style="margin:0">'
+    + '<span>收入 <b>¥'+fmt(t.revenue,'money')+'</b></span>'
+    + '<span>成本 <b>¥'+fmt(t.cost,'money')+'</b></span>'
+    + '<span>毛利 <b>¥'+fmt(t.profit,'money')+'</b></span>'
+    + '<span>毛利率 <b>'+mbPct(t.margin)+'</b></span>'
+    + '<span>实际补差 <b style="color:var(--redink)">¥'+fmt(t.shortfall,'money')+'</b></span>'
+    + '<span>与预估差 <b>¥'+fmt(diff,'money')+'</b></span></div></div>';
+}
 function maobao(){
   if(!ROWS.length){ msg('先查询出利润明细，再做毛保诊断','bad'); return; }
-  var acc = $('pfAcc').value;
-  if(acc === 'all'){ msg('毛保诊断按账号结算，请先选择具体账号（例如雨润禾）','bad'); return; }
-  var rules = mbRules();
-  var groups = {
-    frozen:{temp:'frozen',label:'冷冻品',qty:0,sale:0,settle:0,profit:0,items:[]},
-    normal:{temp:'normal',label:'常温品',qty:0,sale:0,settle:0,profit:0,items:[]}
-  };
-  var skipped = [];
-  ROWS.forEach(function(r){
-    var qty = num(r.qty) || 0, front = num(r.frontPrice) || 0, supply = num(r.supply) || 0;
-    if(qty <= 0) return;
-    if(front <= 0 || supply <= 0){ skipped.push(r); return; }
-    var t = mbTemp(r);
-    var sale = qty*front, settle = qty*supply, profit = sale - settle;
-    var it = {skuId:r.skuId, itemName:r.itemName||'', temp:t, qty:qty,
-              frontPrice:front, supply:supply, unitProfit:front-supply,
-              sale:sale, settle:settle, profit:profit,
-              margin: settle>0 ? profit/settle : null};
-    var g = groups[t];
-    g.qty += qty; g.sale += sale; g.settle += settle; g.profit += profit; g.items.push(it);
-  });
-  ['frozen','normal'].forEach(function(k){
-    var g = groups[k];
-    g.margin = g.settle>0 ? g.profit/g.settle : null;
-    g.threshold = rules ? rules[k] : null;
-    g.triggered = !!(rules && g.threshold!=null && g.margin!=null && g.margin < g.threshold);
-    g.shortfall = g.triggered ? Math.max(0, g.threshold*g.settle - g.profit) : 0;
-    g.items.sort(function(a,b){ return b.profit - a.profit; });
-  });
-  var tot = {qty:0, sale:0, settle:0, profit:0};
-  ['frozen','normal'].forEach(function(k){
-    var g = groups[k];
-    tot.qty += g.qty; tot.sale += g.sale; tot.settle += g.settle; tot.profit += g.profit;
-  });
-  tot.margin = tot.settle>0 ? tot.profit/tot.settle : null;
-  var shortfall = groups.frozen.shortfall + groups.normal.shortfall;
-
-  var accLabel = (INIT.labels || {})[acc] || acc;
-  $('mbMeta').textContent = accLabel + ' · ' + $('pfStart').value + ' ~ ' + $('pfEnd').value;
-  var warn = '';
-  if(!rules){
-    warn = '<div class="warn" style="margin:0 0 14px">当前账号「'+esc(accLabel)+'」没有配置毛保线，下面只测算京东毛利，不判定触发。'
-      + '已配置：雨润禾（常温 &lt; 10%、冷冻 &lt; 18%）。</div>';
-  } else if(skipped.length){
-    warn = '<div class="warn" style="margin:0 0 14px">'+skipped.length+' 个 SKU 缺平均前台价或扣点后采购价，未计入测算：'
-      + skipped.slice(0,5).map(function(r){ return esc(r.skuId)+' '+esc(String(r.itemName||'').slice(0,16)); }).join('、')
-      + (skipped.length>5?' 等':'') + '。可先点「只更新 ERP 成本」再试。</div>';
-  }
-  $('mbBody').innerHTML = warn
-    + '<div class="grid g2">'+mbGroupCard(groups.frozen,rules)+mbGroupCard(groups.normal,rules)+'</div>'
-    + '<div class="tm" style="margin-top:14px"><span>合计：成交 <b>'+fmt(tot.qty,'int')+'</b> 件</span>'
-      + '<span>前台成交额 <b>¥'+fmt(tot.sale,'money')+'</b></span>'
-      + '<span>结算采购额 <b>¥'+fmt(tot.settle,'money')+'</b></span>'
-      + '<span>京东毛利额 <b>¥'+fmt(tot.profit,'money')+'</b></span>'
-      + '<span>京东毛利率 <b>'+mbPct(tot.margin)+'</b></span>'
-      + '<span>触发补差合计 <b>¥'+fmt(shortfall,'money')+'</b></span></div>'
-    + mbTable([groups.frozen, groups.normal])
-    + '<div class="note" style="margin-top:16px">'
-      + '<p><b>口径</b>：平均前台价取利润行；扣点后采购价 = ERP 到手结算价 supply。'
-      + '京东毛利/件 = 平均前台价 − 扣点后采购价；毛利率 = 京东毛利合计 ÷ 结算给我们的扣点后采购价合计。</p>'
-      + '<p><b>毛保</b>：雨润禾常温品低于 10%、冷冻品低于 18% 触发。'
-      + '需补利润 = 毛保线 × 结算采购额 − 实际毛利额，即京东要补到毛保线还差的利润。</p>'
-      + '<p><b>温层判定</b>：已登记 SKU 按登记表；未登记的按商品名关键词（冷冻/速冻/解冻/薯条/什锦/杂菜/毛豆/青豆/纳豆 → 冷冻，'
-      + '冻干 → 常温），都没有按常温。</p></div>';
+  var acc=$('pfAcc').value, s=$('pfStart').value, e=$('pfEnd').value;
+  $('mbMeta').textContent = ((INIT.labels||{})[acc]||acc) + ' · ' + s + ' ~ ' + e;
+  $('mbBody').innerHTML = '<div class="hint">正在按京东口径测算…</div>';
   $('mbModal').classList.add('open');
-  msg('毛保诊断：' + accLabel + '，触发补差 ¥' + fmt(shortfall,'money'));
+  fetch('/api/maobao/diagnose?account='+encodeURIComponent(acc)
+        + '&start='+encodeURIComponent(s)+'&end='+encodeURIComponent(e))
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if(!d.ok){ $('mbBody').innerHTML='<div class="warn">'+esc(d.error||'测算失败')+'</div>'; return; }
+      var groups=d.groups||[], tot=d.total||{};
+      var estimate=0; groups.forEach(function(g){ estimate += (g.shortfall||0); });
+      var hasRules = !!(d.rules && Object.keys(d.rules).length);
+      var estCard = hasRules
+        ? '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+          + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
+          + '<div class="tm" style="margin:0">'
+          + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
+          + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
+          + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
+          + '<div class="hint" style="margin:8px 0 0">商智成交额多为券前/含补贴价，返利单收入是券后实付，'
+          + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
+        : '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+          + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
+          + '<div class="hint" style="margin:0">该账号没有登记毛保线，只测算京东毛利，不判定补差。</div></div>';
+      $('mbBody').innerHTML = estCard
+        + ((hasRules || d.actual) ? mbActualCard(d.actual, estimate) : '')
+        + '<div class="grid g2" style="margin-top:14px">'+groups.map(mbCard).join('')+'</div>'
+        + '<div class="tm" style="margin-top:14px"><span>合计：成交 <b>'+fmt(tot.qty,'int')+'</b> 件</span>'
+        + '<span>商智成交额 <b>¥'+fmt(tot.sale,'money')+'</b></span>'
+        + '<span>预估毛保收入 <b>¥'+fmt(tot.revenue,'money')+'</b></span>'
+        + '<span>扣点前采购额 <b>¥'+fmt(tot.cost,'money')+'</b></span>'
+        + '<span>京东毛利 <b>¥'+fmt(tot.profit,'money')+'</b></span>'
+        + '<span>毛利率 <b>'+mbPct(tot.margin)+'</b></span>'
+        + (hasRules ? '<span>预估补差合计 <b>¥'+fmt(estimate,'money')+'</b></span>' : '')
+        + '</div>'
+        + mbTable(groups);
+      msg(hasRules ? '毛保诊断：预估补差 ¥'+fmt(estimate,'money') : '毛保诊断：该账号未配置毛保线');
+    })
+    .catch(function(err){ $('mbBody').innerHTML='<div class="warn">'+esc(String(err))+'</div>'; });
 }
 function closeMaobao(){ var m = $('mbModal'); if(m) m.classList.remove('open'); }
 window.PF = {run:run, refetch:refetch, exp:exp, expView:expView, dim:dim, sort:sort,
@@ -3028,14 +3089,14 @@ def _mb_group_card(g: dict) -> str:
     threshold = g.get("threshold")
     if threshold is None:
         badge = '<span class="badge b-idle">未配置毛保线</span>'
-    elif (g.get("settle") or 0) <= 0:
-        badge = '<span class="badge b-idle">无结算数据</span>'
+    elif (g.get("revenue") or 0) <= 0:
+        badge = '<span class="badge b-idle">无收入数据</span>'
     elif g.get("triggered"):
         badge = '<span class="badge b-bad">触发毛保</span>'
     else:
         badge = '<span class="badge b-ok">达标</span>'
     line = _mb_num(threshold, "pct") if threshold is not None else "未配置"
-    shortfall = (f'<span>需补利润 <b style="color:var(--redink)">¥{_mb_num(g.get("shortfall"))}</b></span>'
+    shortfall = (f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(g.get("shortfall"))}</b></span>'
                  if g.get("triggered") else "")
     return (
         '<div class="card" style="margin-top:0">'
@@ -3043,28 +3104,68 @@ def _mb_group_card(g: dict) -> str:
         f' <span class="tagline">毛保线 {_e(line)}</span> {badge}</h2>'
         '<div class="tm" style="margin:0">'
         f'<span>成交件数 <b>{_mb_num(g.get("qty"), "int")}</b></span>'
-        f'<span>前台成交额 <b>¥{_mb_num(g.get("sale"))}</b></span>'
-        f'<span>结算采购额 <b>¥{_mb_num(g.get("settle"))}</b></span>'
+        f'<span>商智成交额 <b>¥{_mb_num(g.get("sale"))}</b></span>'
+        f'<span>预估毛保收入 <b>¥{_mb_num(g.get("revenue"))}</b></span>'
+        f'<span>扣点前采购额 <b>¥{_mb_num(g.get("cost"))}</b></span>'
         f'<span>京东毛利额 <b>¥{_mb_num(g.get("profit"))}</b></span>'
         f'<span>京东毛利率 <b>{_mb_num(g.get("margin"), "pct")}</b></span>'
         f'{shortfall}</div></div>'
     )
 
 
-def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "") -> str:
+def _mb_bill_card(actual: dict, estimate: float) -> str:
+    if not actual:
+        return ('<div class="card" style="margin-top:14px;border-left:4px solid var(--amber)">'
+                '<h2 style="margin:0 0 8px;font-size:16px">实际毛保：尚未导入返利单</h2>'
+                '<div class="hint" style="margin:0">返利单次月才下传。下面金额是用商智 + ERP 成本做的'
+                '<b>预警预估</b>；收到返利单后点「导入返利单」，页面会自动重算实际补差并校准收入系数。</div></div>')
+    t = actual.get("total") or {}
+    diff = float(t.get("shortfall") or 0) - float(estimate or 0)
+    items = actual.get("items") or []
+    top = "".join(
+        f'<tr><td class="l"><b>{_e(it.get("skuId"))}</b></td>'
+        f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
+        f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
+        f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
+        f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
+        f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
+        f'<td class="n">¥{_mb_num(it.get("shortfall"))}</td></tr>'
+        for it in items[:8])
+    return (
+        '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
+        f'<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 {_e(actual.get("billNo"))}'
+        f' <span class="tagline">{_e(actual.get("start"))} ~ {_e(actual.get("end"))}</span></h2>'
+        '<div class="tm" style="margin:0">'
+        f'<span>收入 <b>¥{_mb_num(t.get("revenue"))}</b></span>'
+        f'<span>成本 <b>¥{_mb_num(t.get("cost"))}</b></span>'
+        f'<span>毛利 <b>¥{_mb_num(t.get("profit"))}</b></span>'
+        f'<span>毛利率 <b>{_mb_num(t.get("margin"), "pct")}</b></span>'
+        f'<span>实际补差 <b style="color:var(--redink)">¥{_mb_num(t.get("shortfall"))}</b></span>'
+        f'<span>与预估差 <b>¥{_mb_num(diff)}</b></span></div>'
+        + ('<div class="tblwrap long" style="margin-top:12px"><table><thead><tr>'
+           '<th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
+           '<th class="n">收入</th><th class="n">成本</th><th class="n">毛利率</th>'
+           f'<th class="n">{_mb_num(t.get("threshold"), "pct")} 缺口</th></tr></thead><tbody>' + top
+           + '</tbody></table></div>' if top else '')
+        + '</div>')
+
+
+def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "",
+             acc_key: str = "") -> str:
     groups = diag.get("groups") or []
     total = diag.get("total") or {}
     skipped = diag.get("skipped") or []
-    shortfall = sum(float(g.get("shortfall") or 0) for g in groups)
+    estimate = sum(float(g.get("shortfall") or 0) for g in groups)
+    actual = diag.get("actual")
+    factor = diag.get("defaultFactor") or 1.0
 
     warn = ""
     if not diag.get("rules"):
-        warn = ('<div class="warn">当前账号「' + _e(acc_label) + '」没有配置毛保线，下面只测算京东毛利，不判定触发。'
-                '已配置：雨润禾（常温 &lt; 10%、冷冻 &lt; 18%）。</div>')
+        warn = ('<div class="warn">当前账号「' + _e(acc_label) + '」没有配置毛保线，下面只测算京东毛利，不判定触发。</div>')
     elif skipped:
         names = "、".join(f'{_e(x.get("skuId"))} {_e(str(x.get("itemName") or "")[:16])}'
                          for x in skipped[:5])
-        warn = (f'<div class="warn">{len(skipped)} 个 SKU 缺平均前台价或扣点后采购价，未计入测算：'
+        warn = (f'<div class="warn">{len(skipped)} 个 SKU 缺平均前台价或扣点前供货价，未计入测算：'
                 f'{names}{" 等" if len(skipped) > 5 else ""}。可先到「月度利润」点「只更新 ERP 成本」再试。</div>')
 
     rows = []
@@ -3076,40 +3177,86 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
                 f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
                 f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
                 f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
-                f'<td class="n">¥{_mb_num(it.get("frontPrice"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("supply"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("unitProfit"))}</td>'
+                f'<td class="n">{_mb_num(it.get("qtyEst"), "int")}</td>'
+                f'<td class="n">¥{_mb_num(it.get("sale"))}</td>'
+                f'<td class="n">{_mb_num(it.get("factor"))}</td>'
+                f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
+                f'<td class="n">¥{_mb_num(it.get("unitCost"))}</td>'
+                f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
                 f'<td class="n">¥{_mb_num(it.get("profit"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("settle"))}</td>'
                 f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
+                f'<td class="n">{_mb_num(it.get("shortfall"))}</td>'
                 '</tr>')
     table = ('<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
              '<th class="l">温层</th><th class="l">SKU</th><th class="l">商品名称</th>'
-             '<th class="n">成交件数</th><th class="n">平均前台价</th><th class="n">扣点后采购价</th>'
-             '<th class="n">京东毛利/件</th><th class="n">京东毛利额</th><th class="n">结算采购额</th>'
-             '<th class="n">毛利率</th></tr></thead><tbody>'
-             + ("".join(rows) or '<tr><td class="l" colspan="10">没有可用于测算的 SKU：需要同时有平均前台价与扣点后采购价。</td></tr>')
+             '<th class="n">商智件数</th><th class="n">预估结算件数</th>'
+             '<th class="n">商智成交额</th><th class="n">收入系数</th>'
+             '<th class="n">预估毛保收入</th><th class="n">结算单价</th>'
+             '<th class="n">采购额</th><th class="n">京东毛利</th><th class="n">毛利率</th>'
+             '<th class="n">单SKU缺口</th></tr></thead><tbody>'
+             + ("".join(rows) or '<tr><td class="l" colspan="13">没有可用于测算的 SKU</td></tr>')
              + '</tbody></table></div>')
+
+    upload = (
+        '<form method="post" action="/maobao/bill" enctype="multipart/form-data" style="margin-top:14px">'
+        f'<input type="hidden" name="account" value="{_e(acc_key)}">'
+        f'<input type="hidden" name="start" value="{_e(start)}">'
+        f'<input type="hidden" name="end" value="{_e(end)}">'
+        '<label class="fld">导入返利单 <input type="file" name="file" accept=".xlsx" required></label>'
+        '<button class="btn mini" type="submit">导入并校准</button></form>')
+
+    est_card = (
+        '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+        '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
+        '<div class="tm" style="margin:0">'
+        f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(estimate)}</b></span>'
+        f'<span>收入系数 <b>{_mb_num(factor)}</b>（默认，逐 SKU 见表）</span>'
+        f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
+        '<div class="hint" style="margin:8px 0 0">商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
+        '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>')
+    no_rule_card = (
+        '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+        '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
+        '<div class="hint" style="margin:0">该账号没有登记毛保线，只测算京东毛利，不判定补差。'
+        '需要判定时，在 <code>jd_roi/maobao.py</code> 的 <code>ACCOUNT_RULES</code> / '
+        '<code>LABEL_RULES</code> 里补上温层毛保线即可。</div></div>')
 
     return (
         f'<div class="hint" style="margin:0 0 12px">{_e(acc_label)} · {_e(start)} ~ {_e(end)}'
         + (f' · 利润缓存 {_e(saved_at)}' if saved_at else '') + '</div>'
         + warn
-        + '<div class="grid g2">' + "".join(_mb_group_card(g) for g in groups) + '</div>'
+        + (est_card if diag.get("rules") else no_rule_card)
+        + (_mb_bill_card(actual, estimate) if (diag.get("rules") or actual) else "")
+        + '<div class="grid g2" style="margin-top:14px">' + "".join(_mb_group_card(g) for g in groups) + '</div>'
         + '<div class="tm" style="margin-top:14px">'
         f'<span>合计：成交 <b>{_mb_num(total.get("qty"), "int")}</b> 件</span>'
-        f'<span>前台成交额 <b>¥{_mb_num(total.get("sale"))}</b></span>'
-        f'<span>结算采购额 <b>¥{_mb_num(total.get("settle"))}</b></span>'
+        f'<span>商智成交额 <b>¥{_mb_num(total.get("sale"))}</b></span>'
+        f'<span>预估毛保收入 <b>¥{_mb_num(total.get("revenue"))}</b></span>'
+        f'<span>扣点前采购额 <b>¥{_mb_num(total.get("cost"))}</b></span>'
         f'<span>京东毛利额 <b>¥{_mb_num(total.get("profit"))}</b></span>'
         f'<span>京东毛利率 <b>{_mb_num(total.get("margin"), "pct")}</b></span>'
-        f'<span>触发补差合计 <b>¥{_mb_num(shortfall)}</b></span></div>'
-        + table
+        + (f'<span>预估补差合计 <b>¥{_mb_num(estimate)}</b></span>' if diag.get("rules") else "")
+        + '</div>'
+        + table + upload
     )
+
+
+def _maobao_diag(acc: str, start: str, end: str) -> dict | None:
+    data = _profit.load_cached(acc, start, end)
+    if not data:
+        return None
+    costs = settings.load_costs(start, end)
+    rules = maobao.rules_for(acc, data.get("accountLabel"))
+    rate = float((rules or {}).get("normal") or 0.10)
+    maobao.scan_docs_bills(account_key=acc, rate=rate,
+                           rows=data.get("rows") or [])
+    return maobao.diagnose(data.get("rows") or [], acc,
+                           data.get("accountLabel"), costs, start, end)
 
 
 @app.get("/maobao", response_class=HTMLResponse)
 def maobao_page(request: Request):
-    """毛保诊断（京东毛保）独立页：读本地利润缓存，按温层判定是否触发毛保。"""
+    """毛保诊断（京东毛保）独立页：预估用商智+ERP，实际用已导入返利单。"""
     q = request.query_params
     keys = [a["key"] for a in settings.ad_accounts()]
     labels = {a["key"]: (a.get("label") or a["key"]) for a in settings.ad_accounts()}
@@ -3128,16 +3275,16 @@ def maobao_page(request: Request):
         f'{"（未配置毛保线）" if not maobao.rules_for(k) else ""}</option>'
         for k in keys)
 
-    data = _profit.load_cached(acc, start, end)
-    if not data:
+    diag = _maobao_diag(acc, start, end)
+    if not diag:
         body = ('<div class="warn">本地没有 '
                 f'{_e(start)} ~ {_e(end)} 的 {_e(labels.get(acc, acc))} 利润缓存。先到 '
                 f'<a href="/profit?account={_e(acc)}&start={_e(start)}&end={_e(end)}">月度利润</a>'
                 ' 查询这个区间（有缓存秒出），再回本页诊断。</div>')
     else:
-        diag = maobao.diagnose(data.get("rows") or [], acc, labels.get(acc))
-        body = _mb_html(diag, data.get("accountLabel") or labels.get(acc, acc),
-                        start, end, data.get("savedAt") or "")
+        cached = _profit.load_cached(acc, start, end) or {}
+        body = _mb_html(diag, cached.get("accountLabel") or labels.get(acc, acc),
+                        start, end, cached.get("savedAt") or "", acc)
 
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3149,8 +3296,8 @@ def maobao_page(request: Request):
   <div class="eyebrow">{report2.SPIKE_SVG}毛保</div>
   <h1>毛保诊断 · 京东毛保测算</h1>
   <div class="metaline">
-    <span>京东毛利 = 平均前台价 − 扣点后采购价</span><span class="dot"></span>
-    <span>数据与「月度利润」同一份本地缓存</span>
+    <span>毛保 = 毛保线 × 收入 −（收入 − 扣点前供货价）</span><span class="dot"></span>
+    <span>返利单次月下传，本月先给预警预估</span>
   </div>
   <div class="actions">
     <a class="btn ghost mini" href="/profit?account={_e(acc)}&start={_e(start)}&end={_e(end)}">月度利润 →</a>
@@ -3172,15 +3319,78 @@ def maobao_page(request: Request):
 <div style="margin-top:18px">{body}</div>
 
 <div class="note" style="margin-top:18px">
-  <p><b>口径</b>：平均前台价取利润行（商智成交额 ÷ 成交件数）；扣点后采购价 = ERP 到手结算价。
-     京东毛利/件 = 平均前台价 − 扣点后采购价；毛利率 = 京东毛利合计 ÷ 结算给我们的扣点后采购价合计。</p>
-  <p><b>毛保</b>：雨润禾常温品低于 10%、冷冻品低于 18% 触发。
-     需补利润 = 毛保线 × 结算采购额 − 实际毛利额，即京东要补到毛保线还差的利润。</p>
-  <p><b>温层判定</b>：已登记 SKU 按登记表；未登记的按商品名关键词（冷冻 / 速冻 / 解冻 / 薯条 / 什锦蔬菜 /
-     欧式杂菜 / 毛豆 / 青豆 / 纳豆 → 冷冻，冻干 → 常温），都没有按常温。</p>
+  <p><b>口径</b>：预估收入 = 商智成交额 × 收入系数（导入返利单后按「返利单收入 ÷ 商智成交额」逐 SKU 校准，默认 0.94）；
+     预估结算件数 = 商智件数 × 件数系数（返利单结算件数 ÷ 商智件数）；
+     成本 = 预估结算件数 × 结算单价（返利单成本 ÷ 结算件数；未校准时用扣点前供货价 supplyGross）。
+     京东毛利率 = 毛利 ÷ 收入；补差 = 毛保线 × 收入 − 毛利。</p>
+  <p><b>毛保线</b>：雨润禾常温品 10%、冷冻品 18%，按温层分别汇总判定，高毛利 SKU 可抵低毛利 SKU。</p>
+  <p><b>为什么预估会偏低</b>：商智成交额多为券前/含补贴价，返利单收入是券后实际销售金额，双11 期间差距可达 15%+；
+     返利单只包含特定采销范围，程序按温层全量预估，范围也可能不同。收到返利单后请导入，以实际金额为准。</p>
 </div>
 
 </div></body></html>""")
+
+
+@app.get("/api/maobao/diagnose")
+def api_maobao_diagnose(account: str = "", start: str = "", end: str = ""):
+    """利润页「毛保诊断」弹窗走同一套后端口径，避免 JS 再算一遍旧公式。"""
+    keys = [a["key"] for a in settings.ad_accounts()]
+    acc = account or next((k for k in keys if maobao.rules_for(k)), settings.MAIN_ACCOUNT)
+    if acc not in keys:
+        acc = settings.MAIN_ACCOUNT
+    d1, d2 = _last_month_range()
+    try:
+        s, e = profit.norm_range(start or d1, end or d2)
+    except ValueError:
+        s, e = d1, d2
+    diag = _maobao_diag(acc, s, e)
+    if not diag:
+        return JSONResponse({"ok": False, "error": "该区间没有利润缓存，请先到「月度利润」查询"}, status_code=404)
+    return JSONResponse(diag)
+
+
+@app.post("/maobao/bill")
+async def maobao_import_bill(request: Request):
+    """上传返利单明细 xlsx：按业务时间归档、重算实际补差并校准收入系数。"""
+    form = await request.form()
+    upload = form.get("file")
+    acc = str(form.get("account") or "")
+    start = str(form.get("start") or "")
+    end = str(form.get("end") or "")
+    # account 直接进文件名，必须是已配置的账号 key，否则会把路径写歪
+    keys = [a["key"] for a in settings.ad_accounts()]
+    if acc not in keys:
+        print(f"[毛保] 忽略非法账号的上传: {acc!r}")
+        return RedirectResponse("/maobao", status_code=303)
+    back = f"/maobao?account={acc}&start={start}&end={end}"
+    if not upload or not hasattr(upload, "read"):
+        return RedirectResponse(back, status_code=303)
+    raw = await upload.read()
+    if not raw or len(raw) > 15 * 1024 * 1024:
+        print(f"[毛保] 返利单为空或超过 15MB（{len(raw or b'')} 字节），已忽略")
+        return RedirectResponse(back, status_code=303)
+    suffix = Path(str(getattr(upload, "filename", "") or "bill.xlsx")).suffix.lower()
+    if suffix not in (".xlsx", ".xlsm"):
+        suffix = ".xlsx"
+    path = settings.TMP_DIR / f"maobao_bill_{acc}_{int(time.time())}{suffix}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    rules = maobao.rules_for(acc)
+    rate = float((rules or {}).get("normal") or 0.10)
+    cached = _profit.load_cached(acc, start, end) or {}
+    try:
+        out = maobao.import_bill(path, rows=cached.get("rows") or [],
+                                 account_key=acc, rate=rate)
+        s, e = out.get("start"), out.get("end")
+        if s and e:
+            start, end = s, e
+    except Exception as exc:  # noqa: BLE001
+        print(f"[毛保] 导入返利单失败: {exc}")
+        try:  # 坏文件不留在 tmp 里
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return RedirectResponse(f"/maobao?account={acc}&start={start}&end={end}", status_code=303)
 
 
 @app.post("/api/profit/run")
@@ -4751,6 +4961,28 @@ PRICE_CSS = """
 .pwrtlist{max-height:302px;overflow:auto;border:1px solid var(--hair);
   border-radius:var(--r-md);margin-top:10px}
 .pwrtlist thead th{position:sticky;top:0;z-index:2;background:var(--soft)}
+.pwrtsplit{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:10px}
+.pwrtsplit .pwrtcol{min-width:0}
+.pwrtsplit .pwrthead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;
+  font-size:12.5px;font-weight:600;margin-bottom:6px;padding:0 2px}
+.pwrtsplit .pwrthead .sub{font-size:11.5px;font-weight:400;color:var(--muted2)}
+.pwrtsplit .pwrtlist{margin-top:0}
+.pwrtsplit .pwrtlist th,.pwrtsplit .pwrtlist td{padding:7px 6px;font-size:12px;white-space:nowrap}
+.pwrtsplit .pwrtlist td.l{white-space:normal}
+.pwrtsplit .pwrtlist .nm{max-width:205px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:12px;line-height:1.35}
+.pwrtsplit .pwrtlist .id{font-size:10.5px;color:var(--muted2);font-family:var(--mono)}
+.pwrtsplit .pwrtempty{padding:24px 12px;text-align:center;color:var(--muted2);font-size:12px;
+  border:1px solid var(--hair);border-radius:var(--r-md);background:var(--soft)}
+@media(max-width:1100px){.pwrtsplit{grid-template-columns:1fr}}
+.pwitemcell{display:flex;align-items:center;gap:6px;min-width:0}
+.pwitemcell .pwitemtxt{min-width:0;flex:1}
+.pwcopy{flex:0 0 auto;width:22px;height:22px;padding:0;border-radius:6px;
+  border:1px solid var(--hair);background:var(--canvas);color:var(--muted);
+  font-size:12px;font-weight:600;line-height:20px;text-align:center;cursor:pointer;
+  transition:all .15s}
+.pwcopy:hover{border-color:var(--primary);color:var(--primary);background:var(--soft)}
+.pwcopy.ok{border-color:#2E9E5B;color:#2E9E5B;background:#eefaf2}
 .pwsub{font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5;
   white-space:nowrap}
 .pwspark{width:118px;height:26px;display:block;margin-left:auto}
@@ -4810,6 +5042,127 @@ function skuLink(sid){
        + ' target="_blank" rel="noopener noreferrer"'
        + ' onclick="event.stopPropagation()" title="在新标签打开京东商品页">'
        + esc(s) + '</a>';
+}
+/* 分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」），hover/复制仍保留完整标题 */
+var SN_BRANDS = ['京鲜生', '京地达', '沛沛佳'];
+var SN_PRODUCTS = [
+  '普罗旺斯西红柿', '紫罗兰车厘番茄', '车厘番茄', '紫拇指小玉米', '拇指小玉米', '拇指玉米',
+  '花糯小玉米', '脱皮甜糯玉米粒', '水果甜玉米段', '水果玉米段', '水果玉米粒', '甜玉米粒', '水果玉米',
+  '铁棍山药片', '牛奶小芋头', '黑紫土豆', '天山雪莲果', '哈斯牛油果', '磨皮去芯莲子',
+  '黑牛肝菌片', '黑牛肝菌', '黑牛肝', '紫皮独头蒜', '独头蒜', '蒜独头蒜',
+  '冻干黑花生', '七彩冻干花生', '干七彩花生', '黑花生粒', '晒干黑花生', '黑花生', '七彩花生',
+  '文玩小南瓜', '水果西芹', '包浆豆腐', '五指毛桃', '速冻毛豆粒', '速冻甜青豆粒', '蔬菜礼包',
+  '毛豆粒', '甜青豆粒', '什锦蔬菜', '冷冻细薯条', '细薯条', '椴木小银耳', '小银耳',
+  '松茸干片', '鹿茸菇', '羊肚菌', '虫草花', '鸡油菌', '金耳菌', '黑木耳', '鲜百合',
+  '娃娃菜', '佛手柑', '冰糖橙', '西兰苔', '彩椒', '天麻', '党参', '茯苓', '黄芪', '香菇', '葫芦'
+];
+var SN_ALIAS = {
+  '普罗旺斯西红柿': '普罗旺斯番茄',
+  '紫罗兰车厘番茄': '车厘番茄',
+  '脱皮甜糯玉米粒': '脱皮玉米粒',
+  '水果甜玉米段': '甜玉米段',
+  '磨皮去芯莲子': '去芯莲子',
+  '蒜独头蒜': '独头蒜',
+  '晒干黑花生': '黑花生',
+  '干七彩花生': '七彩花生',
+  '速冻毛豆粒': '毛豆粒',
+  '速冻甜青豆粒': '甜青豆粒',
+  '冷冻细薯条': '细薯条',
+  '椴木小银耳': '小银耳',
+  '黑牛肝': '黑牛肝菌'
+};
+function shortName(raw){
+  var s = String(raw == null ? '' : raw).trim();
+  if(!s) return '';
+  var brand = '', rest = s, i;
+  for(i = 0; i < SN_BRANDS.length; i++){
+    if(rest.indexOf(SN_BRANDS[i]) === 0){
+      brand = SN_BRANDS[i];
+      rest = rest.slice(brand.length);
+      break;
+    }
+  }
+  rest = rest.replace(/^[\s·•]*(?:精选|甄选|惠选)[\s·•]*/, '');
+
+  var specs = [], singleSpecs = [];
+  function grabSingle(_, v){
+    var val = String(v || '').replace(/\s+/g, '');
+    if(val && singleSpecs.indexOf(val) < 0) singleSpecs.push(val);
+    return ' ';
+  }
+  var masked = rest.replace(/(?:单果径?|果径|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|cm|mm)\+?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g)\+?)/gi, grabSingle);
+
+  var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*\/\s*[袋盒包])?)/i);
+  if(mWt) specs.push(mWt[1].replace(/\s+/g, ''));
+
+  var mCnt = masked.match(/(\d+\s*[粒个包])(?:装)?/);
+  if(mCnt){
+    var cval = mCnt[1].replace(/\s+/g, '');
+    if((!mWt || /[粒个]$/.test(cval)) && specs.indexOf(cval) < 0) specs.push(cval);
+  }
+  for(i = 0; i < singleSpecs.length; i++){
+    if(specs.indexOf(singleSpecs[i]) < 0) specs.push(singleSpecs[i]);
+  }
+  if(!singleSpecs.length){
+    var mGrade = rest.match(/(特大果|超大果|大果|中果|小果|大片)/);
+    if(mGrade) specs.push(mGrade[1]);
+  }
+
+  var bestIdx = 1e9, bestLen = 0, prod = '';
+  for(i = 0; i < SN_PRODUCTS.length; i++){
+    var p = SN_PRODUCTS[i], idx = rest.indexOf(p);
+    if(idx >= 0 && (idx < bestIdx || (idx === bestIdx && p.length > bestLen))){
+      bestIdx = idx; bestLen = p.length;
+      prod = SN_ALIAS[p] || p;
+    }
+  }
+  if(!prod){
+    var tmp = rest.trim()
+      .replace(/^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|安徽|河南焦作|四川|山东|福建|广西|贵州)+/, '')
+      .replace(/^(?:当季|新鲜|鲜|干货|1\/4|原味|精选|甄选|惠选)+/, '');
+    tmp = tmp.split(/(?:净重|\d+(?:\.\d+)?\s*(?:斤|kg|g|个|粒|包)|\s+)/)[0].trim();
+    prod = (tmp || rest).slice(0, 8);
+  }
+  return [brand, prod].concat(specs).filter(Boolean).join(' ');
+}
+/* 行首 @ 复制按钮：一键复制链接 / 商品名 / 前台价 / 拥服（取最近一次团长活动，无则 12+3） */
+function copyBtn(sku, name, price){
+  var s = String(sku == null ? '' : sku);
+  var nm = String(name == null ? '' : name);
+  var p = num(price);
+  var rate = (INIT.rates && INIT.rates[s]) ? INIT.rates[s] : '12+3';
+  return '<button type="button" class="pwcopy"'
+    + ' data-sku="' + esc(s) + '"'
+    + ' data-name="' + esc(nm) + '"'
+    + ' data-price="' + (p !== null ? esc(String(Number(p.toFixed(2)))) : '') + '"'
+    + ' title="复制商品信息（拥服 ' + esc(rate) + '）"'
+    + ' onclick="PW.copy(this,event)">@</button>';
+}
+function fallbackCopy(txt){
+  try {
+    var ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, txt.length);
+    var ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch(e) { return false; }
+}
+function copyText(txt, done){
+  if(navigator.clipboard && window.isSecureContext){
+    navigator.clipboard.writeText(txt).then(function(){ done(true); }, function(){
+      done(fallbackCopy(txt));
+    });
+  } else {
+    done(fallbackCopy(txt));
+  }
 }
 /* 活动图标：只展示秒杀 */
 var PB_LBL = {seckill:'秒杀'};
@@ -4921,7 +5274,7 @@ function rowHtml(r){
   var pp = num(r.probePrice);
   var showPrice = pp !== null ? pp : r.priceLatest;
   return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)">'
-    + '<td class="l"><div class="pwsku">'+img
+    + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+img
       + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(r.itemName||'—')+'</div>'
       + '<div class="id">'+skuLink(r.skuId)+'</div></div></div></td>'
     + '<td><span class="pwcur">'+money(showPrice)+'</span>'
@@ -5212,41 +5565,64 @@ function loadRt(acc){
         var pp = num(r.probePrice);
         return pp !== null ? pp : num(r.price);
       }
+      function diffOf(r){
+        var f = frontOf(r), c = num(r.cmpPrice);
+        return (f !== null && c !== null) ? (f - c) : (num(r.price) - c);
+      }
       list.sort(function(a2, b2){
-        return Math.abs(frontOf(b2) - num(b2.cmpPrice))
-             - Math.abs(frontOf(a2) - num(a2.cmpPrice));
+        return Math.abs(diffOf(b2)) - Math.abs(diffOf(a2));
       });
       if(!list.length){
         box.innerHTML = '<div class="pwsub">今天还没有「变动超过 ¥1」的 SKU。</div>';
         return;
       }
-      box.innerHTML = '<div class="pwrtlist"><table><thead><tr>'
-        + '<th class="l noSort">商品（变动超过 ¥1 的 ' + list.length + ' 个，按变动金额排序）</th>'
-        + '<th class="n noSort">今日前台价</th><th class="n noSort">昨日同刻</th>'
-        + '<th class="n noSort">变动</th><th class="l noSort">活动图标</th>'
-        + '<th class="n noSort">今日件数</th>'
-        + '</tr></thead><tbody>'
-        + list.map(function(r){
-            var pp = num(r.probePrice), sp = num(r.price);
-            var front = (pp !== null ? pp : sp);
-            var cmp = num(r.cmpPrice);
-            var d = (front !== null && cmp !== null) ? front - cmp : null;
-            var extra = d === null ? '' : ((d > 0 ? '+' : '') + fx(d, 2) + ' 元');
-            var pct = (d !== null && cmp) ? (d / cmp * 100) : r.changePct;
-            return '<tr class="pwrow" data-sku="' + esc(r.skuId)
-              + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
-              + '<td class="l"><div class="nm" title="' + esc(r.itemName) + '">'
-              + esc(r.itemName || r.skuId) + '</div>'
-              + '<div class="id">' + skuLink(r.skuId) + '</div></td>'
-              + '<td title="' + esc(r.probePriceText || '') + '">'
-              + '<span class="pwcur">' + money(front) + '</span>'
-              + '</td>'
-              + '<td>' + money(r.cmpPrice) + '</td>'
-              + '<td>' + pctCell(pct, extra) + '</td>'
-              + '<td class="l">' + badges(r.probeBadges, r.probeSeckill) + '</td>'
-              + '<td>' + cnt(r.qty) + '</td></tr>';
-          }).join('')
-        + '</tbody></table></div>';
+      var downList = [], upList = [];
+      list.forEach(function(r){
+        var d = diffOf(r);
+        if(d < 0 || (d === 0 && num(r.price) < num(r.cmpPrice))) downList.push(r);
+        else upList.push(r);
+      });
+      function renderRtSide(title, cls, items, emptyTxt){
+        var head = '<div class="pwrthead"><span class="' + cls + '">' + title + '</span>'
+          + '<span class="sub">变动超过 ¥1 的 ' + items.length + ' 个 · 按变动金额排序</span></div>';
+        if(!items.length){
+          return '<div class="pwrtcol">' + head + '<div class="pwrtempty">' + emptyTxt + '</div></div>';
+        }
+        return '<div class="pwrtcol">' + head
+          + '<div class="pwrtlist"><table><thead><tr>'
+          + '<th class="l noSort">商品</th>'
+          + '<th class="n noSort">今日前台价</th><th class="n noSort">昨日同刻</th>'
+          + '<th class="n noSort">变动</th><th class="l noSort">活动图标</th>'
+          + '<th class="n noSort">今日件数</th>'
+          + '</tr></thead><tbody>'
+          + items.map(function(r){
+              var pp = num(r.probePrice), sp = num(r.price);
+              var front = (pp !== null ? pp : sp);
+              var cmp = num(r.cmpPrice);
+              var d = (front !== null && cmp !== null) ? front - cmp : null;
+              var extra = d === null ? '' : ((d > 0 ? '+' : '') + fx(d, 2) + ' 元');
+              var pct = (d !== null && cmp) ? (d / cmp * 100) : r.changePct;
+              return '<tr class="pwrow" data-sku="' + esc(r.skuId)
+                + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
+                + '<td class="l"><div class="pwitemcell">'
+                + copyBtn(r.skuId, r.itemName, front)
+                + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">'
+                + esc(shortName(r.itemName) || r.skuId) + '</div>'
+                + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
+                + '<td title="' + esc(r.probePriceText || '') + '">'
+                + '<span class="pwcur">' + money(front) + '</span>'
+                + '</td>'
+                + '<td>' + money(r.cmpPrice) + '</td>'
+                + '<td>' + pctCell(pct, extra) + '</td>'
+                + '<td class="l">' + badges(r.probeBadges, r.probeSeckill) + '</td>'
+                + '<td>' + cnt(r.qty) + '</td></tr>';
+            }).join('')
+          + '</tbody></table></div></div>';
+      }
+      box.innerHTML = '<div class="pwrtsplit">'
+        + renderRtSide('降价榜', 'down', downList, '今天还没有降价超过 ¥1 的 SKU')
+        + renderRtSide('涨价榜', 'up', upList, '今天还没有涨价超过 ¥1 的 SKU')
+        + '</div>';
       // 降价的行自动探寻一次（每次会话只自动跑一次，结果当天复用）；
       // 如果服务端已经有探寻任务在跑（刷新页面 / 另一个标签），接着显示进度
       var drops = list.filter(function(r){
@@ -5288,41 +5664,55 @@ function qtyRank(j){
     + '截至 <b>' + esc(j.at || '—') + '</b>'
     + '　件数增加 <span class="up">' + cnt(up) + '</span> / 减少 <span class="down">' + cnt(down) + '</span>'
     + '　<span class="flat">只列今日/昨日同刻件数 ≥3 的 SKU，按变动件数排序</span>';
-  all.sort(function(a, b){
+  var cmpQtyItem = function(a, b){
     var x = Math.abs(b.d) - Math.abs(a.d);
     if(x !== 0) return x;
     return Math.abs(b.pct || 0) - Math.abs(a.pct || 0);
-  });
-  var list = all.slice(0, 10);
-  if(!list.length){
+  };
+  var downAll = all.filter(function(x){ return x.d < 0; }).sort(cmpQtyItem);
+  var upAll = all.filter(function(x){ return x.d > 0; }).sort(cmpQtyItem);
+  if(!downAll.length && !upAll.length){
     box.innerHTML = '<div class="pwsub">今天还没有可比的销量数据。</div>';
     return;
   }
-  box.innerHTML = '<div class="pwrtlist"><table><thead><tr>'
-    + '<th class="l noSort">商品（销量变动前 10）</th>'
-    + '<th class="n noSort">今日件数</th><th class="n noSort">昨日同刻</th>'
-    + '<th class="n noSort">变动件数</th><th class="n noSort">变动幅度</th>'
-    + '<th class="n noSort">今日前台价</th></tr></thead><tbody>'
-    + list.map(function(x){
-        var r = x.r;
-        var pp = num(r.probePrice), sp = num(r.price);
-        var front = pp !== null ? pp : sp;
-        var dcls = x.d > 0 ? 'up' : (x.d < 0 ? 'down' : 'flat');
-        var dtxt = (x.d > 0 ? '+' : '') + cnt(x.d);
-        var pct = x.pct !== null ? pctCell(x.pct, '') : '<span class="flat">新增</span>';
-        var hasBadge = (r.probeBadges && r.probeBadges.length)
-          || (r.probeSeckill && num(r.probeSeckill.price) !== null);
-        var priceCell = pp !== null
-          ? (money(pp) + (hasBadge ? ' ' + badges(r.probeBadges, r.probeSeckill) : ''))
-          : money(sp);
-        return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
-          + '<td class="l"><div class="nm" title="' + esc(r.itemName) + '">' + esc(r.itemName || r.skuId) + '</div>'
-          + '<div class="id">' + skuLink(r.skuId) + '</div></td>'
-          + '<td>' + cnt(x.q) + '</td><td>' + cnt(x.c) + '</td>'
-          + '<td><span class="' + dcls + '">' + dtxt + '</span></td>'
-          + '<td>' + pct + '</td><td>' + priceCell + '</td></tr>';
-      }).join('')
-    + '</tbody></table></div>';
+  function renderQtySide(title, cls, items, total, emptyTxt){
+    var head = '<div class="pwrthead"><span class="' + cls + '">' + title + '</span>'
+      + '<span class="sub">前 ' + items.length + ' / 共 ' + total + ' 个 · 按变动件数排序</span></div>';
+    if(!items.length){
+      return '<div class="pwrtcol">' + head + '<div class="pwrtempty">' + emptyTxt + '</div></div>';
+    }
+    return '<div class="pwrtcol">' + head
+      + '<div class="pwrtlist"><table><thead><tr>'
+      + '<th class="l noSort">商品</th>'
+      + '<th class="n noSort">今日件数</th><th class="n noSort">昨日同刻</th>'
+      + '<th class="n noSort">变动件数</th><th class="n noSort">变动幅度</th>'
+      + '<th class="n noSort">今日前台价</th></tr></thead><tbody>'
+      + items.map(function(x){
+          var r = x.r;
+          var pp = num(r.probePrice), sp = num(r.price);
+          var dcls = x.d > 0 ? 'up' : (x.d < 0 ? 'down' : 'flat');
+          var dtxt = (x.d > 0 ? '+' : '') + cnt(x.d);
+          var pct = x.pct !== null ? pctCell(x.pct, '') : '<span class="flat">新增</span>';
+          var hasBadge = (r.probeBadges && r.probeBadges.length)
+            || (r.probeSeckill && num(r.probeSeckill.price) !== null);
+          var priceCell = pp !== null
+            ? (money(pp) + (hasBadge ? ' ' + badges(r.probeBadges, r.probeSeckill) : ''))
+            : money(sp);
+          return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
+            + '<td class="l"><div class="pwitemcell">'
+            + copyBtn(r.skuId, r.itemName, pp !== null ? pp : sp)
+            + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.skuId) + '</div>'
+            + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
+            + '<td>' + cnt(x.q) + '</td><td>' + cnt(x.c) + '</td>'
+            + '<td><span class="' + dcls + '">' + dtxt + '</span></td>'
+            + '<td>' + pct + '</td><td>' + priceCell + '</td></tr>';
+        }).join('')
+      + '</tbody></table></div></div>';
+  }
+  box.innerHTML = '<div class="pwrtsplit">'
+    + renderQtySide('销量下降榜', 'down', downAll.slice(0, 10), downAll.length, '暂无销量下降的 SKU')
+    + renderQtySide('销量上涨榜', 'up', upAll.slice(0, 10), upAll.length, '暂无销量上涨的 SKU')
+    + '</div>';
 }
 
 /* 自动探寻：本会话只触发一次，跳过 15 分钟内已探过的 SKU（服务端也会再筛一遍） */
@@ -5481,8 +5871,10 @@ function loadSnap(acc){
             var chgExtra = num(r.todayChange) !== null
               ? ((r.todayChange > 0 ? '+' : '') + fx(r.todayChange, 2) + ' 元') : '';
             return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
-              + '<td class="l"><div class="nm" title="' + esc(r.itemName) + '">' + esc(r.itemName || r.skuId) + '</div>'
-              + '<div class="id">' + skuLink(r.skuId) + '</div></td>'
+              + '<td class="l"><div class="pwitemcell">'
+              + copyBtn(r.skuId, r.itemName, tp !== null ? tp : r.priceLatest)
+              + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.skuId) + '</div>'
+              + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
               + '<td>' + todayCell + '</td>'
               + '<td>' + money(r.priceLatest)
                 + (snapSub ? '<div class="pwsub">' + snapSub + '</div>' : '') + '</td>'
@@ -5541,6 +5933,27 @@ window.PW = {
     window.PW.pick(tr);
   },
   render: render,
+  copy: function(btn, ev){
+    if(ev) ev.stopPropagation();
+    var sku = btn.getAttribute('data-sku') || '';
+    var name = btn.getAttribute('data-name') || sku;
+    var price = btn.getAttribute('data-price') || '—';
+    var rate = (INIT.rates && INIT.rates[sku]) ? INIT.rates[sku] : '12+3';
+    var txt = 'https://item.jd.com/' + sku + '.html\n'
+      + name + '\n'
+      + '前台价' + price + '\n'
+      + '拥服' + rate;
+    copyText(txt, function(ok){
+      if(!ok){ msg('复制失败，请检查浏览器剪贴板权限', true); return; }
+      btn.classList.add('ok');
+      btn.textContent = '✓';
+      clearTimeout(btn._t);
+      btn._t = setTimeout(function(){
+        btn.classList.remove('ok');
+        btn.textContent = '@';
+      }, 1200);
+    });
+  },
   /* 立刻抓一次今日实时（只抓商智这一个报表） */
   rtFetch: function(){
     var m = $('pwRtMsg');
@@ -5941,6 +6354,32 @@ try{
 """
 
 
+def _latest_cp_rates(keys: list[str]) -> dict[str, str]:
+    """从团长活动历史报名明细里提取每个 SKU 最近一次的「佣金+服务费」（如 '12+3'）。"""
+    def _fmt(v) -> str:
+        f = float(v)
+        return str(int(f)) if f == int(f) else f"{f:.2f}".rstrip("0").rstrip(".")
+
+    rates: dict[str, str] = {}
+    try:
+        rows = activity.load_signups(keys)
+    except Exception:  # noqa: BLE001
+        return rates
+    for r in rows:
+        sku = str(r.get("skuId") or "").strip()
+        if not sku or sku in rates:
+            continue
+        comm = r.get("commission")
+        fee = r.get("serviceFee")
+        if comm is None or fee is None:
+            continue
+        try:
+            rates[sku] = f"{_fmt(comm)}+{_fmt(fee)}"
+        except (TypeError, ValueError):
+            continue
+    return rates
+
+
 @app.get("/price", response_class=HTMLResponse)
 def price_page(request: Request):
     """SKU 前台价：逐日看每个 SKU 的「成交金额 ÷ 成交件数」怎么变。
@@ -5968,7 +6407,8 @@ def price_page(request: Request):
         f'<option value="{_e(a["key"])}"{" selected" if a["key"] == acc else ""}>'
         f'{_e(a.get("label"))}</option>' for a in settings.ad_accounts())
     init = {"api": "/api/price", "account": acc, "today": _today().isoformat(),
-            "start": start.isoformat(), "end": end.isoformat()}
+            "start": start.isoformat(), "end": end.isoformat(),
+            "rates": _latest_cp_rates(keys)}
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SKU 前台价 · 京东广告运营</title>
@@ -6432,6 +6872,7 @@ POP_CSS = """
 .prod-card .pc-bar{height:4px;border-radius:99px;background:var(--soft);overflow:hidden}
 .prod-card .pc-bar i{display:block;height:100%;border-radius:99px;background:var(--accent);opacity:.78}
 .prod-card .pc-tags{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.prod-card .pc-pick{font-size:10.5px;font-weight:600;color:var(--accent);margin-left:auto;white-space:nowrap}
 .pc-tag{font-size:10.5px;padding:1px 6px;border-radius:999px;background:var(--canvas);
   color:var(--muted);border:1px solid var(--hair);font-family:var(--mono)}
 .pc-tag.t-pending{background:var(--tealbg);color:var(--tealink);border-color:transparent;font-weight:600}
@@ -6501,7 +6942,7 @@ POP_CSS = """
 POP_JS = r"""
 (function(){
 var INIT = window.POP_INIT || {};
-var STATE = {status: '', sku: '', skuLabel: '', prodView: 'cards', lastData: null};
+var STATE = {statuses: [], skus: [], skuLabels: {}, prodView: 'cards', lastData: null};
 function $(id){ return document.getElementById(id); }
 function esc(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
@@ -6509,6 +6950,7 @@ function esc(s){
   });
 }
 function qarg(s){ return esc(JSON.stringify(String(s == null ? '' : s))); }
+function isPicked(sid){ return STATE.skus.indexOf(String(sid == null ? '' : sid)) >= 0; }
 function num(n){ return (n == null || isNaN(n)) ? '—' : Number(n).toLocaleString('zh-CN'); }
 function money(n){
   if(n == null || isNaN(n)) return '—';
@@ -6554,8 +6996,8 @@ function params(extra){
   p.set('start_time', $('popStartTime').value || '16:00:00');
   p.set('end_time', $('popEndTime').value || '16:00:00');
   p.set('keyword', ($('popKw').value || '').trim());
-  p.set('status', STATE.status || '');
-  p.set('sku', STATE.sku || '');
+  p.set('status', STATE.statuses.join(','));
+  p.set('sku', STATE.skus.join(','));
   if($('popAcc') && $('popAcc').value) p.set('account', $('popAcc').value);
   if(extra){
     Object.keys(extra).forEach(function(k){ p.set(k, extra[k]); });
@@ -6580,20 +7022,22 @@ function renderStatuses(j){
   var list = j.byStatus || [];
   var allOrders = 0, allItems = 0, allAmt = 0;
   list.forEach(function(s){ allOrders += s.orders || 0; allItems += s.items || 0; allAmt += s.amount || 0; });
+  var noStatus = !STATE.statuses.length;
   var cards = [];
   cards.push(
-    '<button type="button" class="st-card' + (!STATE.status ? ' active' : '') + '" onclick="POP.pickStatus(\'\')">'
-    + '<div class="st-top"><span>全部订单</span><span class="st-hint">' + (!STATE.status ? '已选 ✓' : '点选') + '</span></div>'
+    '<button type="button" class="st-card' + (noStatus ? ' active' : '') + '" onclick="POP.clearStatus()">'
+    + '<div class="st-top"><span>全部订单</span><span class="st-hint">' + (noStatus ? '已选 ✓' : '点选') + '</span></div>'
     + '<div class="st-cnt">' + num(allOrders) + '<span style="font-size:12px;font-weight:500;color:var(--muted);margin-left:3px">单</span></div>'
     + '<div class="st-sub">' + num(allItems) + ' 件 · ' + money(allAmt) + '</div>'
     + '</button>'
   );
   list.forEach(function(s){
     var pct = allOrders > 0 ? Math.round((s.orders || 0) * 100 / allOrders) : 0;
-    var active = STATE.status === s.status ? ' active' : '';
+    var active = STATE.statuses.indexOf(s.status) >= 0 ? ' active' : '';
     var tone = statusTone(s.status);
     cards.push(
-      '<button type="button" class="st-card ' + tone + active + '" onclick="POP.pickStatus(' + qarg(s.status) + ')">'
+      '<button type="button" class="st-card ' + tone + active + '" title="单击筛选，Ctrl/⌘ + 单击多选" '
+      + 'onclick="POP.pickStatus(' + qarg(s.status) + ',event)">'
       + '<div class="st-top"><span>' + esc(s.status) + ' · ' + pct + '%</span><span class="st-hint">' + (active ? '已选 ✓' : '点选') + '</span></div>'
       + '<div class="st-cnt">' + num(s.orders) + '<span style="font-size:12px;font-weight:500;color:var(--muted);margin-left:3px">单</span></div>'
       + '<div class="st-sub">' + num(s.items) + ' 件 · ' + money(s.amount) + '</div>'
@@ -6603,18 +7047,24 @@ function renderStatuses(j){
   $('popStatusStrip').innerHTML = cards.join('');
   var sel = $('popStatus');
   if(sel){
+    var multi = STATE.statuses.length > 1;
     var opts = '<option value="">全部状态 (' + num(allOrders) + '单)</option>';
+    if(multi){
+      opts += '<option value="__multi__">已选 ' + STATE.statuses.length + ' 种状态（多选）</option>';
+    }
     list.forEach(function(s){
       opts += '<option value="' + esc(s.status) + '">' + esc(s.status) + ' (' + num(s.orders) + '单)</option>';
     });
     sel.innerHTML = opts;
-    sel.value = STATE.status || '';
+    sel.value = multi ? '__multi__' : (STATE.statuses[0] || '');
   }
 }
 
 function renderProducts(j){
   var list = j.byProduct || [];
-  $('popProdCount').textContent = '共 ' + list.length + ' 种货物' + (STATE.status ? '（' + STATE.status + '）' : '');
+  $('popProdCount').textContent = '共 ' + list.length + ' 种货物'
+    + (STATE.statuses.length ? '（' + STATE.statuses.join('+') + '）' : '')
+    + (STATE.skus.length ? ' · 已选 ' + STATE.skus.length + ' 种' : '');
   var maxOrders = list.length ? Math.max.apply(null, list.map(function(x){ return x.orders || 0; })) : 1;
 
   if(STATE.prodView === 'table'){
@@ -6622,12 +7072,12 @@ function renderProducts(j){
     $('popProdTblWrap').style.display = 'block';
     var rows = list.slice(0, 300).map(function(p, i){
       var sid = p.skuId || p.name || '';
-      var active = STATE.sku === sid ? ' style="background:var(--amberbg)"' : '';
+      var active = isPicked(sid) ? ' style="background:var(--amberbg)"' : '';
       var sc = p.statusCounts || {};
       var tags = Object.keys(sc).map(function(st){
         return '<span class="pc-tag ' + tagCls(st) + '">' + esc(st) + ' ' + num(sc[st]) + '</span>';
       }).join(' ');
-      return '<tr' + active + ' style="cursor:pointer" onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ')">'
+      return '<tr' + active + ' style="cursor:pointer" onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ',event)">'
         + '<td class="n">' + (i + 1) + '</td>'
         + '<td class="l"><div class="pname">' + (p.img ? '<img loading="lazy" src="' + esc(p.img) + '">' : '')
         + '<div><div><b>' + esc(p.shortSpec || p.name) + '</b></div>'
@@ -6649,7 +7099,7 @@ function renderProducts(j){
   }
   var html = list.slice(0, 60).map(function(p){
     var sid = p.skuId || p.name || '';
-    var active = STATE.sku === sid ? ' active' : '';
+    var active = isPicked(sid) ? ' active' : '';
     var pct = Math.max(4, Math.round((p.orders || 0) * 100 / Math.max(maxOrders, 1)));
     var sc = p.statusCounts || {};
     var orderKeys = ['待出库', '锁定', '未付款', '已出库', '已完成', '已取消'];
@@ -6660,8 +7110,8 @@ function renderProducts(j){
     var tags = keys.map(function(st){
       return '<span class="pc-tag ' + tagCls(st) + '">' + esc(st) + ' ' + num(sc[st]) + '</span>';
     }).join('');
-    return '<button type="button" class="prod-card' + active + '" title="' + esc(p.name) + '" '
-      + 'onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ')">'
+    return '<button type="button" class="prod-card' + active + '" title="' + esc(p.name) + '（单击筛选，Ctrl/⌘ + 单击多选）" '
+      + 'onclick="POP.pickSku(' + qarg(sid) + ',' + qarg(p.shortSpec || p.name) + ',event)">'
       + '<div class="pc-top">'
       + (p.img ? '<img loading="lazy" src="' + esc(p.img) + '">' : '')
       + '<div class="pc-title"><div class="pc-spec">' + esc(p.shortSpec || p.name) + '</div>'
@@ -6670,7 +7120,7 @@ function renderProducts(j){
       + '<div class="pc-items">' + num(p.items) + ' 件 · ' + money(p.amount) + '</div></div>'
       + '</div>'
       + '<div class="pc-bar"><i style="width:' + pct + '%"></i></div>'
-      + '<div class="pc-tags">' + tags + '</div>'
+      + '<div class="pc-tags">' + tags + (active ? '<span class="pc-pick">已选 ✓</span>' : '') + '</div>'
       + '</button>';
   }).join('');
   $('popProdGrid').innerHTML = html;
@@ -6678,11 +7128,23 @@ function renderProducts(j){
 
 function renderActiveFilters(){
   var chips = [];
-  if(STATE.status){
-    chips.push('<button type="button" class="fchip" onclick="POP.pickStatus(\'\')">状态：' + esc(STATE.status) + ' ×</button>');
+  STATE.statuses.forEach(function(st){
+    chips.push('<button type="button" class="fchip" onclick="POP.removeStatus(' + qarg(st) + ')">状态：' + esc(st) + ' ×</button>');
+  });
+  if(STATE.statuses.length > 1){
+    chips.push('<button type="button" class="fchip" onclick="POP.clearStatus()">清空状态筛选</button>');
   }
-  if(STATE.sku){
-    chips.push('<button type="button" class="fchip" onclick="POP.pickSku(\'\',\'\')">货物：' + esc(STATE.skuLabel || STATE.sku) + ' ×</button>');
+  if(STATE.skus.length && STATE.skus.length <= 6){
+    STATE.skus.forEach(function(sid){
+      chips.push('<button type="button" class="fchip" onclick="POP.removeSku(' + qarg(sid) + ')">货物：'
+        + esc(STATE.skuLabels[sid] || sid) + ' ×</button>');
+    });
+  } else if(STATE.skus.length){
+    chips.push('<button type="button" class="fchip" onclick="POP.clearSku()">货物：已选 '
+      + STATE.skus.length + ' 种 ×</button>');
+  }
+  if(STATE.skus.length > 1){
+    chips.push('<button type="button" class="fchip" onclick="POP.clearSku()">清空货物筛选</button>');
   }
   var kw = ($('popKw').value || '').trim();
   if(kw){
@@ -6777,32 +7239,95 @@ function render(j){
 }
 
 var TIMER = null;
+var SEQ = 0;
 function run(){
+  var my = ++SEQ;
   msg('读取本地订单缓存…');
-  fetch('/api/pop/orders?' + params()).then(function(r){ return r.json(); })
-    .then(render).catch(function(e){ msg('查询失败：' + e, true); });
+  fetch('/api/pop/orders?' + params()).then(function(r){
+    return r.json().catch(function(){
+      return {ok: false, error: '服务返回异常（HTTP ' + r.status + '），请稍后重试'};
+    });
+  }).then(function(j){
+    if(my !== SEQ) return;   // 连点多选时丢弃过期响应，避免旧结果覆盖新选择
+    render(j);
+  }).catch(function(e){ if(my === SEQ) msg('查询失败：' + e, true); });
 }
 function debounce(){
   clearTimeout(TIMER);
   TIMER = setTimeout(run, 300);
 }
-function pickStatus(st){
-  STATE.status = (STATE.status === st && st !== '') ? '' : st;
-  if($('popStatus')) $('popStatus').value = STATE.status;
+function pickStatus(st, ev){
+  st = String(st == null ? '' : st);
+  var multi = !!(ev && (ev.ctrlKey || ev.metaKey));
+  var idx = STATE.statuses.indexOf(st);
+  if(multi){
+    if(idx >= 0) STATE.statuses.splice(idx, 1);
+    else STATE.statuses.push(st);
+  } else if(idx >= 0 && STATE.statuses.length === 1){
+    STATE.statuses = [];
+  } else {
+    STATE.statuses = [st];
+  }
+  refreshPickUI();
+  run();
+}
+function removeStatus(st){
+  var idx = STATE.statuses.indexOf(String(st == null ? '' : st));
+  if(idx >= 0) STATE.statuses.splice(idx, 1);
+  refreshPickUI();
+  run();
+}
+function clearStatus(){
+  STATE.statuses = [];
+  refreshPickUI();
   run();
 }
 function onStatusSelect(st){
-  STATE.status = st || '';
+  if(st === '__multi__') return;   // 下拉框里的「已选 N 种」占位项，不改选择
+  STATE.statuses = st ? [st] : [];
+  refreshPickUI();
   run();
 }
-function pickSku(sid, label){
-  if(STATE.sku === sid){
-    STATE.sku = '';
-    STATE.skuLabel = '';
+function refreshPickUI(){
+  if(STATE.lastData){ renderStatuses(STATE.lastData); renderProducts(STATE.lastData); renderActiveFilters(); }
+}
+function pickSku(sid, label, ev){
+  sid = String(sid == null ? '' : sid);
+  var multi = !!(ev && (ev.ctrlKey || ev.metaKey));
+  var idx = STATE.skus.indexOf(sid);
+  if(multi){
+    if(idx >= 0){
+      STATE.skus.splice(idx, 1);
+      delete STATE.skuLabels[sid];
+    } else {
+      STATE.skus.push(sid);
+      STATE.skuLabels[sid] = label || sid;
+    }
+  } else if(idx >= 0 && STATE.skus.length === 1){
+    STATE.skus = [];
+    STATE.skuLabels = {};
   } else {
-    STATE.sku = sid;
-    STATE.skuLabel = label || sid;
+    STATE.skus = [sid];
+    STATE.skuLabels = {};
+    STATE.skuLabels[sid] = label || sid;
   }
+  refreshPickUI();
+  run();
+}
+function removeSku(sid){
+  sid = String(sid == null ? '' : sid);
+  var idx = STATE.skus.indexOf(sid);
+  if(idx >= 0){
+    STATE.skus.splice(idx, 1);
+    delete STATE.skuLabels[sid];
+  }
+  refreshPickUI();
+  run();
+}
+function clearSku(){
+  STATE.skus = [];
+  STATE.skuLabels = {};
+  refreshPickUI();
   run();
 }
 function clearKw(){
@@ -6819,42 +7344,50 @@ function iso(d){
   var m = d.getMonth() + 1, day = d.getDate();
   return d.getFullYear() + '-' + (m < 10 ? '0' : '') + m + '-' + (day < 10 ? '0' : '') + day;
 }
+function shiftDay(d, n){
+  var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - n);
+  return x;
+}
 function quick(k){
   var end = new Date(), start = new Date();
-  if(k === 'today'){
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
+  var st = $('popStartTime').value || '16:00:00';
+  var et = $('popEndTime').value || '16:00:00';
+  // 起时刻 >= 止时刻（如 16:00:00 ~ 16:00:00）视为跨日截单窗口，切日期时不重置用户设定的截单时刻
+  var crossDay = st >= et;
+  if(k === 'win24'){
+    start = shiftDay(end, 1);
+    $('popStartTime').value = '16:00:00';
+    $('popEndTime').value = '16:00:00';
+  } else if(k === 'today'){
+    if(crossDay) start = shiftDay(end, 1);
   } else if(k === 'yesterday'){
-    start.setDate(end.getDate() - 1);
-    end.setDate(end.getDate() - 1);
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
-  } else if(k === 'win24'){
-    start.setDate(end.getDate() - 1);
-    $('popStartTime').value = '16:00:00';
-    $('popEndTime').value = '16:00:00';
+    end = shiftDay(end, 1);
+    start = shiftDay(end, crossDay ? 1 : 0);
   } else if(k === 'd7'){
-    start.setDate(end.getDate() - 6);
-    $('popStartTime').value = '16:00:00';
-    $('popEndTime').value = '16:00:00';
+    start = shiftDay(end, crossDay ? 7 : 6);
   } else if(k === 'd30'){
-    start.setDate(end.getDate() - 29);
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
+    start = shiftDay(end, crossDay ? 30 : 29);
   } else if(k === 'month'){
     start = new Date(end.getFullYear(), end.getMonth(), 1);
-    $('popStartTime').value = '00:00:00';
-    $('popEndTime').value = '23:59:59';
+    if(crossDay) start = shiftDay(start, 1);
   }
   $('popEnd').value = iso(end);
   $('popStart').value = iso(start);
   run();
 }
 function pickDay(day){
-  $('popStart').value = day;
-  $('popEnd').value = day;
-  $('popStartTime').value = '00:00:00';
-  $('popEndTime').value = '23:59:59';
+  var st = $('popStartTime').value || '16:00:00';
+  var et = $('popEndTime').value || '16:00:00';
+  if(st >= et){
+    var d = new Date(day + 'T00:00:00');
+    d.setDate(d.getDate() - 1);
+    $('popStart').value = iso(d);
+    $('popEnd').value = day;
+  } else {
+    $('popStart').value = day;
+    $('popEnd').value = day;
+  }
   run();
 }
 function copyOid(oid){
@@ -6951,7 +7484,7 @@ function openSmsModal(){
   $('smsModalScope').textContent = '当前导出范围：'
     + ($('popStart').value || '') + ' ' + ($('popStartTime').value || '')
     + ' ~ ' + ($('popEnd').value || '') + ' ' + ($('popEndTime').value || '')
-    + ' · 状态：' + (STATE.status || '全部') + '（共 ' + cnt + ' 单）';
+    + ' · 状态：' + (STATE.statuses.length ? STATE.statuses.join('+') : '全部') + '（共 ' + cnt + ' 单）';
   try {
     var savedPwd = localStorage.getItem('pop_jd_export_pwd') || '';
     if(savedPwd && !$('smsPwdInput').value) $('smsPwdInput').value = savedPwd;
@@ -7050,7 +7583,9 @@ function fetchNow(){
 }
 window.POP = {
   run: run, fetchNow: fetchNow, quick: quick, debounce: debounce,
-  pickStatus: pickStatus, onStatusSelect: onStatusSelect, pickSku: pickSku, clearKw: clearKw,
+  pickStatus: pickStatus, onStatusSelect: onStatusSelect,
+  removeStatus: removeStatus, clearStatus: clearStatus, pickSku: pickSku,
+  removeSku: removeSku, clearSku: clearSku, clearKw: clearKw,
   toggleProdView: toggleProdView, pickDay: pickDay, copyOid: copyOid,
   exportExcel: exportExcel, openSmsModal: openSmsModal, closeSmsModal: closeSmsModal,
   startSmsExport: startSmsExport, finishSmsExport: finishSmsExport
@@ -7104,7 +7639,7 @@ def pop_orders_page(request: Request):
       <div class="eyebrow">{report2.SPIKE_SVG}订单工作台</div>
       <h1>POP 店订单</h1>
       <div class="metaline">
-        <span>按状态 &amp; 货物直观盘点单量，点选即筛订单明细</span><span class="dot"></span>
+        <span>按状态 &amp; 货物直观盘点单量，点选即筛订单明细（Ctrl/⌘ 多选）</span><span class="dot"></span>
         <span>支持按「待出库」版式一键导出发货 Excel</span>
       </div>
     </div>
@@ -7153,7 +7688,7 @@ def pop_orders_page(request: Request):
 <div class="card" style="margin-bottom:14px">
   <div class="pop-prod-head">
     <h2 style="margin:0">货物单量分布 <span class="tagline" id="popProdCount">—</span>
-      <span class="tagline">点选卡片可筛选下方订单明细</span></h2>
+      <span class="tagline">点选卡片可筛选下方订单明细 · 按住 Ctrl/⌘ 多选</span></h2>
     <span class="qrow" style="margin:0">
       <button type="button" class="chip active" id="btnViewCards" onclick="POP.toggleProdView('cards')">卡片视图</button>
       <button type="button" class="chip" id="btnViewTable" onclick="POP.toggleProdView('table')">表格视图</button>
@@ -7265,6 +7800,9 @@ def api_pop_orders(start: str = "", end: str = "", keyword: str = "",
     except ValueError:
         return JSONResponse({"ok": False, "error": "日期格式应为 YYYY-MM-DD"},
                             headers={"Cache-Control": "no-store"})
+    if not span:
+        return JSONResponse({"ok": False, "error": "开始日期不能晚于结束日期"},
+                            headers={"Cache-Control": "no-store"})
     if len(span) > 200:
         return JSONResponse({"ok": False, "error": "区间最长 200 天，请缩小范围"},
                             headers={"Cache-Control": "no-store"})
@@ -7294,6 +7832,8 @@ def api_pop_orders_export(start: str = "", end: str = "", keyword: str = "",
         span = ds.day_span(start, end)
     except ValueError:
         return JSONResponse({"ok": False, "error": "日期格式应为 YYYY-MM-DD"}, status_code=400)
+    if not span:
+        return JSONResponse({"ok": False, "error": "开始日期不能晚于结束日期"}, status_code=400)
     if len(span) > 200:
         return JSONResponse({"ok": False, "error": "区间最长 200 天，请缩小范围"}, status_code=400)
 
@@ -7321,7 +7861,7 @@ def api_pop_orders_export(start: str = "", end: str = "", keyword: str = "",
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     xlsx = pop_orders.build_export_xlsx(rows, consignee_map=cons_map)
-    prefix = status.strip() if status.strip() else "POP订单"
+    prefix = status.strip().replace(",", "+") if status.strip() else "POP订单"
     e_md = span[-1][5:].replace("-", ".")
     filename = f"{prefix}{e_md}.xlsx"
     headers = {
@@ -7364,7 +7904,7 @@ def api_pop_orders_jd_export_start(start: str = "", end: str = "",
             acc_obj,
             start_dt=f"{span[0]} {st}",
             end_dt=f"{span[-1]} {et}",
-            status_name=status,
+            status_name=status if "," not in status else "",  # 多选状态时京东侧导出全部，下载后再按多选过滤
             reuse_latest=bool(reuse_latest),
             log=_log_progress,
         )
@@ -7409,7 +7949,7 @@ def api_pop_orders_jd_export_finish(task_id: str = "", password: str = "",
         return JSONResponse({"ok": False, "error": "当前筛选条件下没有可导出的订单"}, status_code=400)
 
     xlsx = pop_orders.build_export_xlsx(rows, consignee_map=cons_map)
-    prefix = status.strip() if status.strip() else "POP订单"
+    prefix = status.strip().replace(",", "+") if status.strip() else "POP订单"
     e_md = span[-1][5:].replace("-", ".")
     filename = f"{prefix}{e_md}.xlsx"
     headers = {
@@ -7436,6 +7976,8 @@ def api_pop_orders_run(start: str = "", end: str = "", account: str = ""):
         span = ds.day_span(start, end)
     except ValueError:
         return {"ok": False, "error": "日期格式应为 YYYY-MM-DD"}
+    if not span:
+        return {"ok": False, "error": "开始日期不能晚于结束日期"}
     if len(span) > 92:
         return {"ok": False, "error": "一次最多抓 92 天，请缩小范围"}
     key = account if account in [a["key"] for a in accs] else None

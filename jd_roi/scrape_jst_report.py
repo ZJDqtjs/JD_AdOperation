@@ -46,20 +46,27 @@ COLS_SW = ["impressions", "clicks", "CTR", "cost", "CPC", "totalOrderCnt",
 
 _JS_FETCH = """
 async ({url, payload}) => {
-  const r = await fetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'accept': 'application/json, text/plain, */*',
-      'referer': 'https://jzt.jd.com/jst/',
-      'language': 'zh_CN',
-      'siteid': '0',
-      'loginmode': '0'
-    },
-    body: JSON.stringify(payload)
-  });
-  return {status: r.status, text: await r.text()};
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      signal: ctl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'accept': 'application/json, text/plain, */*',
+        'referer': 'https://jzt.jd.com/jst/',
+        'language': 'zh_CN',
+        'siteid': '0',
+        'loginmode': '0'
+      },
+      body: JSON.stringify(payload)
+    });
+    return {status: r.status, text: await r.text()};
+  } finally {
+    clearTimeout(timer);
+  }
 }
 """
 

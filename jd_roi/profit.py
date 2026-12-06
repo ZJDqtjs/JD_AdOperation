@@ -274,7 +274,7 @@ def finalize(collected: dict[int, dict], costs: dict | None = None) -> list[dict
         amt = float(c.get("szAmt") or 0)
         name = c.get("itemName") or ""
         front = round(amt / qty, 2) if qty else 0.0
-        cp = analyze2.sku_cost_of(str(sid), front, model, costs, units)
+        cp = analyze2.sku_cost_of(str(sid), front, model, costs, units, name)
         supply = float(cp.get("supply") or 0)
         gpo = float(cp.get("grossPerOrder") or 0)
         r = {"skuId": int(sid), "itemName": name, "category": catalog.category_of(name),
@@ -327,7 +327,8 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
             qty = int(r.get("qty") or 0)
             amt = float(r.get("szAmt") or 0)
             front = r.get("frontPrice") or (round(amt / qty, 2) if qty else 0)
-            cp = analyze2.sku_cost_of(str(r["skuId"]), float(front or 0), model, costs, units)
+            cp = analyze2.sku_cost_of(str(r["skuId"]), float(front or 0), model, costs, units,
+                                      r.get("itemName") or "")
             supply = float(cp.get("supply") or 0)
             gpo = float(cp.get("grossPerOrder") or 0)
             if r.get("supply") != round(supply, 2) or r.get("grossPerOrder") != round(gpo, 2):
@@ -1217,6 +1218,11 @@ class ProfitRunner:
                                     f"{account} 的{label}本地没有 {start} ~ {end} 的缓存，"
                                     f"已在本次查询中自动抓取（{len(got.get('rows') or [])} 个 SKU）"
                                     f"并写入缓存。")
+                            else:
+                                notes.append(
+                                    f"{account} 的{label}自动补抓没有拿到数据"
+                                    f"（接口连接异常或超时），本次该列按 0 计且没有写缓存；"
+                                    f"稍后重新查询会自动再抓一次。")
                         cps_data = paycomm.read_cached("cps", account, start, end)
                         jzt_data = paycomm.read_cached("spend", account, start, end)
                     finally:

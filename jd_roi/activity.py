@@ -13,6 +13,9 @@
   signups.json            报名明细（按 optTime+活动+SKU 去重，增量合并）
   activities.json         已报名活动快照 + 团长名称/能力分（只增不删，历史报名能反查团长）
   perf/<YYYY-MM-DD>.json  当天出单概览 / 团长 / 商品效果（按天可加总）
+  cpsdays/<YYYY-MM-DD>.json 当天「订单完成」的全部有效订单 → 按 SKU 的 CPS 费用
+                          （完成日口径，与数据看板付款佣金一致；一次抓一天，
+                          任意区间/子区间都能拼，ERP 广告利润直接读这份）
   state.json              最近一次抓取信息
 """
 from __future__ import annotations
@@ -548,6 +551,75 @@ def cps_payload(key: str, start: str, end: str) -> dict | None:
                         if latest else None)}
 
 
+def cps_day_info(key: str, day: str) -> dict | None:
+    """某账号某天的 CPS 日缓存摘要（total / orders / skus / savedAt）。
+
+    只读文件、不发请求；缓存文件不存在或日期对不上时返回 None。
+    是否「可用」（complete 且当天已结束）由调用方拿 complete + cps_day_good 判断。
+    """
+    p = cps_day_path(key, day)
+    d = _read(p, None)
+    if not isinstance(d, dict) or str(d.get("date") or "") != day:
+        return None
+    try:
+        saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+    except OSError:
+        saved = None
+    return {"date": day,
+            "total": round(float(d.get("total") or 0), 2),
+            "orders": int(d.get("orders") or 0),
+            "skus": len(d.get("skus") or {}),
+            "complete": bool(d.get("complete")),
+            "savedAt": saved}
+
+
+def cps_days_summary(key: str, start: str, end: str) -> dict:
+    """按天汇总区间内的 CPS 花费（完成日口径），给 ERP 广告利润 / 月度利润直接读。
+
+    与 cps_payload 的区别：缺天不返回 None，而是把缺的日期摊开成 missing / pending，
+    调用方能按「已覆盖的天」先出数、把缺口标出来——ERP 的广告利润就是这么用的。
+    当天（今天）还在结算，算 pending 不算缺。
+    """
+    today = settings.today().isoformat()
+    daily: list[dict] = []
+    saved_at = None
+    for day in _days(start, end):
+        info = cps_day_info(key, day)
+        good = bool(info and info["complete"] and day < today)
+        if good and info.get("savedAt"):
+            saved_at = max(saved_at or "", str(info["savedAt"]))
+        daily.append({"date": day, "good": good,
+                      "total": info["total"] if good else None})
+    covered = [d for d in daily if d["good"]]
+    # 连续的「可用天」合成段：ERP 拼区间时按段算金额，断一天就分成两段
+    runs: list[dict] = []
+    run: dict | None = None
+    for d in daily:
+        if d["good"]:
+            if run is None:
+                run = {"start": d["date"], "end": d["date"], "days": 0, "total": 0.0}
+            run["end"] = d["date"]
+            run["days"] += 1
+            run["total"] = round(float(run["total"]) + float(d["total"] or 0), 2)
+            continue
+        if run is not None:
+            runs.append(run)
+            run = None
+    if run is not None:
+        runs.append(run)
+    return {"key": key,
+            "label": settings.get_account(key).get("label") or key,
+            "days": len(daily),
+            "covered_days": len(covered),
+            "total": round(sum(float(d["total"] or 0) for d in covered), 2),
+            "savedAt": saved_at,
+            "missing": [d["date"] for d in daily
+                        if not d["good"] and d["date"] < today],
+            "pending": [d["date"] for d in daily if d["date"] >= today],
+            "runs": runs,
+            "daily": daily}
+
+
 def fetch_cps_into_cache(page, key: str, start: str, end: str,
                          on_progress=None) -> dict | None:
     """借一个已打开的京准通页面，把区间内缺失的 CPS 按天缓存补齐。
@@ -722,18 +794,20 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                "accounts": {}}
     err = None
     try:
-        for acc in accs:
+        for acc_i, acc in enumerate(accs, 1):
             key = acc["key"]
             label = acc.get("label") or key
+            head = f"[{label}]（{acc_i}/{len(accs)}）"
             rec = {"label": label, "signups": 0, "activities": 0, "perfDays": 0,
                    "cpsDays": 0, "errors": []}
             summary["accounts"][key] = rec
-            _RUNNING["progress"] = f"[{label}] 团长活动抓取中…"
+            _RUNNING["progress"] = f"{head}启动浏览器…"
             log(f"[{label}] 团长活动抓取：报名日志 {start}~{end}，效果 {perf_start}~{perf_end}")
             pw = ctx = None
             try:
                 pw, ctx = launch_profile(headless=settings.HEADLESS, account=key)
                 page = ctx.new_page()
+                _RUNNING["progress"] = f"{head}登录检查…"
                 page.goto(JZT_HOME, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(5000)
                 if not (has_login(ctx) and session_ok(page)):
@@ -742,16 +816,22 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                     continue
 
                 # --- 团长招商活动页 ---
+                _RUNNING["progress"] = f"{head}打开团长招商活动页…"
                 page.goto(JTK_URL, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(6000)
                 unions = {}
                 if _jtk_ok(page):
+                    _RUNNING["progress"] = f"{head}读取已报名活动…"
                     applied = fetch_applied(page, verbose=log)
                     union_ids = [a.get("cpUnionId") for a in applied]
+                    _RUNNING["progress"] = f"{head}读取团长信息（{len(union_ids)} 个）…"
                     unions = fetch_unions(page, union_ids)
                     merged = _merge_activities(key, applied, unions)
                     rec["activities"] = len(applied)
-                    for day in _days(perf_start, perf_end):
+                    _perf_days = list(_days(perf_start, perf_end))
+                    for _j, day in enumerate(_perf_days, 1):
+                        _RUNNING["progress"] = (f"{head}效果 {_j}/{len(_perf_days)} 天（{day}）"
+                                                f"，已报名 {rec['activities']} 个活动")
                         try:
                             perf = fetch_perf_day(page, day)
                             # 团长名补进当天数据，页面不用再查一次
@@ -766,10 +846,15 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                     # 订单明细 → 活动维度。必须先进「订单明细」页等它初始化，
                     # 否则接口会偶发返回空包（会话/身份还没挂上）。
                     try:
+                        _RUNNING["progress"] = f"{head}打开订单明细页…"
                         page.goto("https://jzt.jd.com/jtk/#/order-detail",
                                   wait_until="domcontentloaded", timeout=90000)
                         page.wait_for_timeout(12000)
-                        for day in _days(data_start, data_end):
+                        _order_days = list(_days(data_start, data_end))
+                        for _j, day in enumerate(_order_days, 1):
+                            _RUNNING["progress"] = (
+                                f"{head}订单明细 {_j}/{len(_order_days)} 天（{day}）"
+                                f"，已写 {rec.get('orderDays', 0)} 天")
                             path = acct_dir(key) / "orders" / f"{day}.json"
                             try:
                                 od = fetch_order_day(page, day)
@@ -816,7 +901,9 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                                 page.wait_for_timeout(9000)
                             except Exception:  # noqa: BLE001
                                 pass
-                            for day in _missing:
+                            for _j, day in enumerate(_missing, 1):
+                                _RUNNING["progress"] = (
+                                    f"{head}补漏订单 {_j}/{len(_missing)} 天（{day}）")
                                 try:
                                     od = fetch_order_day(page, day)
                                     p = _odir / f"{day}.json"
@@ -831,9 +918,13 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                         # CPS 按天：同一页面按「订单完成日」再查一遍，逐单 totalCosFee
                         # 与数据看板付款佣金同口径。抓过就跳过，月度利润任意子区间可直接复用。
                         if settings.CPS_DAYS_ENABLED:
-                            for day in _days(data_start, data_end):
+                            _cps_days = list(_days(data_start, data_end))
+                            for _j, day in enumerate(_cps_days, 1):
                                 if cps_day_good(key, day):
                                     continue
+                                _RUNNING["progress"] = (
+                                    f"{head}CPS {_j}/{len(_cps_days)} 天（{day}）"
+                                    f"，已写 {rec.get('cpsDays', 0)} 天")
                                 got = None
                                 for _try in range(2):
                                     try:
@@ -866,6 +957,7 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                     unions = merged.get("unions") or {}
 
                 # --- 操作日志-活动 ---
+                _RUNNING["progress"] = f"{head}读取报名日志（{start} ~ {end}）…"
                 page.goto(LOG_URL, wait_until="domcontentloaded", timeout=90000)
                 page.wait_for_timeout(6000)
                 rows, errors = query_signup_log(page, start, end, verbose=log)

@@ -196,11 +196,11 @@ def build(a_start: str, a_end: str, b_start: str, b_end: str, accounts: list) ->
     units = settings.costs_unit_map()
     margin_cache = {}
 
-    def margin_of(sid: str, gmv: float, qty: float):
+    def margin_of(sid: str, gmv: float, qty: float, name: str = ""):
         key = (sid, round(gmv / qty, 2) if qty else 0)
         if key in margin_cache:
             return margin_cache[key]
-        c = analyze2.sku_cost_of(sid, (gmv / qty) if qty else 0, model, costs, units)
+        c = analyze2.sku_cost_of(sid, (gmv / qty) if qty else 0, model, costs, units, name)
         val = (_f(c.get("margin")), _f(c.get("breakeven")))
         margin_cache[key] = val
         return val
@@ -231,7 +231,7 @@ def build(a_start: str, a_end: str, b_start: str, b_end: str, accounts: list) ->
                     ad_amt = _f(w2.get("amt"))
                 # 毛利率统一用同一份成本重算，避免 A/B 各自用各自窗口的 ERP 均价，
                 # 把“成本变了”误读成“效率变了”。分母仍用各期自己的前台件单价。
-                mg, be = margin_of(sid, gmv, qty)
+                mg, be = margin_of(sid, gmv, qty, (s or {}).get("name") or "")
                 m = swa_members.get(sid) or {}
                 swa_cost, swa_amt, swa_ord = _f(m.get("cost")), _f(m.get("amt")), _f(m.get("ord"))
                 r["adCost"] += ad_cost
