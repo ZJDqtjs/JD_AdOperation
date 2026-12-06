@@ -4834,6 +4834,28 @@ PRICE_CSS = """
 .pwrtlist{max-height:302px;overflow:auto;border:1px solid var(--hair);
   border-radius:var(--r-md);margin-top:10px}
 .pwrtlist thead th{position:sticky;top:0;z-index:2;background:var(--soft)}
+.pwrtsplit{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:10px}
+.pwrtsplit .pwrtcol{min-width:0}
+.pwrtsplit .pwrthead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;
+  font-size:12.5px;font-weight:600;margin-bottom:6px;padding:0 2px}
+.pwrtsplit .pwrthead .sub{font-size:11.5px;font-weight:400;color:var(--muted2)}
+.pwrtsplit .pwrtlist{margin-top:0}
+.pwrtsplit .pwrtlist th,.pwrtsplit .pwrtlist td{padding:7px 6px;font-size:12px;white-space:nowrap}
+.pwrtsplit .pwrtlist td.l{white-space:normal}
+.pwrtsplit .pwrtlist .nm{max-width:205px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:12px;line-height:1.35}
+.pwrtsplit .pwrtlist .id{font-size:10.5px;color:var(--muted2);font-family:var(--mono)}
+.pwrtsplit .pwrtempty{padding:24px 12px;text-align:center;color:var(--muted2);font-size:12px;
+  border:1px solid var(--hair);border-radius:var(--r-md);background:var(--soft)}
+@media(max-width:1100px){.pwrtsplit{grid-template-columns:1fr}}
+.pwitemcell{display:flex;align-items:center;gap:6px;min-width:0}
+.pwitemcell .pwitemtxt{min-width:0;flex:1}
+.pwcopy{flex:0 0 auto;width:22px;height:22px;padding:0;border-radius:6px;
+  border:1px solid var(--hair);background:var(--canvas);color:var(--muted);
+  font-size:12px;font-weight:600;line-height:20px;text-align:center;cursor:pointer;
+  transition:all .15s}
+.pwcopy:hover{border-color:var(--primary);color:var(--primary);background:var(--soft)}
+.pwcopy.ok{border-color:#2E9E5B;color:#2E9E5B;background:#eefaf2}
 .pwsub{font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5;
   white-space:nowrap}
 .pwspark{width:118px;height:26px;display:block;margin-left:auto}
@@ -4893,6 +4915,127 @@ function skuLink(sid){
        + ' target="_blank" rel="noopener noreferrer"'
        + ' onclick="event.stopPropagation()" title="在新标签打开京东商品页">'
        + esc(s) + '</a>';
+}
+/* 分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」），hover/复制仍保留完整标题 */
+var SN_BRANDS = ['京鲜生', '京地达', '沛沛佳'];
+var SN_PRODUCTS = [
+  '普罗旺斯西红柿', '紫罗兰车厘番茄', '车厘番茄', '紫拇指小玉米', '拇指小玉米', '拇指玉米',
+  '花糯小玉米', '脱皮甜糯玉米粒', '水果甜玉米段', '水果玉米段', '水果玉米粒', '甜玉米粒', '水果玉米',
+  '铁棍山药片', '牛奶小芋头', '黑紫土豆', '天山雪莲果', '哈斯牛油果', '磨皮去芯莲子',
+  '黑牛肝菌片', '黑牛肝菌', '黑牛肝', '紫皮独头蒜', '独头蒜', '蒜独头蒜',
+  '冻干黑花生', '七彩冻干花生', '干七彩花生', '黑花生粒', '晒干黑花生', '黑花生', '七彩花生',
+  '文玩小南瓜', '水果西芹', '包浆豆腐', '五指毛桃', '速冻毛豆粒', '速冻甜青豆粒', '蔬菜礼包',
+  '毛豆粒', '甜青豆粒', '什锦蔬菜', '冷冻细薯条', '细薯条', '椴木小银耳', '小银耳',
+  '松茸干片', '鹿茸菇', '羊肚菌', '虫草花', '鸡油菌', '金耳菌', '黑木耳', '鲜百合',
+  '娃娃菜', '佛手柑', '冰糖橙', '西兰苔', '彩椒', '天麻', '党参', '茯苓', '黄芪', '香菇', '葫芦'
+];
+var SN_ALIAS = {
+  '普罗旺斯西红柿': '普罗旺斯番茄',
+  '紫罗兰车厘番茄': '车厘番茄',
+  '脱皮甜糯玉米粒': '脱皮玉米粒',
+  '水果甜玉米段': '甜玉米段',
+  '磨皮去芯莲子': '去芯莲子',
+  '蒜独头蒜': '独头蒜',
+  '晒干黑花生': '黑花生',
+  '干七彩花生': '七彩花生',
+  '速冻毛豆粒': '毛豆粒',
+  '速冻甜青豆粒': '甜青豆粒',
+  '冷冻细薯条': '细薯条',
+  '椴木小银耳': '小银耳',
+  '黑牛肝': '黑牛肝菌'
+};
+function shortName(raw){
+  var s = String(raw == null ? '' : raw).trim();
+  if(!s) return '';
+  var brand = '', rest = s, i;
+  for(i = 0; i < SN_BRANDS.length; i++){
+    if(rest.indexOf(SN_BRANDS[i]) === 0){
+      brand = SN_BRANDS[i];
+      rest = rest.slice(brand.length);
+      break;
+    }
+  }
+  rest = rest.replace(/^[\s·•]*(?:精选|甄选|惠选)[\s·•]*/, '');
+
+  var specs = [], singleSpecs = [];
+  function grabSingle(_, v){
+    var val = String(v || '').replace(/\s+/g, '');
+    if(val && singleSpecs.indexOf(val) < 0) singleSpecs.push(val);
+    return ' ';
+  }
+  var masked = rest.replace(/(?:单果径?|果径|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|cm|mm)\+?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g)\+?)/gi, grabSingle);
+
+  var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*\/\s*[袋盒包])?)/i);
+  if(mWt) specs.push(mWt[1].replace(/\s+/g, ''));
+
+  var mCnt = masked.match(/(\d+\s*[粒个包])(?:装)?/);
+  if(mCnt){
+    var cval = mCnt[1].replace(/\s+/g, '');
+    if((!mWt || /[粒个]$/.test(cval)) && specs.indexOf(cval) < 0) specs.push(cval);
+  }
+  for(i = 0; i < singleSpecs.length; i++){
+    if(specs.indexOf(singleSpecs[i]) < 0) specs.push(singleSpecs[i]);
+  }
+  if(!singleSpecs.length){
+    var mGrade = rest.match(/(特大果|超大果|大果|中果|小果|大片)/);
+    if(mGrade) specs.push(mGrade[1]);
+  }
+
+  var bestIdx = 1e9, bestLen = 0, prod = '';
+  for(i = 0; i < SN_PRODUCTS.length; i++){
+    var p = SN_PRODUCTS[i], idx = rest.indexOf(p);
+    if(idx >= 0 && (idx < bestIdx || (idx === bestIdx && p.length > bestLen))){
+      bestIdx = idx; bestLen = p.length;
+      prod = SN_ALIAS[p] || p;
+    }
+  }
+  if(!prod){
+    var tmp = rest.trim()
+      .replace(/^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|安徽|河南焦作|四川|山东|福建|广西|贵州)+/, '')
+      .replace(/^(?:当季|新鲜|鲜|干货|1\/4|原味|精选|甄选|惠选)+/, '');
+    tmp = tmp.split(/(?:净重|\d+(?:\.\d+)?\s*(?:斤|kg|g|个|粒|包)|\s+)/)[0].trim();
+    prod = (tmp || rest).slice(0, 8);
+  }
+  return [brand, prod].concat(specs).filter(Boolean).join(' ');
+}
+/* 行首 @ 复制按钮：一键复制链接 / 商品名 / 前台价 / 拥服（取最近一次团长活动，无则 12+3） */
+function copyBtn(sku, name, price){
+  var s = String(sku == null ? '' : sku);
+  var nm = String(name == null ? '' : name);
+  var p = num(price);
+  var rate = (INIT.rates && INIT.rates[s]) ? INIT.rates[s] : '12+3';
+  return '<button type="button" class="pwcopy"'
+    + ' data-sku="' + esc(s) + '"'
+    + ' data-name="' + esc(nm) + '"'
+    + ' data-price="' + (p !== null ? esc(String(Number(p.toFixed(2)))) : '') + '"'
+    + ' title="复制商品信息（拥服 ' + esc(rate) + '）"'
+    + ' onclick="PW.copy(this,event)">@</button>';
+}
+function fallbackCopy(txt){
+  try {
+    var ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, txt.length);
+    var ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch(e) { return false; }
+}
+function copyText(txt, done){
+  if(navigator.clipboard && window.isSecureContext){
+    navigator.clipboard.writeText(txt).then(function(){ done(true); }, function(){
+      done(fallbackCopy(txt));
+    });
+  } else {
+    done(fallbackCopy(txt));
+  }
 }
 /* 活动图标：只展示秒杀 */
 var PB_LBL = {seckill:'秒杀'};
@@ -5004,7 +5147,7 @@ function rowHtml(r){
   var pp = num(r.probePrice);
   var showPrice = pp !== null ? pp : r.priceLatest;
   return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)">'
-    + '<td class="l"><div class="pwsku">'+img
+    + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+img
       + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(r.itemName||'—')+'</div>'
       + '<div class="id">'+skuLink(r.skuId)+'</div></div></div></td>'
     + '<td><span class="pwcur">'+money(showPrice)+'</span>'
@@ -5295,41 +5438,64 @@ function loadRt(acc){
         var pp = num(r.probePrice);
         return pp !== null ? pp : num(r.price);
       }
+      function diffOf(r){
+        var f = frontOf(r), c = num(r.cmpPrice);
+        return (f !== null && c !== null) ? (f - c) : (num(r.price) - c);
+      }
       list.sort(function(a2, b2){
-        return Math.abs(frontOf(b2) - num(b2.cmpPrice))
-             - Math.abs(frontOf(a2) - num(a2.cmpPrice));
+        return Math.abs(diffOf(b2)) - Math.abs(diffOf(a2));
       });
       if(!list.length){
         box.innerHTML = '<div class="pwsub">今天还没有「变动超过 ¥1」的 SKU。</div>';
         return;
       }
-      box.innerHTML = '<div class="pwrtlist"><table><thead><tr>'
-        + '<th class="l noSort">商品（变动超过 ¥1 的 ' + list.length + ' 个，按变动金额排序）</th>'
-        + '<th class="n noSort">今日前台价</th><th class="n noSort">昨日同刻</th>'
-        + '<th class="n noSort">变动</th><th class="l noSort">活动图标</th>'
-        + '<th class="n noSort">今日件数</th>'
-        + '</tr></thead><tbody>'
-        + list.map(function(r){
-            var pp = num(r.probePrice), sp = num(r.price);
-            var front = (pp !== null ? pp : sp);
-            var cmp = num(r.cmpPrice);
-            var d = (front !== null && cmp !== null) ? front - cmp : null;
-            var extra = d === null ? '' : ((d > 0 ? '+' : '') + fx(d, 2) + ' 元');
-            var pct = (d !== null && cmp) ? (d / cmp * 100) : r.changePct;
-            return '<tr class="pwrow" data-sku="' + esc(r.skuId)
-              + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
-              + '<td class="l"><div class="nm" title="' + esc(r.itemName) + '">'
-              + esc(r.itemName || r.skuId) + '</div>'
-              + '<div class="id">' + skuLink(r.skuId) + '</div></td>'
-              + '<td title="' + esc(r.probePriceText || '') + '">'
-              + '<span class="pwcur">' + money(front) + '</span>'
-              + '</td>'
-              + '<td>' + money(r.cmpPrice) + '</td>'
-              + '<td>' + pctCell(pct, extra) + '</td>'
-              + '<td class="l">' + badges(r.probeBadges, r.probeSeckill) + '</td>'
-              + '<td>' + cnt(r.qty) + '</td></tr>';
-          }).join('')
-        + '</tbody></table></div>';
+      var downList = [], upList = [];
+      list.forEach(function(r){
+        var d = diffOf(r);
+        if(d < 0 || (d === 0 && num(r.price) < num(r.cmpPrice))) downList.push(r);
+        else upList.push(r);
+      });
+      function renderRtSide(title, cls, items, emptyTxt){
+        var head = '<div class="pwrthead"><span class="' + cls + '">' + title + '</span>'
+          + '<span class="sub">变动超过 ¥1 的 ' + items.length + ' 个 · 按变动金额排序</span></div>';
+        if(!items.length){
+          return '<div class="pwrtcol">' + head + '<div class="pwrtempty">' + emptyTxt + '</div></div>';
+        }
+        return '<div class="pwrtcol">' + head
+          + '<div class="pwrtlist"><table><thead><tr>'
+          + '<th class="l noSort">商品</th>'
+          + '<th class="n noSort">今日前台价</th><th class="n noSort">昨日同刻</th>'
+          + '<th class="n noSort">变动</th><th class="l noSort">活动图标</th>'
+          + '<th class="n noSort">今日件数</th>'
+          + '</tr></thead><tbody>'
+          + items.map(function(r){
+              var pp = num(r.probePrice), sp = num(r.price);
+              var front = (pp !== null ? pp : sp);
+              var cmp = num(r.cmpPrice);
+              var d = (front !== null && cmp !== null) ? front - cmp : null;
+              var extra = d === null ? '' : ((d > 0 ? '+' : '') + fx(d, 2) + ' 元');
+              var pct = (d !== null && cmp) ? (d / cmp * 100) : r.changePct;
+              return '<tr class="pwrow" data-sku="' + esc(r.skuId)
+                + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
+                + '<td class="l"><div class="pwitemcell">'
+                + copyBtn(r.skuId, r.itemName, front)
+                + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">'
+                + esc(shortName(r.itemName) || r.skuId) + '</div>'
+                + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
+                + '<td title="' + esc(r.probePriceText || '') + '">'
+                + '<span class="pwcur">' + money(front) + '</span>'
+                + '</td>'
+                + '<td>' + money(r.cmpPrice) + '</td>'
+                + '<td>' + pctCell(pct, extra) + '</td>'
+                + '<td class="l">' + badges(r.probeBadges, r.probeSeckill) + '</td>'
+                + '<td>' + cnt(r.qty) + '</td></tr>';
+            }).join('')
+          + '</tbody></table></div></div>';
+      }
+      box.innerHTML = '<div class="pwrtsplit">'
+        + renderRtSide('降价榜', 'down', downList, '今天还没有降价超过 ¥1 的 SKU')
+        + renderRtSide('涨价榜', 'up', upList, '今天还没有涨价超过 ¥1 的 SKU')
+        + '</div>';
       // 降价的行自动探寻一次（每次会话只自动跑一次，结果当天复用）；
       // 如果服务端已经有探寻任务在跑（刷新页面 / 另一个标签），接着显示进度
       var drops = list.filter(function(r){
@@ -5371,41 +5537,55 @@ function qtyRank(j){
     + '截至 <b>' + esc(j.at || '—') + '</b>'
     + '　件数增加 <span class="up">' + cnt(up) + '</span> / 减少 <span class="down">' + cnt(down) + '</span>'
     + '　<span class="flat">只列今日/昨日同刻件数 ≥3 的 SKU，按变动件数排序</span>';
-  all.sort(function(a, b){
+  var cmpQtyItem = function(a, b){
     var x = Math.abs(b.d) - Math.abs(a.d);
     if(x !== 0) return x;
     return Math.abs(b.pct || 0) - Math.abs(a.pct || 0);
-  });
-  var list = all.slice(0, 10);
-  if(!list.length){
+  };
+  var downAll = all.filter(function(x){ return x.d < 0; }).sort(cmpQtyItem);
+  var upAll = all.filter(function(x){ return x.d > 0; }).sort(cmpQtyItem);
+  if(!downAll.length && !upAll.length){
     box.innerHTML = '<div class="pwsub">今天还没有可比的销量数据。</div>';
     return;
   }
-  box.innerHTML = '<div class="pwrtlist"><table><thead><tr>'
-    + '<th class="l noSort">商品（销量变动前 10）</th>'
-    + '<th class="n noSort">今日件数</th><th class="n noSort">昨日同刻</th>'
-    + '<th class="n noSort">变动件数</th><th class="n noSort">变动幅度</th>'
-    + '<th class="n noSort">今日前台价</th></tr></thead><tbody>'
-    + list.map(function(x){
-        var r = x.r;
-        var pp = num(r.probePrice), sp = num(r.price);
-        var front = pp !== null ? pp : sp;
-        var dcls = x.d > 0 ? 'up' : (x.d < 0 ? 'down' : 'flat');
-        var dtxt = (x.d > 0 ? '+' : '') + cnt(x.d);
-        var pct = x.pct !== null ? pctCell(x.pct, '') : '<span class="flat">新增</span>';
-        var hasBadge = (r.probeBadges && r.probeBadges.length)
-          || (r.probeSeckill && num(r.probeSeckill.price) !== null);
-        var priceCell = pp !== null
-          ? (money(pp) + (hasBadge ? ' ' + badges(r.probeBadges, r.probeSeckill) : ''))
-          : money(sp);
-        return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
-          + '<td class="l"><div class="nm" title="' + esc(r.itemName) + '">' + esc(r.itemName || r.skuId) + '</div>'
-          + '<div class="id">' + skuLink(r.skuId) + '</div></td>'
-          + '<td>' + cnt(x.q) + '</td><td>' + cnt(x.c) + '</td>'
-          + '<td><span class="' + dcls + '">' + dtxt + '</span></td>'
-          + '<td>' + pct + '</td><td>' + priceCell + '</td></tr>';
-      }).join('')
-    + '</tbody></table></div>';
+  function renderQtySide(title, cls, items, total, emptyTxt){
+    var head = '<div class="pwrthead"><span class="' + cls + '">' + title + '</span>'
+      + '<span class="sub">前 ' + items.length + ' / 共 ' + total + ' 个 · 按变动件数排序</span></div>';
+    if(!items.length){
+      return '<div class="pwrtcol">' + head + '<div class="pwrtempty">' + emptyTxt + '</div></div>';
+    }
+    return '<div class="pwrtcol">' + head
+      + '<div class="pwrtlist"><table><thead><tr>'
+      + '<th class="l noSort">商品</th>'
+      + '<th class="n noSort">今日件数</th><th class="n noSort">昨日同刻</th>'
+      + '<th class="n noSort">变动件数</th><th class="n noSort">变动幅度</th>'
+      + '<th class="n noSort">今日前台价</th></tr></thead><tbody>'
+      + items.map(function(x){
+          var r = x.r;
+          var pp = num(r.probePrice), sp = num(r.price);
+          var dcls = x.d > 0 ? 'up' : (x.d < 0 ? 'down' : 'flat');
+          var dtxt = (x.d > 0 ? '+' : '') + cnt(x.d);
+          var pct = x.pct !== null ? pctCell(x.pct, '') : '<span class="flat">新增</span>';
+          var hasBadge = (r.probeBadges && r.probeBadges.length)
+            || (r.probeSeckill && num(r.probeSeckill.price) !== null);
+          var priceCell = pp !== null
+            ? (money(pp) + (hasBadge ? ' ' + badges(r.probeBadges, r.probeSeckill) : ''))
+            : money(sp);
+          return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
+            + '<td class="l"><div class="pwitemcell">'
+            + copyBtn(r.skuId, r.itemName, pp !== null ? pp : sp)
+            + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.skuId) + '</div>'
+            + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
+            + '<td>' + cnt(x.q) + '</td><td>' + cnt(x.c) + '</td>'
+            + '<td><span class="' + dcls + '">' + dtxt + '</span></td>'
+            + '<td>' + pct + '</td><td>' + priceCell + '</td></tr>';
+        }).join('')
+      + '</tbody></table></div></div>';
+  }
+  box.innerHTML = '<div class="pwrtsplit">'
+    + renderQtySide('销量下降榜', 'down', downAll.slice(0, 10), downAll.length, '暂无销量下降的 SKU')
+    + renderQtySide('销量上涨榜', 'up', upAll.slice(0, 10), upAll.length, '暂无销量上涨的 SKU')
+    + '</div>';
 }
 
 /* 自动探寻：本会话只触发一次，跳过 15 分钟内已探过的 SKU（服务端也会再筛一遍） */
@@ -5564,8 +5744,10 @@ function loadSnap(acc){
             var chgExtra = num(r.todayChange) !== null
               ? ((r.todayChange > 0 ? '+' : '') + fx(r.todayChange, 2) + ' 元') : '';
             return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
-              + '<td class="l"><div class="nm" title="' + esc(r.itemName) + '">' + esc(r.itemName || r.skuId) + '</div>'
-              + '<div class="id">' + skuLink(r.skuId) + '</div></td>'
+              + '<td class="l"><div class="pwitemcell">'
+              + copyBtn(r.skuId, r.itemName, tp !== null ? tp : r.priceLatest)
+              + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.skuId) + '</div>'
+              + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
               + '<td>' + todayCell + '</td>'
               + '<td>' + money(r.priceLatest)
                 + (snapSub ? '<div class="pwsub">' + snapSub + '</div>' : '') + '</td>'
@@ -5624,6 +5806,27 @@ window.PW = {
     window.PW.pick(tr);
   },
   render: render,
+  copy: function(btn, ev){
+    if(ev) ev.stopPropagation();
+    var sku = btn.getAttribute('data-sku') || '';
+    var name = btn.getAttribute('data-name') || sku;
+    var price = btn.getAttribute('data-price') || '—';
+    var rate = (INIT.rates && INIT.rates[sku]) ? INIT.rates[sku] : '12+3';
+    var txt = 'https://item.jd.com/' + sku + '.html\n'
+      + name + '\n'
+      + '前台价' + price + '\n'
+      + '拥服' + rate;
+    copyText(txt, function(ok){
+      if(!ok){ msg('复制失败，请检查浏览器剪贴板权限', true); return; }
+      btn.classList.add('ok');
+      btn.textContent = '✓';
+      clearTimeout(btn._t);
+      btn._t = setTimeout(function(){
+        btn.classList.remove('ok');
+        btn.textContent = '@';
+      }, 1200);
+    });
+  },
   /* 立刻抓一次今日实时（只抓商智这一个报表） */
   rtFetch: function(){
     var m = $('pwRtMsg');
@@ -6024,6 +6227,32 @@ try{
 """
 
 
+def _latest_cp_rates(keys: list[str]) -> dict[str, str]:
+    """从团长活动历史报名明细里提取每个 SKU 最近一次的「佣金+服务费」（如 '12+3'）。"""
+    def _fmt(v) -> str:
+        f = float(v)
+        return str(int(f)) if f == int(f) else f"{f:.2f}".rstrip("0").rstrip(".")
+
+    rates: dict[str, str] = {}
+    try:
+        rows = activity.load_signups(keys)
+    except Exception:  # noqa: BLE001
+        return rates
+    for r in rows:
+        sku = str(r.get("skuId") or "").strip()
+        if not sku or sku in rates:
+            continue
+        comm = r.get("commission")
+        fee = r.get("serviceFee")
+        if comm is None or fee is None:
+            continue
+        try:
+            rates[sku] = f"{_fmt(comm)}+{_fmt(fee)}"
+        except (TypeError, ValueError):
+            continue
+    return rates
+
+
 @app.get("/price", response_class=HTMLResponse)
 def price_page(request: Request):
     """SKU 前台价：逐日看每个 SKU 的「成交金额 ÷ 成交件数」怎么变。
@@ -6051,7 +6280,8 @@ def price_page(request: Request):
         f'<option value="{_e(a["key"])}"{" selected" if a["key"] == acc else ""}>'
         f'{_e(a.get("label"))}</option>' for a in settings.ad_accounts())
     init = {"api": "/api/price", "account": acc, "today": _today().isoformat(),
-            "start": start.isoformat(), "end": end.isoformat()}
+            "start": start.isoformat(), "end": end.isoformat(),
+            "rates": _latest_cp_rates(keys)}
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SKU 前台价 · 京东广告运营</title>
