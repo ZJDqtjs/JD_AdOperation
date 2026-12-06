@@ -2810,137 +2810,109 @@ function sort(k){
 }
 
 /* ---------------- 毛保诊断（京东毛保） ---------------- */
-function mbConf(){ return (INIT.maobao || {}); }
-function mbRules(){
-  var key = $('pfAcc').value;
-  return (mbConf().rules || {})[key] || null;
-}
-function mbTemp(r){
-  var C = mbConf(), sid = String(r.skuId == null ? '' : r.skuId);
-  if((C.skuTypes || {})[sid]) return C.skuTypes[sid];
-  var nm = String(r.itemName || ''), i;
-  for(i=0;i<(C.normalWords || []).length;i++){
-    if(nm.indexOf(C.normalWords[i]) >= 0) return 'normal';
-  }
-  for(i=0;i<(C.frozenWords || []).length;i++){
-    if(nm.indexOf(C.frozenWords[i]) >= 0) return 'frozen';
-  }
-  return 'normal';
-}
+/* ---------------- 毛保诊断（京东毛保） ---------------- */
 function mbPct(v){
   var n = num(v); if(n===null) return '—';
   return (n*100).toFixed(2) + '%';
 }
-function mbGroupCard(g, rules){
-  var line = (rules && g.threshold!=null) ? mbPct(g.threshold) : '未配置';
-  var verdict;
-  if(!rules || g.threshold==null) verdict = '<span class="badge b-idle">未配置毛保线</span>';
-  else if(g.settle<=0) verdict = '<span class="badge b-idle">无结算数据</span>';
-  else if(g.triggered) verdict = '<span class="badge b-bad">触发毛保</span>';
-  else verdict = '<span class="badge b-ok">达标</span>';
-  return '<div class="card" style="margin-top:0">'
-    + '<h2 style="margin:0 0 10px;font-size:16px">'+esc(g.label)
-      + ' <span class="tagline">毛保线 '+esc(line)+'</span> '+verdict+'</h2>'
+function mbCard(g){
+  var line = (g.threshold==null) ? '未配置' : mbPct(g.threshold);
+  var verdict = (g.threshold==null) ? '<span class="badge b-idle">未配置毛保线</span>'
+    : ((g.revenue||0)<=0) ? '<span class="badge b-idle">无收入数据</span>'
+    : g.triggered ? '<span class="badge b-bad">触发毛保</span>'
+    : '<span class="badge b-ok">达标</span>';
+  var sf = g.triggered ? '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(g.shortfall,'money')+'</b></span>' : '';
+  return '<div class="card" style="margin-top:0"><h2 style="margin:0 0 10px;font-size:16px">'
+    + esc(g.label||'') + ' <span class="tagline">毛保线 '+esc(line)+'</span> '+verdict+'</h2>'
     + '<div class="tm" style="margin:0">'
-      + '<span>成交件数 <b>'+fmt(g.qty,'int')+'</b></span>'
-      + '<span>前台成交额 <b>¥'+fmt(g.sale,'money')+'</b></span>'
-      + '<span>结算采购额 <b>¥'+fmt(g.settle,'money')+'</b></span>'
-      + '<span>京东毛利额 <b>¥'+fmt(g.profit,'money')+'</b></span>'
-      + '<span>京东毛利率 <b>'+mbPct(g.margin)+'</b></span>'
-      + (rules && g.triggered ? '<span>需补利润 <b style="color:var(--redink)">¥'+fmt(g.shortfall,'money')+'</b></span>' : '')
+    + '<span>成交件数 <b>'+fmt(g.qty,'int')+'</b></span>'
+    + '<span>商智成交额 <b>¥'+fmt(g.sale,'money')+'</b></span>'
+    + '<span>预估毛保收入 <b>¥'+fmt(g.revenue,'money')+'</b></span>'
+    + '<span>扣点前采购额 <b>¥'+fmt(g.cost,'money')+'</b></span>'
+    + '<span>京东毛利额 <b>¥'+fmt(g.profit,'money')+'</b></span>'
+    + '<span>京东毛利率 <b>'+mbPct(g.margin)+'</b></span>' + sf
     + '</div></div>';
 }
 function mbTable(groups){
-  var rows = [];
-  groups.forEach(function(g){ g.items.forEach(function(it){ rows.push(it); }); });
-  if(!rows.length) return '<div class="hint" style="padding:12px 0">没有可用于测算的 SKU：需要同时有平均前台价与扣点后采购价。</div>';
-  var h = '<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
+  var rows=[];
+  (groups||[]).forEach(function(g){ (g.items||[]).forEach(function(it){ rows.push(it); }); });
+  if(!rows.length) return '<div class="hint" style="padding:12px 0">没有可用于测算的 SKU。</div>';
+  var h='<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
     + '<th class="l noSort">温层</th><th class="l noSort">SKU</th><th class="l noSort">商品名称</th>'
-    + '<th class="n noSort">成交件数</th><th class="n noSort">平均前台价</th><th class="n noSort">扣点后采购价</th>'
-    + '<th class="n noSort">京东毛利/件</th><th class="n noSort">京东毛利额</th><th class="n noSort">结算采购额</th>'
-    + '<th class="n noSort">毛利率</th></tr></thead><tbody>';
+    + '<th class="n noSort">商智件数</th><th class="n noSort">预估结算件数</th>'
+    + '<th class="n noSort">商智成交额</th><th class="n noSort">收入系数</th>'
+    + '<th class="n noSort">预估毛保收入</th><th class="n noSort">结算单价</th>'
+    + '<th class="n noSort">采购额</th><th class="n noSort">京东毛利</th><th class="n noSort">毛利率</th>'
+    + '<th class="n noSort">单SKU缺口</th></tr></thead><tbody>';
   rows.forEach(function(it){
     h += '<tr><td class="l">'+(it.temp==='frozen'?'冷冻':'常温')+'</td>'
       + '<td class="l"><b>'+esc(it.skuId)+'</b></td>'
       + '<td class="l nm" title="'+esc(it.itemName)+'">'+esc(it.itemName||'—')+'</td>'
       + '<td class="n">'+fmt(it.qty,'int')+'</td>'
-      + '<td class="n">¥'+fmt(it.frontPrice,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.supply,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.unitProfit,'money')+'</td>'
+      + '<td class="n">'+fmt(it.qtyEst,'int')+'</td>'
+      + '<td class="n">¥'+fmt(it.sale,'money')+'</td>'
+      + '<td class="n">'+fmt(it.factor)+'</td>'
+      + '<td class="n">¥'+fmt(it.revenue,'money')+'</td>'
+      + '<td class="n">¥'+fmt(it.unitCost,'money')+'</td>'
+      + '<td class="n">¥'+fmt(it.cost,'money')+'</td>'
       + '<td class="n">¥'+fmt(it.profit,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.settle,'money')+'</td>'
-      + '<td class="n">'+mbPct(it.margin)+'</td></tr>';
+      + '<td class="n">'+mbPct(it.margin)+'</td>'
+      + '<td class="n">'+fmt(it.shortfall,'money')+'</td></tr>';
   });
   return h+'</tbody></table></div>';
 }
+function mbActualCard(a, estimate){
+  if(!a) return '<div class="card" style="margin-top:14px;border-left:4px solid var(--amber)">'
+    + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保：尚未导入返利单</h2>'
+    + '<div class="hint" style="margin:0">返利单次月下传。上面是<b>预警预估</b>；收到后到「毛保诊断」页导入返利单，'
+    + '页面会自动重算实际补差并校准收入系数。</div></div>';
+  var t=a.total||{}, diff=(t.shortfall||0)-(estimate||0);
+  return '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
+    + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 '+esc(a.billNo||'')
+    + ' <span class="tagline">'+esc(a.start||'')+' ~ '+esc(a.end||'')+'</span></h2>'
+    + '<div class="tm" style="margin:0">'
+    + '<span>收入 <b>¥'+fmt(t.revenue,'money')+'</b></span>'
+    + '<span>成本 <b>¥'+fmt(t.cost,'money')+'</b></span>'
+    + '<span>毛利 <b>¥'+fmt(t.profit,'money')+'</b></span>'
+    + '<span>毛利率 <b>'+mbPct(t.margin)+'</b></span>'
+    + '<span>实际补差 <b style="color:var(--redink)">¥'+fmt(t.shortfall,'money')+'</b></span>'
+    + '<span>与预估差 <b>¥'+fmt(diff,'money')+'</b></span></div></div>';
+}
 function maobao(){
   if(!ROWS.length){ msg('先查询出利润明细，再做毛保诊断','bad'); return; }
-  var acc = $('pfAcc').value;
-  if(acc === 'all'){ msg('毛保诊断按账号结算，请先选择具体账号（例如雨润禾）','bad'); return; }
-  var rules = mbRules();
-  var groups = {
-    frozen:{temp:'frozen',label:'冷冻品',qty:0,sale:0,settle:0,profit:0,items:[]},
-    normal:{temp:'normal',label:'常温品',qty:0,sale:0,settle:0,profit:0,items:[]}
-  };
-  var skipped = [];
-  ROWS.forEach(function(r){
-    var qty = num(r.qty) || 0, front = num(r.frontPrice) || 0, supply = num(r.supply) || 0;
-    if(qty <= 0) return;
-    if(front <= 0 || supply <= 0){ skipped.push(r); return; }
-    var t = mbTemp(r);
-    var sale = qty*front, settle = qty*supply, profit = sale - settle;
-    var it = {skuId:r.skuId, itemName:r.itemName||'', temp:t, qty:qty,
-              frontPrice:front, supply:supply, unitProfit:front-supply,
-              sale:sale, settle:settle, profit:profit,
-              margin: settle>0 ? profit/settle : null};
-    var g = groups[t];
-    g.qty += qty; g.sale += sale; g.settle += settle; g.profit += profit; g.items.push(it);
-  });
-  ['frozen','normal'].forEach(function(k){
-    var g = groups[k];
-    g.margin = g.settle>0 ? g.profit/g.settle : null;
-    g.threshold = rules ? rules[k] : null;
-    g.triggered = !!(rules && g.threshold!=null && g.margin!=null && g.margin < g.threshold);
-    g.shortfall = g.triggered ? Math.max(0, g.threshold*g.settle - g.profit) : 0;
-    g.items.sort(function(a,b){ return b.profit - a.profit; });
-  });
-  var tot = {qty:0, sale:0, settle:0, profit:0};
-  ['frozen','normal'].forEach(function(k){
-    var g = groups[k];
-    tot.qty += g.qty; tot.sale += g.sale; tot.settle += g.settle; tot.profit += g.profit;
-  });
-  tot.margin = tot.settle>0 ? tot.profit/tot.settle : null;
-  var shortfall = groups.frozen.shortfall + groups.normal.shortfall;
-
-  var accLabel = (INIT.labels || {})[acc] || acc;
-  $('mbMeta').textContent = accLabel + ' · ' + $('pfStart').value + ' ~ ' + $('pfEnd').value;
-  var warn = '';
-  if(!rules){
-    warn = '<div class="warn" style="margin:0 0 14px">当前账号「'+esc(accLabel)+'」没有配置毛保线，下面只测算京东毛利，不判定触发。'
-      + '已配置：雨润禾（常温 &lt; 10%、冷冻 &lt; 18%）。</div>';
-  } else if(skipped.length){
-    warn = '<div class="warn" style="margin:0 0 14px">'+skipped.length+' 个 SKU 缺平均前台价或扣点后采购价，未计入测算：'
-      + skipped.slice(0,5).map(function(r){ return esc(r.skuId)+' '+esc(String(r.itemName||'').slice(0,16)); }).join('、')
-      + (skipped.length>5?' 等':'') + '。可先点「只更新 ERP 成本」再试。</div>';
-  }
-  $('mbBody').innerHTML = warn
-    + '<div class="grid g2">'+mbGroupCard(groups.frozen,rules)+mbGroupCard(groups.normal,rules)+'</div>'
-    + '<div class="tm" style="margin-top:14px"><span>合计：成交 <b>'+fmt(tot.qty,'int')+'</b> 件</span>'
-      + '<span>前台成交额 <b>¥'+fmt(tot.sale,'money')+'</b></span>'
-      + '<span>结算采购额 <b>¥'+fmt(tot.settle,'money')+'</b></span>'
-      + '<span>京东毛利额 <b>¥'+fmt(tot.profit,'money')+'</b></span>'
-      + '<span>京东毛利率 <b>'+mbPct(tot.margin)+'</b></span>'
-      + '<span>触发补差合计 <b>¥'+fmt(shortfall,'money')+'</b></span></div>'
-    + mbTable([groups.frozen, groups.normal])
-    + '<div class="note" style="margin-top:16px">'
-      + '<p><b>口径</b>：平均前台价取利润行；扣点后采购价 = ERP 到手结算价 supply。'
-      + '京东毛利/件 = 平均前台价 − 扣点后采购价；毛利率 = 京东毛利合计 ÷ 结算给我们的扣点后采购价合计。</p>'
-      + '<p><b>毛保</b>：雨润禾常温品低于 10%、冷冻品低于 18% 触发。'
-      + '需补利润 = 毛保线 × 结算采购额 − 实际毛利额，即京东要补到毛保线还差的利润。</p>'
-      + '<p><b>温层判定</b>：已登记 SKU 按登记表；未登记的按商品名关键词（冷冻/速冻/解冻/薯条/什锦/杂菜/毛豆/青豆/纳豆 → 冷冻，'
-      + '冻干 → 常温），都没有按常温。</p></div>';
+  var acc=$('pfAcc').value, s=$('pfStart').value, e=$('pfEnd').value;
+  $('mbMeta').textContent = ((INIT.labels||{})[acc]||acc) + ' · ' + s + ' ~ ' + e;
+  $('mbBody').innerHTML = '<div class="hint">正在按京东口径测算…</div>';
   $('mbModal').classList.add('open');
-  msg('毛保诊断：' + accLabel + '，触发补差 ¥' + fmt(shortfall,'money'));
+  fetch('/api/maobao/diagnose?account='+encodeURIComponent(acc)
+        + '&start='+encodeURIComponent(s)+'&end='+encodeURIComponent(e))
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if(!d.ok){ $('mbBody').innerHTML='<div class="warn">'+esc(d.error||'测算失败')+'</div>'; return; }
+      var groups=d.groups||[], tot=d.total||{};
+      var estimate=0; groups.forEach(function(g){ estimate += (g.shortfall||0); });
+      $('mbBody').innerHTML =
+        '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+        + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
+        + '<div class="tm" style="margin:0">'
+        + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
+        + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
+        + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
+        + '<div class="hint" style="margin:8px 0 0">商智成交额多为券前/含补贴价，返利单收入是券后实付，'
+        + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
+        + mbActualCard(d.actual, estimate)
+        + '<div class="grid g2" style="margin-top:14px">'+groups.map(mbCard).join('')+'</div>'
+        + '<div class="tm" style="margin-top:14px"><span>合计：成交 <b>'+fmt(tot.qty,'int')+'</b> 件</span>'
+        + '<span>商智成交额 <b>¥'+fmt(tot.sale,'money')+'</b></span>'
+        + '<span>预估毛保收入 <b>¥'+fmt(tot.revenue,'money')+'</b></span>'
+        + '<span>扣点前采购额 <b>¥'+fmt(tot.cost,'money')+'</b></span>'
+        + '<span>京东毛利 <b>¥'+fmt(tot.profit,'money')+'</b></span>'
+        + '<span>毛利率 <b>'+mbPct(tot.margin)+'</b></span>'
+        + '<span>预估补差合计 <b>¥'+fmt(estimate,'money')+'</b></span></div>'
+        + mbTable(groups);
+      msg('毛保诊断：预估补差 ¥'+fmt(estimate,'money'));
+    })
+    .catch(function(err){ $('mbBody').innerHTML='<div class="warn">'+esc(String(err))+'</div>'; });
 }
 function closeMaobao(){ var m = $('mbModal'); if(m) m.classList.remove('open'); }
 window.PF = {run:run, refetch:refetch, exp:exp, expView:expView, dim:dim, sort:sort,
@@ -3111,14 +3083,14 @@ def _mb_group_card(g: dict) -> str:
     threshold = g.get("threshold")
     if threshold is None:
         badge = '<span class="badge b-idle">未配置毛保线</span>'
-    elif (g.get("settle") or 0) <= 0:
-        badge = '<span class="badge b-idle">无结算数据</span>'
+    elif (g.get("revenue") or 0) <= 0:
+        badge = '<span class="badge b-idle">无收入数据</span>'
     elif g.get("triggered"):
         badge = '<span class="badge b-bad">触发毛保</span>'
     else:
         badge = '<span class="badge b-ok">达标</span>'
     line = _mb_num(threshold, "pct") if threshold is not None else "未配置"
-    shortfall = (f'<span>需补利润 <b style="color:var(--redink)">¥{_mb_num(g.get("shortfall"))}</b></span>'
+    shortfall = (f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(g.get("shortfall"))}</b></span>'
                  if g.get("triggered") else "")
     return (
         '<div class="card" style="margin-top:0">'
@@ -3126,28 +3098,68 @@ def _mb_group_card(g: dict) -> str:
         f' <span class="tagline">毛保线 {_e(line)}</span> {badge}</h2>'
         '<div class="tm" style="margin:0">'
         f'<span>成交件数 <b>{_mb_num(g.get("qty"), "int")}</b></span>'
-        f'<span>前台成交额 <b>¥{_mb_num(g.get("sale"))}</b></span>'
-        f'<span>结算采购额 <b>¥{_mb_num(g.get("settle"))}</b></span>'
+        f'<span>商智成交额 <b>¥{_mb_num(g.get("sale"))}</b></span>'
+        f'<span>预估毛保收入 <b>¥{_mb_num(g.get("revenue"))}</b></span>'
+        f'<span>扣点前采购额 <b>¥{_mb_num(g.get("cost"))}</b></span>'
         f'<span>京东毛利额 <b>¥{_mb_num(g.get("profit"))}</b></span>'
         f'<span>京东毛利率 <b>{_mb_num(g.get("margin"), "pct")}</b></span>'
         f'{shortfall}</div></div>'
     )
 
 
-def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "") -> str:
+def _mb_bill_card(actual: dict, estimate: float) -> str:
+    if not actual:
+        return ('<div class="card" style="margin-top:14px;border-left:4px solid var(--amber)">'
+                '<h2 style="margin:0 0 8px;font-size:16px">实际毛保：尚未导入返利单</h2>'
+                '<div class="hint" style="margin:0">返利单次月才下传。下面金额是用商智 + ERP 成本做的'
+                '<b>预警预估</b>；收到返利单后点「导入返利单」，页面会自动重算实际补差并校准收入系数。</div></div>')
+    t = actual.get("total") or {}
+    diff = float(t.get("shortfall") or 0) - float(estimate or 0)
+    items = actual.get("items") or []
+    top = "".join(
+        f'<tr><td class="l"><b>{_e(it.get("skuId"))}</b></td>'
+        f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
+        f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
+        f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
+        f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
+        f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
+        f'<td class="n">¥{_mb_num(it.get("shortfall"))}</td></tr>'
+        for it in items[:8])
+    return (
+        '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
+        f'<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 {_e(actual.get("billNo"))}'
+        f' <span class="tagline">{_e(actual.get("start"))} ~ {_e(actual.get("end"))}</span></h2>'
+        '<div class="tm" style="margin:0">'
+        f'<span>收入 <b>¥{_mb_num(t.get("revenue"))}</b></span>'
+        f'<span>成本 <b>¥{_mb_num(t.get("cost"))}</b></span>'
+        f'<span>毛利 <b>¥{_mb_num(t.get("profit"))}</b></span>'
+        f'<span>毛利率 <b>{_mb_num(t.get("margin"), "pct")}</b></span>'
+        f'<span>实际补差 <b style="color:var(--redink)">¥{_mb_num(t.get("shortfall"))}</b></span>'
+        f'<span>与预估差 <b>¥{_mb_num(diff)}</b></span></div>'
+        + ('<div class="tblwrap long" style="margin-top:12px"><table><thead><tr>'
+           '<th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
+           '<th class="n">收入</th><th class="n">成本</th><th class="n">毛利率</th>'
+           '<th class="n">10% 缺口</th></tr></thead><tbody>' + top
+           + '</tbody></table></div>' if top else '')
+        + '</div>')
+
+
+def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "",
+             acc_key: str = "") -> str:
     groups = diag.get("groups") or []
     total = diag.get("total") or {}
     skipped = diag.get("skipped") or []
-    shortfall = sum(float(g.get("shortfall") or 0) for g in groups)
+    estimate = sum(float(g.get("shortfall") or 0) for g in groups)
+    actual = diag.get("actual")
+    factor = diag.get("defaultFactor") or 1.0
 
     warn = ""
     if not diag.get("rules"):
-        warn = ('<div class="warn">当前账号「' + _e(acc_label) + '」没有配置毛保线，下面只测算京东毛利，不判定触发。'
-                '已配置：雨润禾（常温 &lt; 10%、冷冻 &lt; 18%）。</div>')
+        warn = ('<div class="warn">当前账号「' + _e(acc_label) + '」没有配置毛保线，下面只测算京东毛利，不判定触发。</div>')
     elif skipped:
         names = "、".join(f'{_e(x.get("skuId"))} {_e(str(x.get("itemName") or "")[:16])}'
                          for x in skipped[:5])
-        warn = (f'<div class="warn">{len(skipped)} 个 SKU 缺平均前台价或扣点后采购价，未计入测算：'
+        warn = (f'<div class="warn">{len(skipped)} 个 SKU 缺平均前台价或扣点前供货价，未计入测算：'
                 f'{names}{" 等" if len(skipped) > 5 else ""}。可先到「月度利润」点「只更新 ERP 成本」再试。</div>')
 
     rows = []
@@ -3159,40 +3171,76 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
                 f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
                 f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
                 f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
-                f'<td class="n">¥{_mb_num(it.get("frontPrice"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("supply"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("unitProfit"))}</td>'
+                f'<td class="n">{_mb_num(it.get("qtyEst"), "int")}</td>'
+                f'<td class="n">¥{_mb_num(it.get("sale"))}</td>'
+                f'<td class="n">{_mb_num(it.get("factor"))}</td>'
+                f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
+                f'<td class="n">¥{_mb_num(it.get("unitCost"))}</td>'
+                f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
                 f'<td class="n">¥{_mb_num(it.get("profit"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("settle"))}</td>'
                 f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
+                f'<td class="n">{_mb_num(it.get("shortfall"))}</td>'
                 '</tr>')
     table = ('<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
              '<th class="l">温层</th><th class="l">SKU</th><th class="l">商品名称</th>'
-             '<th class="n">成交件数</th><th class="n">平均前台价</th><th class="n">扣点后采购价</th>'
-             '<th class="n">京东毛利/件</th><th class="n">京东毛利额</th><th class="n">结算采购额</th>'
-             '<th class="n">毛利率</th></tr></thead><tbody>'
-             + ("".join(rows) or '<tr><td class="l" colspan="10">没有可用于测算的 SKU：需要同时有平均前台价与扣点后采购价。</td></tr>')
+             '<th class="n">商智件数</th><th class="n">预估结算件数</th>'
+             '<th class="n">商智成交额</th><th class="n">收入系数</th>'
+             '<th class="n">预估毛保收入</th><th class="n">结算单价</th>'
+             '<th class="n">采购额</th><th class="n">京东毛利</th><th class="n">毛利率</th>'
+             '<th class="n">单SKU缺口</th></tr></thead><tbody>'
+             + ("".join(rows) or '<tr><td class="l" colspan="13">没有可用于测算的 SKU</td></tr>')
              + '</tbody></table></div>')
+
+    upload = (
+        '<form method="post" action="/maobao/bill" enctype="multipart/form-data" style="margin-top:14px">'
+        f'<input type="hidden" name="account" value="{_e(acc_key)}">'
+        f'<input type="hidden" name="start" value="{_e(start)}">'
+        f'<input type="hidden" name="end" value="{_e(end)}">'
+        '<label class="fld">导入返利单 <input type="file" name="file" accept=".xlsx" required></label>'
+        '<button class="btn mini" type="submit">导入并校准</button></form>')
 
     return (
         f'<div class="hint" style="margin:0 0 12px">{_e(acc_label)} · {_e(start)} ~ {_e(end)}'
         + (f' · 利润缓存 {_e(saved_at)}' if saved_at else '') + '</div>'
         + warn
-        + '<div class="grid g2">' + "".join(_mb_group_card(g) for g in groups) + '</div>'
+        + '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
+        '<h2 style="margin:0 0 8px;font-size:16px">毛保预估（本月可提前看到）</h2>'
+        '<div class="tm" style="margin:0">'
+        f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(estimate)}</b></span>'
+        f'<span>收入系数 <b>{_mb_num(factor)}</b>（默认，逐 SKU 见表）</span>'
+        f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
+        '<div class="hint" style="margin:8px 0 0">商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
+        '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>'
+        + _mb_bill_card(actual, estimate)
+        + '<div class="grid g2" style="margin-top:14px">' + "".join(_mb_group_card(g) for g in groups) + '</div>'
         + '<div class="tm" style="margin-top:14px">'
         f'<span>合计：成交 <b>{_mb_num(total.get("qty"), "int")}</b> 件</span>'
-        f'<span>前台成交额 <b>¥{_mb_num(total.get("sale"))}</b></span>'
-        f'<span>结算采购额 <b>¥{_mb_num(total.get("settle"))}</b></span>'
+        f'<span>商智成交额 <b>¥{_mb_num(total.get("sale"))}</b></span>'
+        f'<span>预估毛保收入 <b>¥{_mb_num(total.get("revenue"))}</b></span>'
+        f'<span>扣点前采购额 <b>¥{_mb_num(total.get("cost"))}</b></span>'
         f'<span>京东毛利额 <b>¥{_mb_num(total.get("profit"))}</b></span>'
         f'<span>京东毛利率 <b>{_mb_num(total.get("margin"), "pct")}</b></span>'
-        f'<span>触发补差合计 <b>¥{_mb_num(shortfall)}</b></span></div>'
-        + table
+        f'<span>预估补差合计 <b>¥{_mb_num(estimate)}</b></span></div>'
+        + table + upload
     )
+
+
+def _maobao_diag(acc: str, start: str, end: str) -> dict | None:
+    data = _profit.load_cached(acc, start, end)
+    if not data:
+        return None
+    costs = settings.load_costs(start, end)
+    rules = maobao.rules_for(acc, data.get("accountLabel"))
+    rate = float((rules or {}).get("normal") or 0.10)
+    maobao.scan_docs_bills(account_key=acc, rate=rate,
+                           rows=data.get("rows") or [])
+    return maobao.diagnose(data.get("rows") or [], acc,
+                           data.get("accountLabel"), costs, start, end)
 
 
 @app.get("/maobao", response_class=HTMLResponse)
 def maobao_page(request: Request):
-    """毛保诊断（京东毛保）独立页：读本地利润缓存，按温层判定是否触发毛保。"""
+    """毛保诊断（京东毛保）独立页：预估用商智+ERP，实际用已导入返利单。"""
     q = request.query_params
     keys = [a["key"] for a in settings.ad_accounts()]
     labels = {a["key"]: (a.get("label") or a["key"]) for a in settings.ad_accounts()}
@@ -3211,16 +3259,16 @@ def maobao_page(request: Request):
         f'{"（未配置毛保线）" if not maobao.rules_for(k) else ""}</option>'
         for k in keys)
 
-    data = _profit.load_cached(acc, start, end)
-    if not data:
+    diag = _maobao_diag(acc, start, end)
+    if not diag:
         body = ('<div class="warn">本地没有 '
                 f'{_e(start)} ~ {_e(end)} 的 {_e(labels.get(acc, acc))} 利润缓存。先到 '
                 f'<a href="/profit?account={_e(acc)}&start={_e(start)}&end={_e(end)}">月度利润</a>'
                 ' 查询这个区间（有缓存秒出），再回本页诊断。</div>')
     else:
-        diag = maobao.diagnose(data.get("rows") or [], acc, labels.get(acc))
-        body = _mb_html(diag, data.get("accountLabel") or labels.get(acc, acc),
-                        start, end, data.get("savedAt") or "")
+        cached = _profit.load_cached(acc, start, end) or {}
+        body = _mb_html(diag, cached.get("accountLabel") or labels.get(acc, acc),
+                        start, end, cached.get("savedAt") or "", acc)
 
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3232,8 +3280,8 @@ def maobao_page(request: Request):
   <div class="eyebrow">{report2.SPIKE_SVG}毛保</div>
   <h1>毛保诊断 · 京东毛保测算</h1>
   <div class="metaline">
-    <span>京东毛利 = 平均前台价 − 扣点后采购价</span><span class="dot"></span>
-    <span>数据与「月度利润」同一份本地缓存</span>
+    <span>毛保 = 毛保线 × 收入 −（收入 − 扣点前供货价）</span><span class="dot"></span>
+    <span>返利单次月下传，本月先给预警预估</span>
   </div>
   <div class="actions">
     <a class="btn ghost mini" href="/profit?account={_e(acc)}&start={_e(start)}&end={_e(end)}">月度利润 →</a>
@@ -3255,15 +3303,63 @@ def maobao_page(request: Request):
 <div style="margin-top:18px">{body}</div>
 
 <div class="note" style="margin-top:18px">
-  <p><b>口径</b>：平均前台价取利润行（商智成交额 ÷ 成交件数）；扣点后采购价 = ERP 到手结算价。
-     京东毛利/件 = 平均前台价 − 扣点后采购价；毛利率 = 京东毛利合计 ÷ 结算给我们的扣点后采购价合计。</p>
-  <p><b>毛保</b>：雨润禾常温品低于 10%、冷冻品低于 18% 触发。
-     需补利润 = 毛保线 × 结算采购额 − 实际毛利额，即京东要补到毛保线还差的利润。</p>
-  <p><b>温层判定</b>：已登记 SKU 按登记表；未登记的按商品名关键词（冷冻 / 速冻 / 解冻 / 薯条 / 什锦蔬菜 /
-     欧式杂菜 / 毛豆 / 青豆 / 纳豆 → 冷冻，冻干 → 常温），都没有按常温。</p>
+  <p><b>口径</b>：预估收入 = 商智成交额 × 收入系数（导入返利单后按「返利单收入 ÷ 商智成交额」逐 SKU 校准，默认 0.94）；
+     预估结算件数 = 商智件数 × 件数系数（返利单结算件数 ÷ 商智件数）；
+     成本 = 预估结算件数 × 结算单价（返利单成本 ÷ 结算件数；未校准时用扣点前供货价 supplyGross）。
+     京东毛利率 = 毛利 ÷ 收入；补差 = 毛保线 × 收入 − 毛利。</p>
+  <p><b>毛保线</b>：雨润禾常温品 10%、冷冻品 18%，按温层分别汇总判定，高毛利 SKU 可抵低毛利 SKU。</p>
+  <p><b>为什么预估会偏低</b>：商智成交额多为券前/含补贴价，返利单收入是券后实际销售金额，双11 期间差距可达 15%+；
+     返利单只包含特定采销范围，程序按温层全量预估，范围也可能不同。收到返利单后请导入，以实际金额为准。</p>
 </div>
 
 </div></body></html>""")
+
+
+@app.get("/api/maobao/diagnose")
+def api_maobao_diagnose(account: str = "", start: str = "", end: str = ""):
+    """利润页「毛保诊断」弹窗走同一套后端口径，避免 JS 再算一遍旧公式。"""
+    keys = [a["key"] for a in settings.ad_accounts()]
+    acc = account or next((k for k in keys if maobao.rules_for(k)), settings.MAIN_ACCOUNT)
+    if acc not in keys:
+        acc = settings.MAIN_ACCOUNT
+    d1, d2 = _last_month_range()
+    try:
+        s, e = profit.norm_range(start or d1, end or d2)
+    except ValueError:
+        s, e = d1, d2
+    diag = _maobao_diag(acc, s, e)
+    if not diag:
+        return JSONResponse({"ok": False, "error": "该区间没有利润缓存，请先到「月度利润」查询"}, status_code=404)
+    return JSONResponse(diag)
+
+
+@app.post("/maobao/bill")
+async def maobao_import_bill(request: Request):
+    """上传返利单明细 xlsx：按业务时间归档、重算实际补差并校准收入系数。"""
+    form = await request.form()
+    upload = form.get("file")
+    acc = str(form.get("account") or "")
+    start = str(form.get("start") or "")
+    end = str(form.get("end") or "")
+    if not upload or not hasattr(upload, "read"):
+        return RedirectResponse(f"/maobao?account={acc}&start={start}&end={end}", status_code=303)
+    raw = await upload.read()
+    suffix = Path(str(getattr(upload, "filename", "") or "bill.xlsx")).suffix or ".xlsx"
+    path = settings.TMP_DIR / f"maobao_bill_{acc}_{int(time.time())}{suffix}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    rules = maobao.rules_for(acc)
+    rate = float((rules or {}).get("normal") or 0.10)
+    cached = _profit.load_cached(acc, start, end) or {}
+    try:
+        out = maobao.import_bill(path, rows=cached.get("rows") or [],
+                                 account_key=acc, rate=rate)
+        s, e = out.get("start"), out.get("end")
+        if s and e:
+            start, end = s, e
+    except Exception as exc:  # noqa: BLE001
+        print(f"[毛保] 导入返利单失败: {exc}")
+    return RedirectResponse(f"/maobao?account={acc}&start={start}&end={end}", status_code=303)
 
 
 @app.post("/api/profit/run")
