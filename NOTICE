@@ -1,0 +1,17 @@
+JD_AdOperation
+Copyright 2026 JD_AdOperation contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+Third-party notices
+-------------------
+
+Apache ECharts (jd_roi/assets/echarts.min.js)
+Copyright 2017-present The Apache Software Foundation
+Licensed under the Apache License, Version 2.0.
+https://echarts.apache.org/
+
+tslib (bundled inside Apache ECharts)
+Copyright (c) Microsoft Corporation
+Licensed under the MIT License.
