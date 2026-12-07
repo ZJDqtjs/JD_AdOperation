@@ -1177,6 +1177,7 @@ def merge_all_blocks(blocks: dict[str, dict], mode: str, start: str, end: str) -
     else:
         agg: dict[int, dict] = {}
         daily: dict[str, dict] = {}
+        thin = [labels[i] for i, k in enumerate(blocks) if blocks[k].get("metricsMissing")]
         for acc, d in blocks.items():
             for r in d.get("rows") or []:
                 try:
@@ -1185,9 +1186,14 @@ def merge_all_blocks(blocks: dict[str, dict], mode: str, start: str, end: str) -
                     continue
                 cur = agg.setdefault(sid, {"skuId": sid, "itemName": r.get("itemName") or "",
                                            "category": r.get("category") or "",
-                                           **{k: 0.0 for k in CPS_ADD}})
+                                           "__seen": set(),
+                                           **{k: None for k in CPS_ADD}})
                 for k in CPS_ADD:
-                    cur[k] += float(r.get(k) or 0)
+                    v = r.get(k)
+                    if v is None:
+                        continue
+                    cur[k] = float(cur[k] or 0) + float(v)
+                    cur["__seen"].add(k)
                 if not cur["itemName"]:
                     cur["itemName"] = r.get("itemName") or ""
             for day in d.get("daily") or []:
@@ -1202,15 +1208,22 @@ def merge_all_blocks(blocks: dict[str, dict], mode: str, start: str, end: str) -
                     slot[k] += int(day.get(k) or 0)
         rows = []
         for r in agg.values():
+            seen = r.pop("__seen")
             for k in CPS_ADD:
-                r[k] = (int(round(r[k])) if k in ("clicks", "uv", "orderCnt", "payOrderCnt",
-                                                  "fiOrderCnt", "orderUserCnt")
-                        else round(r[k], 2))
-            gmv = float(r["orderGmv"])
+                # 没有任何账号提供这一列时保持 None（页面显示「—」），不能写成 0 冒充数据
+                if k not in seen:
+                    r[k] = None
+                elif k in ("clicks", "uv", "orderCnt", "payOrderCnt",
+                           "fiOrderCnt", "orderUserCnt"):
+                    r[k] = int(round(r[k]))
+                else:
+                    r[k] = round(r[k], 2)
+            gmv = float(r.get("orderGmv") or 0)
             # 口径明确的两个比率才重算，付款佣金比例 / ROI 各店算法不同 → 留空
-            r["preCommRate"] = round(r["preCommAmount"] / gmv * 100, 2) if gmv else None
+            r["preCommRate"] = (round(r["preCommAmount"] / gmv * 100, 2)
+                                if gmv and r.get("preCommAmount") is not None else None)
             r["orderCvr"] = (round(r["orderCnt"] / r["uv"] * 100, 2)
-                             if r.get("uv") else None)
+                             if r.get("uv") and r.get("orderCnt") is not None else None)
             r["payCommRate"] = None
             r["roi"] = None
             rows.append(r)
@@ -1228,8 +1241,12 @@ def merge_all_blocks(blocks: dict[str, dict], mode: str, start: str, end: str) -
         payload["spend"] = spend
     else:
         payload["daily"] = daily_rows
-        payload["warnings"] = ["「全部账号」视图里 付款佣金比例 / ROI 不合并"
-                               "（各店分母口径不同），请看单个账号的表。"]
+        warnings = ["「全部账号」视图里 付款佣金比例 / ROI 不合并"
+                    "（各店分母口径不同），请看单个账号的表。"]
+        if thin:
+            warnings.append(f"以下账号只有「联盟订单明细」缓存（不含点击数/UV/下单/预估等"
+                            f"看板指标），这些列只含已取到看板指标的账号：{'、'.join(thin)}")
+        payload["warnings"] = warnings
     return payload
 
 
@@ -1580,7 +1597,8 @@ class PayCommRunner:
                 d = self.cached_result(a["key"], start, end)
             except Exception:  # noqa: BLE001
                 d = None
-            if d is None:
+            # 只有按天订单缓存（缺点击/UV/下单/预估）= 还没补齐看板指标，按「缺缓存」处理
+            if d is None or (self.mode == "cps" and d.get("metricsMissing")):
                 missing.append(a["key"])
             else:
                 blocks[a["key"]] = d
@@ -1624,12 +1642,20 @@ class PayCommRunner:
             for i, key in enumerate(keys, 1):
                 if self._cancel.is_set():
                     break
-                if self.cached_result(key, start, end) is not None:
+                _cached = self.cached_result(key, start, end)
+                _thin = bool(_cached and self.mode == "cps" and _cached.get("metricsMissing"))
+                if _cached is not None and not _thin:
                     self._set(running=True, account="all", jobId=job_id,
                               message=f"[{i}/{len(keys)}] {labels.get(key, key)}：命中本地缓存")
                     continue
-                self._set(running=True, account="all", jobId=job_id,
-                          message=f"[{i}/{len(keys)}] {labels.get(key, key)}：本地没有缓存，开始抓取…")
+                if _thin:
+                    self._set(running=True, account="all", jobId=job_id,
+                              message=f"[{i}/{len(keys)}] {labels.get(key, key)}："
+                                      f"按天缓存缺看板指标，补抓点击/UV/下单/预估…")
+                else:
+                    self._set(running=True, account="all", jobId=job_id,
+                              message=f"[{i}/{len(keys)}] {labels.get(key, key)}："
+                                      f"本地没有缓存，开始抓取…")
                 try:
                     self._work(f"{job_id}-{key}", key, start, end)
                 except Exception as exc:  # noqa: BLE001
@@ -1763,7 +1789,8 @@ class PayCommRunner:
 
         # CPS 还有一份「按天」缓存（京东联盟订单明细，完成日口径）：
         # 整段文件没命中时，只要区间内每一天都有完整日缓存，就本地拼出来。
-        # 这样 11/1~11/24 抓过以后，再查 11/11~11/24 不用重新逐个 SKU 抓。
+        # 注意：这份缓存只有付款佣金和完成订单量，**不含**数据看板的点击/UV/下单/预估，
+        # 所以标 metricsMissing，调用方要补齐这些列时得走逐 SKU 的 `_work`。
         if self.mode == "cps":
             from . import activity
             try:
@@ -1773,6 +1800,7 @@ class PayCommRunner:
             if got:
                 got.setdefault("file", "cpsdays")
                 got.setdefault("sizeKB", None)
+                got["metricsMissing"] = True
                 return got
         return None
 
@@ -1799,7 +1827,7 @@ class PayCommRunner:
                            f"需要最新数据请点「重新抓取」"))
         return {"ok": True, "cached": True, "jobId": job_id, "account": key,
                 "start": start, "end": end, "savedAt": data.get("savedAt"),
-                "rows": len(rows)}
+                "rows": len(rows), "metricsMissing": bool(data.get("metricsMissing"))}
 
     def _parse_name(self, fp: Path) -> tuple[str, str, str] | None:
         """从文件名解析 (账号, 起, 止)；不符合 `<prefix>_<account>_<start>_<end>.json` 就返回 None。"""
@@ -1900,7 +1928,7 @@ class PayCommRunner:
                 tgt = rows.get(sku)
                 if tgt is None:
                     tgt = {"skuId": sku, "itemName": r.get("itemName") or "",
-                           "category": r.get("category") or ""}
+                           "category": r.get("category") or "", "__seen": set()}
                     for k in num_keys:
                         tgt[k] = 0.0
                     rows[sku] = tgt
@@ -1914,6 +1942,7 @@ class PayCommRunner:
                         continue
                     try:
                         tgt[k] += float(v)
+                        tgt["__seen"].add(k)
                     except (TypeError, ValueError):
                         pass
             daily.extend(d.get("daily") or [])
@@ -1937,8 +1966,10 @@ class PayCommRunner:
                 hints.setdefault(int(k2), v2)
 
         for r in rows.values():
+            seen = r.pop("__seen")
             for k in num_keys:
-                r[k] = None if k in ratio_keys else round(float(r[k]), 2)
+                r[k] = (None if (k in ratio_keys or k not in seen)
+                        else round(float(r[k]), 2))
         out_rows = sorted(rows.values(),
                           key=lambda x: (x.get("jztCost") if self.mode == "spend"
                                          else x.get("payCommAmount")) or -1, reverse=True)
@@ -1957,6 +1988,9 @@ class PayCommRunner:
                    "finishedAt": settings.now_iso()}
         if self.mode == "cps":
             payload["daily"] = daily
+            # 拼进来的「按天」段只有付款佣金/完成单，没有看板指标；标记出来让页面继续补全
+            if used_days or any(p.get("metricsMissing") for p in parts):
+                payload["metricsMissing"] = True
         else:
             unattr_rows = sorted((u for u in unattr_map.values() if abs(u["cost"]) >= 0.01),
                                  key=lambda x: -x["cost"])
@@ -1976,7 +2010,8 @@ class PayCommRunner:
                   message=f"命中本地缓存拼接（{pieces}），未请求京准通；需要最新数据请点「重新抓取」")
         return {"ok": True, "cached": True, "stitched": True, "jobId": job_id,
                 "account": key, "start": start, "end": end,
-                "pieces": [f"{a}~{b}" for a, b, _k in picked], "rows": len(out_rows)}
+                "pieces": [f"{a}~{b}" for a, b, _k in picked], "rows": len(out_rows),
+                "metricsMissing": bool(payload.get("metricsMissing"))}
 
     def cache_entries(self) -> list[dict]:
         """已落地的缓存清单（按同账号+区间去重，按抓取时间倒序）。"""

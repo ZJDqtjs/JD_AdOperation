@@ -1057,6 +1057,10 @@ PAYCOMM_NOTES = {
 <b>预估佣金</b>是下单时预估、后续可能因退款变化。</p>
 <p>这里是<b>全部 CPS 渠道</b>的已完成订单（团长活动 + 官方活动 + 其他联盟推广），按<b>订单完成日</b>记账；
 「团长活动」页那儿的「预估费用」只算指定团长活动、按下单日预估，<b>两者不能互相替代</b>。</p>
+<p><b>付款佣金 / 完成订单量</b>来自联盟订单明细（完成日口径，一次抓一天，和「数据看板」付款佣金一致）；
+<b>点击 / 引入UV / 下单订单量 / 下单金额 / 预估佣金 / 比率</b>只能按 SKU 从「数据看板 → 商品数据」取，
+首次查一个区间会自动补齐这些列（每个 SKU 间隔 0.8~1.6 秒，100 个 SKU 约 2~5 分钟），
+补齐后整段落缓存，之后同一区间再查直接秒开。补齐前这些列显示「—」，不会用 0 冒充。</p>
 <p>区间内没有任何 CPS 成交的商品不会出现在列表里。抓取按 SKU 串行（每个 SKU 间隔 0.8~1.6 秒），
 100 个 SKU 约 2~3 分钟，全程占用浏览器登录态，期间不要同时扫码登录。</p>""",
     "spend": """
@@ -1727,13 +1731,21 @@ def _paycomm_start(runner, account, start, end, force: bool = False) -> dict:
         note = ("「全部账号」：有账号还没有该区间缓存，正在逐个补抓…" if not force
                 else "「全部账号」重新抓取中（会覆盖各账号该区间缓存）…")
         return runner.run_all_background(start, end, note=note)
+    thin_note = None
     try:
         if not force:
             # 1) 精确命中（账号+起+止完全一致）  2) 多段相邻缓存拼接（8月 + 9月 → 8/1~9/30）
             for lookup in (runner.use_cache, runner.use_stitched):
                 got = lookup(acc, start, end)
-                if got is not None:
-                    return got
+                if got is None:
+                    continue
+                # 只有「联盟订单明细」按天缓存：付款佣金对得上，但点击/UV/下单/预估是空的。
+                # 不能把这张半截表当成结果返回，继续走逐 SKU 的数据看板补全（抓完落整段缓存）。
+                if runner.mode == "cps" and got.get("metricsMissing"):
+                    thin_note = ("该区间只有联盟订单明细的按天缓存（不含点击/UV/下单/预估），"
+                                 "正在用「数据看板」逐 SKU 补全看板指标…")
+                    break
+                return got
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     busy = _paycomm_other_running(runner.mode)
@@ -1747,8 +1759,8 @@ def _paycomm_start(runner, account, start, end, force: bool = False) -> dict:
                 "error": f"正在执行数据抓取（{who}，{info.get('acquiredAt') or ''} 开始），"
                          f"浏览器登录态被占用，等它结束再查；这期间可以先看已有缓存"}
     try:
-        note = ("该区间没有完整缓存（现有缓存见下方列表），开始抓取…" if not force
-                else "重新抓取中（会覆盖该区间缓存）…")
+        note = thin_note or ("该区间没有完整缓存（现有缓存见下方列表），开始抓取…" if not force
+                             else "重新抓取中（会覆盖该区间缓存）…")
         return runner.run_background(acc, start, end, note=note)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
