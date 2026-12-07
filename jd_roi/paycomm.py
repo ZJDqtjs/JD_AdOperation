@@ -73,7 +73,9 @@ SPEND_FIELDS = [
 #   2 = 快车金额以报表中心计划级为准（含已删），新增全站营销(swa)，分不到的单独列「未归因」
 #   3 = 关键词改为推广管理创意的 skuId；全站营销按「实际投放 SKU」(deliverySkuIds) 平分
 #   4 = 全站智能推广也按 SPU 下「生效 SKU」（全部 SKU − 黑名单）平分，不再整笔记 spuId
-SPEND_SCHEMA = 4
+#   5 = 全站智能推广改为按**计划行 skuIdList**（拉黑之后真正在投的 SKU）平分：
+#       forbidden/list 的 spuEffectiveSkuMap 只是建计划选品池，blackSkuNum 恒 0，读不到黑名单
+SPEND_SCHEMA = 5
 
 # 「未归因」行的固定 SKU 编号（负数是给跨区间拼接用的稳定 key，不是真实商品）
 UNATTR_IDS = {"shop": -9101, "kw": -9102, "swa": -9103, "other": -9104}
@@ -171,8 +173,12 @@ MSA_AD_API = "https://atoms-api.jd.com/dspad/msa/promolist/item/keyword/ad"
 MSA_PAGE = "https://jzt.jd.com/msa/index.html#/list/tab/plan?objective=overview"
 MSA_SMART_PAGE = ("https://jzt.jd.com/msa/#/list/shopSmart?objective=item"
                   "&scenario=normal&targetingType=shopSmart")
-# 全站智能推广：SPU 下「生效 SKU」列表（拉黑的 SKU 不参与投放）
+# 全站智能推广：建计划时的选品池（**不含**已有计划的黑名单，别拿它当生效名单）
 MSA_FORBID_API = "https://atoms-api.jd.com/dspad/smartmax/forbidden/list"
+# 全站智能推广计划列表：每行带 skuIdList = 拉黑之后**真正在投**的 SKU
+MSA_SMART_AD_API = "https://atoms-api.jd.com/dspad/smartmax/ad/list"
+# 计划级 SKU 黑名单（推广管理 → 更多 → 设置SKU黑名单）：返回 blackSkuList
+MSA_SKUBLACK_API = "https://atoms-api.jd.com/dspad/smartmax/skublack/query"
 MSA_MAX_BUSINESS = 600000013
 
 _JS_REPORT = """
@@ -579,11 +585,14 @@ def fetch_swa_delivery(page, start: str, end: str) -> dict:
 
 
 def fetch_msa_spu_skus(page, spu_ids: list[int]) -> dict:
-    """全站智能推广（campaignType=153）：SPU → 该 SPU 下**真正在投**的 SKU。
+    """全站智能推广（campaignType=153）：SPU → 该 SPU 下的 **全部** SKU（建计划选品池）。
 
-    计划按 SPU 投放，SPU 下的 SKU 可以拉黑（推广管理 → 更多 → 设置SKU黑名单），
-    接口一次就能给全部 SPU 的生效 SKU（`spuEffectiveSkuMap`）+ 拉黑数量（`spuSkuNumMap`）。
-    返回 {spuId: {"skus": [...], "names": {...}, "black": n}}。
+    ⚠️ 这个接口（`/dspad/smartmax/forbidden/list`）是「新建计划时可选哪些商品」，
+    **不返回已有计划设置的黑名单**：实测 2026-12 番茄 SPU 后台已加黑 10/12，
+    这里仍是 `blackSkuNum: 0`、`spuEffectiveSkuMap` 给全部 12 个。
+    拿它分摊花费会把已拉黑的 SKU 也算上（历史事故：12 个 SKU 各背 293.6 元）。
+    真正在投的 SKU 必须用 `fetch_msa_plan_skus()`（计划行 `skuIdList`）。
+    返回 {spuId: {"skus": [...], "names": {...}, "black": n}}，仅作为无计划级数据时的兜底。
     """
     spus = sorted({int(x) for x in (spu_ids or []) if int(x or 0) > 0})
     if not spus:
@@ -623,6 +632,76 @@ def fetch_msa_spu_skus(page, spu_ids: list[int]) -> dict:
                     names[sid] = nm
             black = int((nums.get(str(spu)) or {}).get("blackSkuNum") or 0)
             out[int(spu)] = {"skus": skus, "names": names, "black": black}
+        _sleep(DELAY_PAGE)
+    return out
+
+
+def fetch_msa_plan_skus(page, page_size: int = 50) -> dict:
+    """全站智能推广（campaignType=153）：**计划 → 拉黑之后真正在投的 SKU**。
+
+    推广管理计划列表 `/dspad/smartmax/ad/list` 每行带 `skuIdList`，就是扣掉
+    「设置SKU黑名单」之后的在投商品（实测番茄 SPU：全量 12 个、黑名单 10 个、
+    skuIdList 只剩 2 个）。计划按 SPU 建，但黑名单是计划级的，所以必须按计划归因。
+
+    返回 {campaignId: {"skus": [...], "spu": spuId, "gid": groupId}}。
+    """
+    out: dict[int, dict] = {}
+    pno = 1
+    while pno <= 20:
+        payload = {
+            "page": pno, "pageSize": page_size, "status": "", "sxuType": "",
+            "sxuIdListStr": "", "spuName": "", "filters": [], "obys": "",
+            "product": "swa_dsp", "startDay": settings.today().isoformat(),
+            "endDay": settings.today().isoformat(), "conversionCategory": 15,
+            "campaignType": 153, "sureWinStatus": "", "customColumns": [],
+            "businessType": MSA_MAX_BUSINESS, "requestFrom": 0,
+        }
+        try:
+            data = _post_atoms(page, MSA_SMART_AD_API, payload).get("data") or {}
+        except Exception:  # noqa: BLE001
+            break
+        rows = data.get("data") or data.get("list") or []
+        if not rows:
+            break
+        for r in rows:
+            try:
+                cid = int(r.get("campaignId") or 0)
+            except (TypeError, ValueError):
+                cid = 0
+            if not cid:
+                continue
+            skus: list[int] = []
+            for x in r.get("skuIdList") or []:
+                try:
+                    sid = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if sid not in skus:
+                    skus.append(sid)
+            if not skus:
+                continue
+            spu = gid = 0
+            for src, key in ((r, "spuId"), (r, "sxuId")):
+                try:
+                    spu = int(src.get(key) or 0)
+                except (TypeError, ValueError):
+                    spu = 0
+                if spu:
+                    break
+            try:
+                gid = int(r.get("groupId") or r.get("adGroupId") or 0)
+            except (TypeError, ValueError):
+                gid = 0
+            cur = out.get(cid) or {"skus": [], "spu": spu, "gid": gid}
+            for sid in skus:
+                if sid not in cur["skus"]:
+                    cur["skus"].append(sid)
+            cur["spu"] = cur.get("spu") or spu
+            cur["gid"] = cur.get("gid") or gid
+            out[cid] = cur
+        if len(rows) < page_size:
+            break
+        pno += 1
         _sleep(DELAY_PAGE)
     return out
 
@@ -708,13 +787,13 @@ def _match_spu(name, by_name: dict) -> int:
 def allocate(jst_rows: list[dict], creative_rows: list[dict], msa_plans: list[dict],
              promolist_rows: list[dict], swa_rows: list[dict],
              kw_skus: dict | None = None, swa_delivery: dict | None = None,
-             shop_delivery: dict | None = None) -> dict:
+             shop_delivery: dict | None = None, shop_plan_skus: dict | None = None) -> dict:
     """把四路口径按 SKU 归集；归不到的单独列出，**绝不按比例分摊**。
 
     1) 智能投放  jst 商品报表按 skuId（含已下线计划）
     2) 关键词    推广管理创意接口的 skuId（最准）；取不到退回创意落地页 URL（含已删计划）
-    3) 全站智能推广  报表中心计划级金额（含已删计划）+ 计划 spuId → SPU 下**生效 SKU 平分**
-       （生效 SKU = SPU 的全部 SKU − SKU 黑名单；拿不到名单时退回整笔记 spuId）
+    3) 全站智能推广  报表中心计划级金额（含已删计划）+ **计划行 skuIdList（黑名单之后在投的
+       SKU）** 平分；计划查不到时退回 SPU 全量（会包含被拉黑的 SKU，uv 见 totals.shopPlanHit）
     4) 全站营销  单品推广按「实际投放 SKU」(deliverySkuIds) 平分；全店/新品推广没有 SKU → 未归因
     总额校验：快车已归集 + 未归因 必须等于计划级合计（= 京准通「快车花费」）。
     """
@@ -764,6 +843,7 @@ def allocate(jst_rows: list[dict], creative_rows: list[dict], msa_plans: list[di
     by_id, by_name = _spu_maps(promolist_rows)
     msa_total = 0.0
     shop_split = 0
+    shop_plan_hit = 0
     for p in msa_plans or []:
         cost = float(p.get("cost") or 0)
         if not cost:
@@ -777,12 +857,19 @@ def allocate(jst_rows: list[dict], creative_rows: list[dict], msa_plans: list[di
         except (TypeError, ValueError):
             cid = 0
         spu = by_id.get(cid) or _match_spu(p.get("campaignName"), by_name)
-        if not spu:
-            unattr["shop"] += cost
-            continue
-        # 计划是按 SPU 投的：SPU 下没被拉黑的 SKU 才真正在投，花费在它们之间平分
-        info = (shop_delivery or {}).get(spu) or {}
-        skus = list(info.get("skus") or [spu])
+        # ① 计划行 skuIdList = 拉黑之后真正在投的 SKU（最准，且黑名单是计划级的）
+        plan_skus = list(((shop_plan_skus or {}).get(cid) or {}).get("skus") or [])
+        info: dict = {}
+        if plan_skus:
+            shop_plan_hit += 1
+        else:
+            # ② 计划已删（报表中心有、管理页没有）时退回 SPU 全量，会含被拉黑的 SKU
+            if not spu:
+                unattr["shop"] += cost
+                continue
+            info = (shop_delivery or {}).get(spu) or {}
+            plan_skus = list(info.get("skus") or [spu])
+        skus = plan_skus
         share = round(cost / len(skus), 2)
         last = round(cost - share * (len(skus) - 1), 2)
         if len(skus) > 1:
@@ -867,6 +954,7 @@ def allocate(jst_rows: list[dict], creative_rows: list[dict], msa_plans: list[di
         "swaPlanTotal": round(swa_total, 2),
         "swaSplit": swa_split,
         "shopSplit": shop_split,
+        "shopPlanHit": shop_plan_hit,
         "unattr": round(sum(r["cost"] for r in unattr_rows), 2),
         "skuCount": len(out),
     }
@@ -908,7 +996,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None,
     # 快车计划列表：当前页面就在 msa 快车，直接取（spuId 映射）
     say("读取快车计划列表…")
     camps = fetch_campaigns(page, start, end)
-    # 全站智能推广计划涉及的 SPU：要去查「SPU 下生效 SKU」（黑名单除外）
+    # 全站智能推广计划涉及的 SPU：计划级拿不到在投 SKU 时，用它退回 SPU 全量名单兜底
     shop_spus: list[int] = []
     for r in camps.get("rows") or []:
         try:
@@ -979,7 +1067,21 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None,
     except Exception:  # noqa: BLE001
         swa_delivery = {}
     _sleep(DELAY_PAGE)
-    # 全站智能推广：SPU 下「生效 SKU」（SPU 全部 SKU − 黑名单），花费要平分
+    # 全站智能推广：计划行 skuIdList（黑名单之后真正在投的 SKU）才是最准的归因依据
+    shop_plan_skus: dict = {}
+    say("读取全站智能推广计划在投 SKU…")
+    try:
+        page.goto(MSA_SMART_PAGE, wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(6000)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        shop_plan_skus = fetch_msa_plan_skus(page)
+    except Exception as exc:  # noqa: BLE001
+        shop_plan_skus = {}
+        src_errors["全站智能推广在投SKU"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    _sleep(DELAY_PAGE)
+    # 兜底：计划级拿不到（已删计划）时用 SPU 全量名单，会包含被拉黑的 SKU（totals.shopPlanHit 可查）
     shop_delivery: dict = {}
     try:
         shop_delivery = fetch_msa_spu_skus(page, shop_spus)
@@ -989,7 +1091,7 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None,
     say("按 SKU 归集花费…")
     out = allocate(jst.get("rows") or [], creatives, plans, camps.get("rows") or [],
                    swa, kw_skus=kw_skus, swa_delivery=swa_delivery,
-                   shop_delivery=shop_delivery)
+                   shop_delivery=shop_delivery, shop_plan_skus=shop_plan_skus)
     ext = camps.get("ext") or {}
     try:
         out["totals"]["campaignTotal"] = round(float(ext.get("cost") or 0), 2)
@@ -1350,7 +1452,8 @@ def build_spend_xlsx(rows: list[dict], spend: dict, start: str, end: str,
     ws3.append(["导出时间", time.strftime("%Y-%m-%d %H:%M:%S")])
     ws3.append(["数据来源", "智能投放 = jst 商品报表（按 skuId）；"
                           "关键词 = 报表中心创意报表（按创意落地页 SKU，含已删除计划）；"
-                          "全站智能推广 = 报表中心计划级金额（含已删除计划）+ 计划 spuId；"
+                          "全站智能推广 = 报表中心计划级金额（含已删除计划）+ 计划行在投 SKU"
+                          "（skuIdList，已扣 SKU 黑名单）；"
                           "全站营销 = 全站营销报表（单品推广的 sxuId）"])
     ws3.append(["花费合计", totals.get("total")])
     ws3.append(["  其中 智能投放", totals.get("jst")])
