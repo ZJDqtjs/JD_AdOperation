@@ -1012,8 +1012,9 @@ PAYCOMM_KINDS = {
                      "联盟订单明细按完成日汇总（含团长活动、官方活动）",
                      "请求已限速（每个 SKU 间隔 0.8~1.6 秒）"],
         "switch": ("/paycomm/spend", "看京准通花费 →"),
-        "webKeys": ["payCommAmount", "payCommRate", "preCommAmount", "clicks", "uv",
-                    "orderCnt", "orderGmv", "fiOrderCnt", "orderUserCnt", "roi"],
+        "webKeys": ["payCommAmount", "fiOrderCnt", "orderUserCnt", "roi",
+                    "payCommRate", "preCommAmount", "clicks", "uv",
+                    "orderCnt", "orderGmv"],
         "kpis": [
             {"label": "SKU 数", "key": None, "type": "int"},
             {"label": "付款佣金合计", "key": "payCommAmount", "type": "money",
@@ -1084,12 +1085,25 @@ PAYCOMM_NOTES = {
 }
 
 PAYCOMM_CSS = """
+.wrap{max-width:1560px}
 .pcbar{height:8px;background:var(--hair);border-radius:9999px;overflow:hidden;margin-top:14px}
 .pcbar i{display:block;height:100%;width:0;background:var(--primary);transition:width .35s ease}
-#pcTable th{cursor:pointer;user-select:none;white-space:nowrap}
+#pcTable,#pfTable{border-collapse:separate;border-spacing:0}
+#pcTable th,#pfTable th{cursor:pointer;user-select:none;white-space:nowrap;padding:8px 9px;font-size:12.5px}
+#pcTable td,#pfTable td{padding:8px 9px;font-size:12.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .tblwrap.long{max-height:72vh;overflow:auto}
-.tblwrap.long thead th{position:sticky;top:0;background:var(--canvas);z-index:1}
-td.nm{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tblwrap.long thead th{position:sticky;top:0;background:var(--canvas);z-index:2}
+#pcTable .st1,#pfTable .st1{position:sticky;left:0;z-index:3;background:var(--canvas);
+  min-width:116px;width:116px;max-width:116px;box-sizing:border-box}
+#pcTable .st2,#pfTable .st2{position:sticky;left:116px;z-index:3;background:var(--canvas);
+  min-width:200px;max-width:240px;box-sizing:border-box;
+  border-right:1px solid var(--hair);box-shadow:4px 0 8px -4px rgba(0,0,0,.09)}
+#pcTable .st1.st-end,#pfTable .st1.st-end{min-width:140px;width:auto;max-width:220px;
+  border-right:1px solid var(--hair);box-shadow:4px 0 8px -4px rgba(0,0,0,.09)}
+#pcTable thead th.st1,#pcTable thead th.st2,
+#pfTable thead th.st1,#pfTable thead th.st2{z-index:5;background:var(--canvas)}
+#pcTable tbody tr:hover td,#pfTable tbody tr:hover td{background:#fbf8f3}
+td.nm{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 td.hot{font-weight:700;color:var(--ink)}
 .toolbar .fld{display:inline-flex;align-items:center;gap:6px;margin:0 10px 8px 0}
 .grid.g5{grid-template-columns:repeat(5,minmax(0,1fr))}
@@ -1217,10 +1231,10 @@ function aggregate(list){
 function head(){
   var cat = (DIM === 'cat');
   var h = cat
-    ? '<tr><th class="l noSort" data-key="category">品类</th>'
+    ? '<tr><th class="l noSort st1 st-end" data-key="category">品类</th>'
       + '<th class="n noSort" data-key="__n">SKU数</th>'
-    : '<tr><th class="l noSort" data-key="skuId">SKU</th>'
-      + '<th class="l noSort" data-key="itemName">商品名称</th>';
+    : '<tr><th class="l noSort st1" data-key="skuId">SKU</th>'
+      + '<th class="l noSort st2" data-key="itemName">商品名称</th>';
   cols().forEach(function(k){
     var mark = SORT.k===k ? (SORT.d<0?' ↓':' ↑') : '';
     h += '<th class="n noSort" data-key="' + k + '">' + esc(LBL[k]||k) + mark + '</th>';
@@ -1237,11 +1251,11 @@ function rowsHtml(list){
       return '<td class="n'+hot+'">'+fmt(r[k],TYP[k])+'</td>';
     }).join('');
     if(cat){
-      return '<tr><td class="l"><b>'+esc(r.category)+'</b></td>'
+      return '<tr><td class="l st1 st-end"><b>'+esc(r.category)+'</b></td>'
         + '<td class="n">'+r.__n+'</td>'+tds+'</tr>';
     }
-    return '<tr><td class="l"><b>'+esc(r.skuId)+'</b></td>'
-      + '<td class="l nm" title="'+esc(r.itemName)+'">'+esc(r.itemName || '—')+'</td>'+tds+'</tr>';
+    return '<tr><td class="l st1"><b>'+esc(r.skuId)+'</b></td>'
+      + '<td class="l nm st2" title="'+esc(r.itemName)+'">'+esc(r.itemName || '—')+'</td>'+tds+'</tr>';
   }).join('');
 }
 function kpisHtml(){
@@ -2526,8 +2540,8 @@ def api_cashflow_export(start: str = "", end: str = ""):
 # ================================================================ 月度利润分析
 # 商智成交件数 × ERP 到手结算价 / 毛利每件，再扣 CPS 与京准通花费 → 净利。
 # 取数与计算在 jd_roi/profit.py，这里只做页面与接口。
-PROFIT_WEB_KEYS = ["qty", "frontPrice", "supply", "arrival", "grossPerOrder",
-                   "gross", "cpsCost", "jztCost", "net", "netRate"]
+PROFIT_WEB_KEYS = ["qty", "net", "netRate", "frontPrice", "supply",
+                   "arrival", "grossPerOrder", "gross", "cpsCost", "jztCost"]
 
 PROFIT_KPIS = [
     {"label": "SKU 数", "key": None, "type": "int"},
@@ -2591,8 +2605,8 @@ function aggregate(list){
 function head(){
   var cat = (DIM==='cat');
   var h = cat
-    ? '<tr><th class="l noSort" data-key="category">品类</th><th class="n noSort" data-key="__n">SKU数</th>'
-    : '<tr><th class="l noSort" data-key="skuId">SKU</th><th class="l noSort" data-key="itemName">商品名称</th>';
+    ? '<tr><th class="l noSort st1 st-end" data-key="category">品类</th><th class="n noSort" data-key="__n">SKU数</th>'
+    : '<tr><th class="l noSort st1" data-key="skuId">SKU</th><th class="l noSort st2" data-key="itemName">商品名称</th>';
   cols().forEach(function(k){
     var mark = SORT.k===k ? (SORT.d<0?' ↓':' ↑') : '';
     h += '<th class="n noSort" data-key="'+k+'">'+esc(LBL[k]||k)+mark+'</th>';
@@ -2608,10 +2622,10 @@ function rowsHtml(list){
       return '<td class="n'+hot+'">'+fmt(r[k],TYP[k])+'</td>';
     }).join('');
     if(cat){
-      return '<tr><td class="l"><b>'+esc(r.category)+'</b></td><td class="n">'+r.__n+'</td>'+tds+'</tr>';
+      return '<tr><td class="l st1 st-end"><b>'+esc(r.category)+'</b></td><td class="n">'+r.__n+'</td>'+tds+'</tr>';
     }
-    return '<tr><td class="l"><b>'+esc(r.skuId)+'</b></td>'
-      + '<td class="l nm" title="'+esc(accTip(r))+'">'+esc(r.itemName||'—')+'</td>'+tds+'</tr>';
+    return '<tr><td class="l st1"><b>'+esc(r.skuId)+'</b></td>'
+      + '<td class="l nm st2" title="'+esc(accTip(r))+'">'+esc(r.itemName||'—')+'</td>'+tds+'</tr>';
   }).join('');
 }
 function kpisHtml(){
