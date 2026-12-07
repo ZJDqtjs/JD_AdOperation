@@ -576,11 +576,11 @@ _SPU_MAP_CACHE: dict = {}
 
 
 def spu_sku_maps(accts) -> dict:
-    """{账号: {spuId: {"skus": [...], "names": {...}}}}：全站智能推广 SPU 下的**生效 SKU**。
+    """{账号: {spuId: {"skus": [...], "names": {...}}}}：全站智能推广 SPU 下的**全部** SKU。
 
-    153 计划按 SPU 投放，计划行上的 spuId 不是 skuId；SPU 下没被拉黑的 SKU 都在投，
-    所以 SPU 级花费要在这些 SKU 之间平分。映射由按天抓取时调
-    /dspad/smartmax/forbidden/list 落盘（data/<账号>/spu_skus.json）。
+    ⚠️ 这是 `/dspad/smartmax/forbidden/list` 的建计划选品池，**不含已有计划的 SKU 黑名单**
+    （blackSkuNum 恒 0）。分摊 153 花费请优先用 plan_sku_maps（计划行 skuIdList），
+    只有在拿不到计划级名单时才退回这份全量成员。
     """
     out = {}
     for a in accts:
@@ -592,6 +592,27 @@ def spu_sku_maps(accts) -> dict:
                            "names": {str(x): nm for x, nm in (v.get("names") or {}).items()}}
                 for spu, v in (blob.get("map") or {}).items()}
         out[k] = _SPU_MAP_CACHE[k]
+    return out
+
+
+_PLAN_SKU_CACHE: dict = {}
+
+
+def plan_sku_maps(accts) -> dict:
+    """{账号: {campaignId: {"skus": [...]}}}：153 计划**拉黑之后在投**的 SKU。
+
+    由抓取时调 /dspad/smartmax/ad/list 的计划行 skuIdList 落盘
+    （data/<账号>/spu_plan_skus.json）；账本上没有这份文件的账号返回空，调用方退回 SPU 全量。
+    """
+    out = {}
+    for a in accts:
+        k = a["key"]
+        if k not in _PLAN_SKU_CACHE:
+            blob = _load("spu_plan_skus", k) or {}
+            _PLAN_SKU_CACHE[k] = {
+                str(cid): {"skus": [str(x) for x in (v.get("skus") or [])]}
+                for cid, v in (blob.get("map") or {}).items() if v.get("skus")}
+        out[k] = _PLAN_SKU_CACHE[k]
     return out
 
 
@@ -665,6 +686,7 @@ def sku_rows(accts, model, costs=None):
     costs = costs or {}
     units = settings.costs_unit_map()
     spumap = spu_sku_maps(accts)
+    planmap = plan_sku_maps(accts)
     kwCost = {wk: defaultdict(float) for wk in WKEYS}   # 已归因的关键词花费（按 SKU）
     aggAd = {wk: defaultdict(lambda: {"cost": 0.0, "amt": 0.0, "ord": 0, "imp": 0,
                                       "clk": 0, "cart": 0, "byAcct": {}, "plans": set()})
@@ -697,16 +719,17 @@ def sku_rows(accts, model, costs=None):
                     t["fromJst"] = True
             # 全站智能推广（campaignType=153）是按 **SPU** 投的：计划行上的 spuId 不是 skuId。
             # 以前直接把它当 skuId 记账，等于把整个 SPU 的钱都算到「id 恰好等于 spuId」的那一个
-            # SKU 上（葫芦 SPU 只算了中果）。正确做法：SPU 下没被拉黑的 SKU 都在投，
-            # 花费在这些生效 SKU 之间平分（尾差给最后一个），黑名单里的不参与。
+            # SKU 上（葫芦 SPU 只算了中果）。现在优先按**计划行在投 SKU**（已扣黑名单），
+            # 拿不到计划级名单时才退回 SPU 全量成员平分（尾差给最后一个）。
             for r in (w["jzt"] or {}).get("rows", []):
                 if _i(r.get("campaignType")) != 153:
                     continue
                 spu = str(r.get("spuId") or r.get("childProNo") or "").strip()
                 if not spu or spu == "0":
                     continue
+                psk = ((planmap.get(k) or {}).get(str(r.get("campaignId"))) or {}).get("skus") or []
                 info = (spumap.get(k) or {}).get(spu) or {}
-                skus = [str(x) for x in (info.get("skus") or [])] or [spu]
+                skus = [str(x) for x in (psk or info.get("skus") or [])] or [spu]
                 c, am, o = _f(r.get("cost")), _f(r.get("totalOrderSum")), _i(r.get("totalOrderCnt"))
                 imp, clk, cart = (_i(r.get("impressions")), _i(r.get("clicks")),
                                   _i(r.get("totalCartCnt")))
@@ -1122,6 +1145,7 @@ def plan_rows(accts, model, skus=None):
     marginOf = {s["skuId"]: _f(s.get("margin")) for s in (skus or [])}
     srcOf = {s["skuId"]: (s.get("costSource") or "store") for s in (skus or [])}
     spumap = spu_sku_maps(accts)
+    planmap = plan_sku_maps(accts)
     skuAmt = defaultdict(dict)        # (account, campaignId) -> {skuId: 成交额}
     planBe = {}
     out = []
@@ -1142,10 +1166,11 @@ def plan_rows(accts, model, skus=None):
                 spu = str(r.get("spuId") or r.get("childProNo") or "").strip()
                 if not spu or spu == "0":
                     continue
-                # 与 sku_rows 一致：SPU 级成交按生效 SKU 平分，否则计划保本线会只按 spuId
-                # 那一个 SKU 的毛利率算
+                # 与 sku_rows 一致：优先按计划行在投 SKU（已扣黑名单）平分，否则计划保本线
+                # 会按 SPU 全量成员（含被拉黑的）摊
+                psk = ((planmap.get(k) or {}).get(cid) or {}).get("skus") or []
                 info = (spumap.get(k) or {}).get(spu) or {}
-                members = [str(x) for x in (info.get("skus") or [])] or [spu]
+                members = [str(x) for x in (psk or info.get("skus") or [])] or [spu]
                 amt = _f(r.get("totalOrderSum")) / len(members)
                 for sid in members:
                     e = skuAmt[(k, cid)].setdefault(sid, 0.0)

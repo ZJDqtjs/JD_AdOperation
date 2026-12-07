@@ -30,7 +30,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import catalog, settings
+from . import catalog, settings, store
 from .browser import launch_persistent, session_ok
 
 BOARD_PAGE = "https://jzt.jd.com/jtk/#/data-board"
@@ -1097,6 +1097,11 @@ def fetch_spend(page, start: str, end: str, account_id: int | None = None,
         out["totals"]["campaignTotal"] = round(float(ext.get("cost") or 0), 2)
     except (TypeError, ValueError):
         out["totals"]["campaignTotal"] = None
+    # 「计划 → 在投 SKU」给利润页/SPU 归集复用（_collect 会落盘后从这里 pop 掉）
+    if shop_plan_skus:
+        out["planSkus"] = {str(k): {"skus": list(v.get("skus") or []),
+                                    "spu": v.get("spu") or 0}
+                           for k, v in shop_plan_skus.items() if v.get("skus")}
     if src_errors:
         out["totals"]["sourceErrors"] = src_errors
         out["sourceErrors"] = src_errors
@@ -2104,6 +2109,16 @@ class PayCommRunner:
             except Exception:  # noqa: BLE001
                 names = {}
             hints = spend.get("hints") or {}
+            # 计划级在投 SKU 落一份盘（data/<账号>/spu_plan_skus.json）：
+            # 利润页/SPU 归集按它分摊 153 花费，别再退回「SPU 全量 − 黑名单」的猜测
+            plan_skus = spend.pop("planSkus", None) or {}
+            if plan_skus:
+                try:
+                    store.save("spu_plan_skus",
+                               {"fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
+                                "map": plan_skus}, account)
+                except Exception:  # noqa: BLE001
+                    pass
             rows = [{"skuId": sku, "itemName": (nm := names.get(sku) or hints.get(sku, "")),
                      "category": catalog.category_of(nm),
                      "jztJstCost": v["jst"], "jztShopCost": v["shop"],
