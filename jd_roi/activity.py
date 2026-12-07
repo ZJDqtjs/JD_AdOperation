@@ -400,6 +400,9 @@ def _fee_of(row: dict) -> float:
 def fetch_cps_day(page, day: str, max_pages: int = 60) -> dict:
     """拉某天「订单完成」的全部有效订单，按 SKU 汇总 CPS 费用。
 
+    注意：这是**京东联盟订单明细**（全渠道：团长活动 + 官方活动 + 其他联盟推广，
+    不按 cpActId 过滤），不是「团长活动」口径。把 CPS 花费理解成团长活动合计会少算。
+
     口径与京准通「数据看板 → 商品数据」的付款佣金完全一致：
       * 订单明细按**完成日**（cptTimeFlag=1 + startCptDay/endCptDay）查询；
       * 取每单 totalCosFee（佣金 + 团长服务费 + 平台技术服务费）；
@@ -543,7 +546,7 @@ def cps_payload(key: str, start: str, end: str) -> dict | None:
             "accountLabel": settings.get_account(key).get("label") or key,
             "start": start, "end": end, "rows": rows, "daily": daily,
             "source": "activity_orders",
-            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "sourceLabel": "京东联盟 · 订单明细（完成日口径，全部 CPS 渠道）",
             "days": len(days), "target": f"cps:{key}:{start}_{end}",
             "noSpend": total == 0, "total": total,
             "finishedAt": settings.now_iso(),

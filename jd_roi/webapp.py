@@ -16,7 +16,7 @@
 
 API：
     GET  /api/status            运行状态 / 登录状态 / 最近一次任务
-    GET  /api/cps/days          CPS 按天缓存（团长活动订单明细，完成日口径）
+    GET  /api/cps/days          CPS 按天缓存（京东联盟订单明细，完成日口径）
     GET  /api/cps/skus          区间 CPS 的按 SKU 明细（同上，拼按天缓存）
     GET  /api/coverage          按天数据覆盖情况
     GET  /api/analysis          区间分析 JSON
@@ -1008,8 +1008,8 @@ PAYCOMM_KINDS = {
         "api": "/api/paycomm",
         "title": "CPS 花费",
         "eyebrow": "花费一览 · CPS",
-        "metaline": ["京准通「数据看板 → 商品数据」口径",
-                     "按 SKU 逐个取「付款佣金金额」",
+        "metaline": ["京准通「数据看板 → 商品数据」的付款佣金口径",
+                     "联盟订单明细按完成日汇总（含团长活动、官方活动）",
                      "请求已限速（每个 SKU 间隔 0.8~1.6 秒）"],
         "switch": ("/paycomm/spend", "看京准通花费 →"),
         "webKeys": ["payCommAmount", "payCommRate", "preCommAmount", "clicks", "uv",
@@ -1055,6 +1055,8 @@ PAYCOMM_NOTES = {
     "cps": """
 <p><b>付款佣金金额</b> = 已结算/付款口径的佣金（接口 <code>payCommAmount</code>），与「数据看板 → 商品数据」页面一致；
 <b>预估佣金</b>是下单时预估、后续可能因退款变化。</p>
+<p>这里是<b>全部 CPS 渠道</b>的已完成订单（团长活动 + 官方活动 + 其他联盟推广），按<b>订单完成日</b>记账；
+「团长活动」页那儿的「预估费用」只算指定团长活动、按下单日预估，<b>两者不能互相替代</b>。</p>
 <p>区间内没有任何 CPS 成交的商品不会出现在列表里。抓取按 SKU 串行（每个 SKU 间隔 0.8~1.6 秒），
 100 个 SKU 约 2~3 分钟，全程占用浏览器登录态，期间不要同时扫码登录。</p>""",
     "spend": """
@@ -1850,7 +1852,7 @@ def api_paycomm_spend_cache_delete(account: str | None = None, start: str = "", 
 
 @app.get("/api/cps/days")
 def api_cps_days(start: str = "", end: str = "", account: str = ""):
-    """CPS 按天缓存（团长活动订单明细，完成日口径）——ERP「广告利润」直接读这份。
+    """CPS 按天缓存（京东联盟订单明细，完成日口径）——ERP「广告利润」直接读这份。
 
     与「花费一览 → CPS」的区间缓存不同：这里一次抓一天、按天落盘，任意区间/子区间
     都能拼，不用每换一个区间就整段重抓；夜间任务每天补前一天，所以始终是活的。
@@ -1869,7 +1871,7 @@ def api_cps_days(start: str = "", end: str = "", account: str = ""):
         keys = [account]
     accounts = [activity.cps_days_summary(k, s, e) for k in keys]
     return {"ok": True, "mode": "cps", "source": "activity_orders",
-            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "sourceLabel": "京东联盟 · 订单明细（完成日口径，全部 CPS 渠道）",
             "start": s, "end": e, "days": len(span),
             "today": settings.today().isoformat(),
             "accounts": accounts,
@@ -1878,7 +1880,7 @@ def api_cps_days(start: str = "", end: str = "", account: str = ""):
 
 @app.get("/api/cps/skus")
 def api_cps_skus(account: str = "", start: str = "", end: str = ""):
-    """区间 CPS 的按 SKU 明细（团长活动按天缓存拼出来，完成日口径）。
+    """区间 CPS 的按 SKU 明细（联盟订单明细按天缓存拼出来，完成日口径）。
 
     ERP 的「成交口径 · SKU」用它把 CPS 拆到 SKU。区间里缺任意一天就整段返回
     ok=False（不让调用方拿别的区间凑数），ERP 会把这段算作没有明细并提示。
@@ -1894,7 +1896,7 @@ def api_cps_skus(account: str = "", start: str = "", end: str = ""):
     if not data:
         return {"ok": False, "error": "该区间按天缓存不完整"}
     return {"ok": True, "mode": "cps", "source": "activity_orders",
-            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "sourceLabel": "京东联盟 · 订单明细（完成日口径，全部 CPS 渠道）",
             "account": key, "start": s, "end": e, "total": data.get("total"),
             "rows": [{"sku": str(r.get("skuId") or ""),
                       "name": r.get("itemName") or "",
@@ -4647,7 +4649,10 @@ def activity_page(request: Request):
             sku_title = "商品效果（该活动报名商品 · 区分账号与生效时间）"
         cp_title = "出单团长（团长整体，含其他活动/账号）"
         banner_note = ("订单 / GMV / 费用来自订单明细（按 cpActId 精确归集到本活动，GMV 取计佣成交额 cosPrice，与 CPS 数据看板同口径）；"
-                       "下方一行为该团长在所选区间的整体诊断数据（含其他活动）。")
+                       "下方一行为该团长在所选区间的整体诊断数据（含其他活动）。"
+                       "<br>注意：这里的「预估费用」是<b>团长活动的下单日预估</b>（佣金+团长服务费），"
+                       "不是 CPS 花费；CPS 花费（付款佣金、按完成日、含官方活动等全部渠道）见"
+                       " <a href=\"/paycomm\">花费一览 → CPS</a>。")
         if not use_orders:
             banner_note = ("当前区间没有订单明细缓存，先按系统记录的报名商品估算；"
                            "下方一行为该团长在所选区间的整体诊断数据（含其他活动）。")

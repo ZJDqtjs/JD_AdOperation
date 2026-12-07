@@ -1344,7 +1344,7 @@ def build_cps_xlsx(rows: list[dict], daily: list[dict], start: str, end: str,
     ws3.append(["账号", account_label or "-"])
     ws3.append(["导出时间", time.strftime("%Y-%m-%d %H:%M:%S")])
     if source == "activity_orders":
-        ws3.append(["数据来源", "团长活动 → 订单明细（按订单完成日查询，逐单 totalCosFee 汇总）"])
+        ws3.append(["数据来源", "京东联盟 → 订单明细（按订单完成日查询，逐单 totalCosFee 汇总，全渠道 CPS）"])
         ws3.append(["口径", "总佣金=佣金+团长服务费+平台技术服务费；与数据看板付款佣金逐日核对一致"])
     else:
         ws3.append(["数据来源", "京准通 数据看板 → 商品数据（atoms-api /union/dataBoard）"])
@@ -1761,7 +1761,7 @@ class PayCommRunner:
             data["sizeKB"] = round(st.st_size / 1024, 1)
             return data
 
-        # CPS 还有一份「按天」缓存（团长活动 → 订单明细，完成日口径）：
+        # CPS 还有一份「按天」缓存（京东联盟订单明细，完成日口径）：
         # 整段文件没命中时，只要区间内每一天都有完整日缓存，就本地拼出来。
         # 这样 11/1~11/24 抓过以后，再查 11/11~11/24 不用重新逐个 SKU 抓。
         if self.mode == "cps":
@@ -1790,7 +1790,7 @@ class PayCommRunner:
         data["jobId"] = job_id
         self._results[job_id] = data
         rows = data.get("rows") or []
-        src = ("（来自团长活动订单明细的按天缓存，完成日口径）"
+        src = ("（来自京东联盟订单明细的按天缓存，完成日口径，含团长活动与官方活动）"
                if data.get("source") == "activity_orders" else "")
         self._set(running=False, cancelled=False, cached=True, jobId=job_id,
                   account=key, range=[start, end], total=len(rows), done=len(rows),
