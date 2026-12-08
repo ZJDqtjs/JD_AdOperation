@@ -2894,7 +2894,11 @@ function mbActualCard(a, estimate){
     + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保：尚未导入返利单</h2>'
     + '<div class="hint" style="margin:0">返利单次月下传。上面是<b>预警预估</b>；收到后到「毛保诊断」页导入返利单，'
     + '页面会自动重算实际补差并校准收入系数。</div></div>';
-  var t=a.total||{}, diff=(t.shortfall||0)-(estimate||0);
+  var t=a.total||{}, tw=a.totalWarehouse||{}, tn=a.totalNonWarehouse||{};
+  var diff=((tw.shortfall!=null?tw.shortfall:t.shortfall)||0)-(estimate||0);
+  var split=(tw.shortfall!=null)
+    ? '<span>入仓部分 <b>¥'+fmt(tw.shortfall,'money')+'</b></span>'
+      + '<span>非入仓部分 <b>¥'+fmt(tn.shortfall,'money')+'</b></span>' : '';
   return '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
     + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 '+esc(a.billNo||'')
     + ' <span class="tagline">'+esc(a.start||'')+' ~ '+esc(a.end||'')+'</span></h2>'
@@ -2903,8 +2907,8 @@ function mbActualCard(a, estimate){
     + '<span>成本 <b>¥'+fmt(t.cost,'money')+'</b></span>'
     + '<span>毛利 <b>¥'+fmt(t.profit,'money')+'</b></span>'
     + '<span>毛利率 <b>'+mbPct(t.margin)+'</b></span>'
-    + '<span>实际补差 <b style="color:var(--redink)">¥'+fmt(t.shortfall,'money')+'</b></span>'
-    + '<span>与预估差 <b>¥'+fmt(diff,'money')+'</b></span></div></div>';
+    + '<span>合计补差 <b style="color:var(--redink)">¥'+fmt(t.shortfall,'money')+'</b></span>'
+    + '<span>与入仓预估差 <b>¥'+fmt(diff,'money')+'</b></span>'+split+'</div></div>';
 }
 function maobao(){
   if(!ROWS.length){ msg('先查询出利润明细，再做毛保诊断','bad'); return; }
@@ -2926,8 +2930,9 @@ function maobao(){
           + '<div class="tm" style="margin:0">'
           + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
           + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
-          + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
-          + '<div class="hint" style="margin:8px 0 0">商智成交额多为券前/含补贴价，返利单收入是券后实付，'
+          + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span>'
+          + '<span>范围 <b>仅入仓品</b></span></div>'
+          + '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估；商智成交额多为券前/含补贴价，返利单收入是券后实付，'
           + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
         : '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
           + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
@@ -3148,17 +3153,26 @@ def _mb_bill_card(actual: dict, estimate: float) -> str:
                 '<div class="hint" style="margin:0">返利单次月才下传。下面金额是用商智 + ERP 成本做的'
                 '<b>预警预估</b>；收到返利单后点「导入返利单」，页面会自动重算实际补差并校准收入系数。</div></div>')
     t = actual.get("total") or {}
-    diff = float(t.get("shortfall") or 0) - float(estimate or 0)
+    tw = actual.get("totalWarehouse") or {}
+    tn = actual.get("totalNonWarehouse") or {}
+    diff = float((tw or t).get("shortfall") or 0) - float(estimate or 0)
     items = actual.get("items") or []
     top = "".join(
-        f'<tr><td class="l"><b>{_e(it.get("skuId"))}</b></td>'
+        f'<tr><td class="l">{"入仓" if it.get("channel") == "warehouse" else "非入仓"}</td>'
+        f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
         f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
         f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
         f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
         f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
         f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
         f'<td class="n">¥{_mb_num(it.get("shortfall"))}</td></tr>'
-        for it in items[:8])
+        for it in items[:10])
+    split = ""
+    if tw or tn:
+        split = ('<div class="tm" style="margin:8px 0 0">'
+                 f'<span>入仓部分 <b>¥{_mb_num(tw.get("shortfall"))}</b></span>'
+                 f'<span>非入仓部分 <b>¥{_mb_num(tn.get("shortfall"))}</b></span>'
+                 '<span class="tagline">天麻/芦笋等非入仓品单独列示，不混进入仓毛保</span></div>')
     return (
         '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
         f'<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 {_e(actual.get("billNo"))}'
@@ -3168,10 +3182,11 @@ def _mb_bill_card(actual: dict, estimate: float) -> str:
         f'<span>成本 <b>¥{_mb_num(t.get("cost"))}</b></span>'
         f'<span>毛利 <b>¥{_mb_num(t.get("profit"))}</b></span>'
         f'<span>毛利率 <b>{_mb_num(t.get("margin"), "pct")}</b></span>'
-        f'<span>实际补差 <b style="color:var(--redink)">¥{_mb_num(t.get("shortfall"))}</b></span>'
-        f'<span>与预估差 <b>¥{_mb_num(diff)}</b></span></div>'
+        f'<span>合计补差 <b style="color:var(--redink)">¥{_mb_num(t.get("shortfall"))}</b></span>'
+        f'<span>与入仓预估差 <b>¥{_mb_num(diff)}</b></span></div>'
+        + split
         + ('<div class="tblwrap long" style="margin-top:12px"><table><thead><tr>'
-           '<th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
+           '<th class="l">渠道</th><th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
            '<th class="n">收入</th><th class="n">成本</th><th class="n">毛利率</th>'
            f'<th class="n">{_mb_num(t.get("threshold"), "pct")} 缺口</th></tr></thead><tbody>' + top
            + '</tbody></table></div>' if top else '')
@@ -3201,7 +3216,7 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         for it in (g.get("items") or []):
             rows.append(
                 '<tr>'
-                f'<td class="l">{"冷冻" if it.get("temp") == "frozen" else "常温"}</td>'
+                f'<td class="l">{"冷冻" if it.get("temp") == "frozen" else ("返利单" if it.get("temp") == "bill" else "常温")}</td>'
                 f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
                 f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
                 f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
@@ -3239,8 +3254,9 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         '<div class="tm" style="margin:0">'
         f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(estimate)}</b></span>'
         f'<span>收入系数 <b>{_mb_num(factor)}</b>（默认，逐 SKU 见表）</span>'
-        f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
-        '<div class="hint" style="margin:8px 0 0">商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
+        f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span>'
+        '<span>范围 <b>仅入仓品</b></span></div>'
+        '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估；商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
         '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>')
     no_rule_card = (
         '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
@@ -3277,7 +3293,9 @@ def _maobao_diag(acc: str, start: str, end: str) -> dict | None:
     rules = maobao.rules_for(acc, data.get("accountLabel"))
     rate = float((rules or {}).get("normal") or 0.10)
     maobao.scan_docs_bills(account_key=acc, rate=rate,
-                           rows=data.get("rows") or [])
+                           rows=data.get("rows") or [],
+                           costs=(costs or {}).get("skus") or {})
+    maobao.ensure_calibration(acc, data.get("rows") or [], start, end)
     return maobao.diagnose(data.get("rows") or [], acc,
                            data.get("accountLabel"), costs, start, end)
 
@@ -3407,8 +3425,10 @@ async def maobao_import_bill(request: Request):
     rate = float((rules or {}).get("normal") or 0.10)
     cached = _profit.load_cached(acc, start, end) or {}
     try:
+        costs = settings.load_costs(start, end)
         out = maobao.import_bill(path, rows=cached.get("rows") or [],
-                                 account_key=acc, rate=rate)
+                                 account_key=acc, rate=rate,
+                                 costs=(costs or {}).get("skus") or {})
         s, e = out.get("start"), out.get("end")
         if s and e:
             start, end = s, e
