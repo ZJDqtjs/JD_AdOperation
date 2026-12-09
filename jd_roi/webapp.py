@@ -4988,18 +4988,21 @@ def api_activity_effect(act: str = "", sku: str = "", start: str = "", end: str 
 # 数据只读本地按天入库的商智商品明细（jd_roi/pricewatch.py），不发任何请求。
 # 前台件单价 = 成交金额 ÷ 成交件数，所以「有成交才有价」：某天 0 件，这天就没有价。
 PRICE_CSS = """
-#pwTable td.l{text-align:left}
-/* 10 列要塞进一屏：单元格留白收窄一点，并禁止「↑ 0.22%」被折成两行 */
-#pwTable th,#pwTable td{padding:9px 8px}
+.wrap{max-width:1440px}
+#pwTable{width:100%}
+#pwTable td.l{text-align:left;max-width:268px}
+/* 11 列要塞进一屏：单元格留白收窄一点，并禁止「↑ 0.22%」被折成两行 */
+#pwTable th,#pwTable td{padding:8px 6px;font-size:12.5px}
+#pwTable th{white-space:nowrap}
 #pwTable td{white-space:nowrap}
 .qrow{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .tblwrap.long{max-height:74vh}
 /* 页头快捷链接：不让「→」被挤到下一行 */
 .pagehead .actions a.btn{white-space:nowrap}
-.pwsku{display:flex;align-items:center;gap:9px;min-width:0}
-.pwsku img,.pwsku .pwph{width:34px;height:34px;border-radius:6px;object-fit:cover;
-  background:var(--soft);flex:0 0 34px;display:block}
-.pwsku .nm{font-size:12.5px;line-height:1.35;color:var(--ink);max-width:300px;overflow:hidden;
+.pwsku{display:flex;align-items:center;gap:7px;min-width:0}
+.pwsku img,.pwsku .pwph{width:32px;height:32px;border-radius:6px;object-fit:cover;
+  background:var(--soft);flex:0 0 32px;display:block}
+.pwsku .nm{font-size:12.5px;line-height:1.35;color:var(--ink);max-width:190px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 .pwsku .id{font-size:11px;color:var(--muted2);font-family:var(--mono)}
 .pwcur{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
@@ -5036,7 +5039,7 @@ PRICE_CSS = """
 .pwcopy.ok{border-color:#2E9E5B;color:#2E9E5B;background:#eefaf2}
 .pwsub{font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5;
   white-space:nowrap}
-.pwspark{width:118px;height:26px;display:block;margin-left:auto}
+.pwspark{width:86px;height:26px;display:block;margin-left:auto}
 tr.pwrow{cursor:pointer}
 tr.pwrow:hover td{background:#fbf8f3}
 tr.pwrow.on td{background:var(--surface-card)}
@@ -5066,6 +5069,7 @@ var SORT = {k:'amt', d:-1};
 var COLS = [
   {k:'__item',  t:'商品',      l:1},
   {k:'priceLatest', t:'最新前台价'},
+  {k:'supplyGross', t:'采购价', hint:'OpenAPI 扣点前供货价（supplyGross）'},
   {k:'changeDodPct', t:'较上日',
    hint:'真的是紧邻的上一天：今天对比昨天同一时刻；中间有 0 成交的天就不给涨跌幅'},
   {k:'changePct', t:'较区间初'},
@@ -5097,7 +5101,9 @@ function skuLink(sid){
 /* 分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」），hover/复制仍保留完整标题 */
 var SN_BRANDS = ['京鲜生', '京地达', '沛沛佳'];
 var SN_PRODUCTS = [
-  '普罗旺斯西红柿', '紫罗兰车厘番茄', '车厘番茄', '紫拇指小玉米', '拇指小玉米', '拇指玉米',
+  '普罗旺斯西红柿', '紫罗兰车厘番茄', '红宝石沙瓤番茄', '车厘番茄', '草莓番茄',
+  '双色水果五彩椒', '双色五彩椒', '双色彩椒', '五彩椒', '荔浦芋头',
+  '紫拇指小玉米', '拇指小玉米', '拇指玉米',
   '花糯小玉米', '脱皮甜糯玉米粒', '水果甜玉米段', '水果玉米段', '水果玉米粒', '甜玉米粒', '水果玉米',
   '铁棍山药片', '牛奶小芋头', '黑紫土豆', '天山雪莲果', '哈斯牛油果', '磨皮去芯莲子',
   '黑牛肝菌片', '黑牛肝菌', '黑牛肝', '紫皮独头蒜', '独头蒜', '蒜独头蒜',
@@ -5110,6 +5116,8 @@ var SN_PRODUCTS = [
 var SN_ALIAS = {
   '普罗旺斯西红柿': '普罗旺斯番茄',
   '紫罗兰车厘番茄': '车厘番茄',
+  '红宝石沙瓤番茄': '红宝石番茄',
+  '双色水果五彩椒': '双色五彩椒',
   '脱皮甜糯玉米粒': '脱皮玉米粒',
   '水果甜玉米段': '甜玉米段',
   '磨皮去芯莲子': '去芯莲子',
@@ -5137,12 +5145,13 @@ function shortName(raw){
 
   var specs = [], singleSpecs = [];
   function grabSingle(_, v){
-    var val = String(v || '').replace(/\s+/g, '');
+    var val = String(v || '').replace(/\s+/g, '').replace(/克/g, 'g').replace(/起$/g, '+');
     if(val && singleSpecs.indexOf(val) < 0) singleSpecs.push(val);
     return ' ';
   }
-  var masked = rest.replace(/(?:单果径?|果径|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|cm|mm)\+?)/gi, grabSingle);
-  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g)\+?)/gi, grabSingle);
+  var masked = rest.replace(/(?:单果径?|果径|特大果|超大果|大果|中果|小果|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|克|cm|mm)[+起]?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g|克)[+起]?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*(?:g|克|cm|mm)[+起])/gi, grabSingle);
 
   var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*\/\s*[袋盒包])?)/i);
   if(mWt) specs.push(mWt[1].replace(/\s+/g, ''));
@@ -5326,13 +5335,14 @@ function rowHtml(r){
   var showPrice = pp !== null ? pp : r.priceLatest;
   return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)">'
     + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+img
-      + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(r.itemName||'—')+'</div>'
+      + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(shortName(r.itemName)||r.itemName||'—')+'</div>'
       + '<div class="id">'+skuLink(r.skuId)+'</div></div></div></td>'
     + '<td><span class="pwcur">'+money(showPrice)+'</span>'
       + (pp !== null ? ' '+badges(r.probeBadges, r.probeSeckill) : '')
       + '<div class="pwsub">'+esc(String(r.latestDay||'').slice(5))
       + (r.realtime ? ' <span class="pwrt">实时</span>' : '')
       + ' · '+cnt(r.priceDays)+'天有价</div></td>'
+    + '<td>'+money(r.supplyGross)+'</td>'
     + '<td>'+pctCell(r.changeDodPct, dodExtra)
       + '<div class="pwsub">'+esc(dodSub)+'</div></td>'
     + '<td>'+pctCell(r.changePct, chgExtra)+'</td>'
@@ -6495,8 +6505,6 @@ def price_page(request: Request):
       <button type="button" class="chip" onclick="PWQUICK('month')">本月</button>
       <button type="button" class="chip" onclick="PWQUICK('lastmonth')">上月</button>
     </span>
-    <button type="button" class="btn sec mini" style="margin-left:auto"
-            onclick="CMP.togglePanel()">竞品面板</button>
   </div>
   <div class="hint" id="pwMsg" style="min-height:20px">读取本地商智商品明细…</div>
   <div class="pwcover" id="pwCover"></div>
@@ -6532,7 +6540,9 @@ def price_page(request: Request):
 
 <div class="pwSplit">
 <div class="card" id="pwTableCard" style="margin-top:18px">
-  <h2>价格变化 <span class="tagline">点任意一行看逐日曲线</span></h2>
+  <h2>价格变化 <span class="tagline">点任意一行看逐日曲线</span>
+    <button type="button" class="btn sec mini" style="margin-left:auto"
+            onclick="CMP.togglePanel()">竞品面板</button></h2>
   <div class="toolbar">
     <input id="pwFilter" placeholder="筛选 SKU / 商品名…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.render()"
            style="min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line)">
@@ -6656,6 +6666,21 @@ def api_price(account: str | None = None, start: str = "", end: str = ""):
     except Exception as exc:  # noqa: BLE001
         data["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
+    # 补充 OpenAPI 采购价（supplyGross，扣点前供货价）
+    try:
+        cost_skus = (settings.load_costs(span[0], span[-1]) or {}).get("skus") or {}
+        for r in data.get("rows") or []:
+            c = cost_skus.get(str(r.get("skuId") or "")) or {}
+            sg = c.get("supplyGross")
+            if sg is not None and sg != "":
+                try:
+                    v = float(sg)
+                    if v > 0:
+                        r["supplyGross"] = round(v, 2)
+                except (TypeError, ValueError):
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
