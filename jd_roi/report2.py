@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html as _html
 import json
+import re
 import sys
 from datetime import date as _date, timedelta as _timedelta
 from pathlib import Path
@@ -22,6 +23,131 @@ from .report_ui.theme import ASSETS
 def _e(s) -> str:
     # 接口返回里含 &amp; / &ldquo; 等实体，先解码再转义，避免页面出现 &amp;amp;
     return _html.escape(_html.unescape(str("" if s is None else s)), quote=True)
+
+
+def _sku_link(sid, title: str = "") -> str:
+    """把 SKU 编号渲染成新标签打开京东商品页的链接（点击不触发行事件）。"""
+    s = str(sid or "").strip()
+    if not s or not s.isdigit():
+        return _e(s)
+    tip = f"在新标签打开京东商品页：{title}" if title else "在新标签打开京东商品页"
+    return (f'<a class="skulink" href="https://item.jd.com/{_e(s)}.html" '
+            f'target="_blank" rel="noopener noreferrer" '
+            f'onclick="event.stopPropagation()" title="{_e(tip)}">{_e(s)}</a>')
+
+
+_SN_BRANDS = ("京鲜生", "京地达", "沛沛佳")
+_SN_PRODUCTS = (
+    "普罗旺斯西红柿", "紫罗兰车厘番茄", "红宝石沙瓤番茄", "车厘番茄", "草莓番茄",
+    "双色水果五彩椒", "双色五彩椒", "双色彩椒", "五彩椒", "荔浦芋头",
+    "紫拇指小玉米", "拇指小玉米", "拇指玉米",
+    "花糯小玉米", "脱皮甜糯玉米粒", "水果甜玉米段", "水果玉米段", "水果玉米粒", "甜玉米粒", "水果玉米",
+    "铁棍山药片", "牛奶小芋头", "黑紫土豆", "天山雪莲果", "哈斯牛油果", "磨皮去芯莲子",
+    "黑牛肝菌片", "黑牛肝菌", "黑牛肝", "紫皮独头蒜", "独头蒜", "蒜独头蒜",
+    "冻干黑花生", "七彩冻干花生", "干七彩花生", "黑花生粒", "晒干黑花生", "黑花生", "七彩花生",
+    "文玩小南瓜", "水果西芹", "包浆豆腐", "五指毛桃", "速冻毛豆粒", "速冻甜青豆粒", "蔬菜礼包",
+    "毛豆粒", "甜青豆粒", "什锦蔬菜", "冷冻细薯条", "细薯条", "椴木小银耳", "小银耳",
+    "松茸干片", "鹿茸菇", "羊肚菌", "虫草花", "鸡油菌", "金耳菌", "黑木耳", "鲜百合",
+    "娃娃菜", "佛手柑", "冰糖橙", "西兰苔", "彩椒", "天麻", "党参", "茯苓", "黄芪", "香菇", "葫芦",
+)
+_SN_ALIAS = {
+    "普罗旺斯西红柿": "普罗旺斯番茄",
+    "紫罗兰车厘番茄": "车厘番茄",
+    "红宝石沙瓤番茄": "红宝石番茄",
+    "双色水果五彩椒": "双色五彩椒",
+    "脱皮甜糯玉米粒": "脱皮玉米粒",
+    "水果甜玉米段": "甜玉米段",
+    "磨皮去芯莲子": "去芯莲子",
+    "蒜独头蒜": "独头蒜",
+    "晒干黑花生": "黑花生",
+    "干七彩花生": "七彩花生",
+    "速冻毛豆粒": "毛豆粒",
+    "速冻甜青豆粒": "甜青豆粒",
+    "冷冻细薯条": "细薯条",
+    "椴木小银耳": "小银耳",
+    "黑牛肝": "黑牛肝菌",
+}
+
+
+def _short_name(raw) -> str:
+    """分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」）。"""
+    s = str("" if raw is None else raw).strip()
+    if not s:
+        return ""
+    brand, rest = "", s
+    for b in _SN_BRANDS:
+        if rest.startswith(b):
+            brand = b
+            rest = rest[len(b):]
+            break
+    rest = re.sub(r"^[\s·•]*(?:精选|甄选|惠选)[\s·•]*", "", rest)
+
+    specs: list[str] = []
+    single_specs: list[str] = []
+
+    def _grab_single(m):
+        val = re.sub(r"\s+", "", m.group(1)).replace("克", "g")
+        if val.endswith("起"):
+            val = val[:-1] + "+"
+        if val and val not in single_specs:
+            single_specs.append(val)
+        return " "
+
+    masked = re.sub(
+        r"(?:单果径?|果径|特大果|超大果|大果|中果|小果|果)\s*"
+        r"(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|克|cm|mm)[+起]?)",
+        _grab_single, rest, flags=re.I)
+    masked = re.sub(
+        r"(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g|克)[+起]?)",
+        _grab_single, masked, flags=re.I)
+    masked = re.sub(
+        r"(\d+(?:\.\d+)?\s*(?:g|克|cm|mm)[+起])",
+        _grab_single, masked, flags=re.I)
+
+    m_wt = re.search(
+        r"(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*/\s*[袋盒包])?)",
+        masked, flags=re.I)
+    if m_wt:
+        specs.append(re.sub(r"\s+", "", m_wt.group(1)))
+
+    m_cnt = re.search(r"(\d+\s*[粒个包])(?:装)?", masked)
+    if m_cnt:
+        cval = re.sub(r"\s+", "", m_cnt.group(1))
+        if ((not m_wt) or cval.endswith(("粒", "个"))) and cval not in specs:
+            specs.append(cval)
+
+    for sp in single_specs:
+        if sp not in specs:
+            specs.append(sp)
+
+    if not single_specs:
+        m_grade = re.search(r"(特大果|超大果|大果|中果|小果|大片)", rest)
+        if m_grade:
+            specs.append(m_grade.group(1))
+
+    best_idx, best_len, prod = 10**9, 0, ""
+    for p in _SN_PRODUCTS:
+        idx = rest.find(p)
+        if idx >= 0 and (idx < best_idx or (idx == best_idx and len(p) > best_len)):
+            best_idx, best_len = idx, len(p)
+            prod = _SN_ALIAS.get(p, p)
+    if not prod:
+        tmp = re.sub(
+            r"^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|安徽|河南焦作|四川|山东|福建|广西|贵州|东北)+",
+            "", rest.strip())
+        tmp = re.sub(r"^(?:当季|新鲜|鲜|干货|1/4|原味|精选|甄选|惠选)+", "", tmp.strip())
+        tmp = re.split(r"(?:净重|\d+(?:\.\d+)?\s*(?:斤|kg|g|个|粒|包)|\s+)", tmp, maxsplit=1)[0].strip()
+        prod = (tmp or rest)[:8]
+
+    return " ".join(x for x in [brand, prod] + specs if x)
+
+
+def _short_plan_name(raw) -> str:
+    """计划名若是品牌开头的长商品标题则简写，自定义计划名原样保留。"""
+    s = str("" if raw is None else raw).strip()
+    if len(s) > 18 and any(s.startswith(b) for b in _SN_BRANDS):
+        return _short_name(s) or s
+    return s
 
 
 def _n(v, d=0.0) -> float:
@@ -724,11 +850,11 @@ def _sku_row(i, s, labels) -> str:
         net_attr = ' title="商智成交未出全，净利按广告成交兜底估算，会偏低；等商智回补后再看"'
         mark = "*"
     return (
-        f'<tr data-tier="{_e(tier)}" data-acct="{_e(accts)}" '
+        f'<tr data-tier="{_e(tier)}" data-acct="{_e(accts)}" data-full="{_e(s["name"])}" '
         f'data-sum-cost="{_n(cur["cost"]):.2f}" data-sum-amt="{_n(cur["amt"]):.2f}">'
         f'<td class="mono">{i}</td>'
         f'<td class="l"><div class="prod">{img}<div><div class="nm" title="{_e(s["name"])}｜{_e(shops)}">'
-        f'{_e(s["name"])}</div><div class="sid">{_e(s["skuId"])}{_cost_flag(s)}</div></div></div></td>'
+        f'{_e(_short_name(s["name"]) or s["name"])}</div><div class="sid">{_sku_link(s["skuId"], s.get("name") or "")}{_cost_flag(s)}</div></div></div></td>'
         f'<td class="l">{pills or "—"}</td>'
         f'<td class="mono" data-v="{_n(cur["cost"])}" title="{_e(_cost_split_tip(s, cur))}">'
         f'{_money(cur["cost"])}</td>'
@@ -977,17 +1103,48 @@ def page_plan(d) -> str:
     for p in plans:
         tier_count[p["tier"]] = tier_count.get(p["tier"], 0) + 1
 
+    # 反查每个计划关联的 SKU（按商品花费排序，前 4 个直接展示，超出折叠），方便直接点击跳转商品页
+    plan_skus: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    plan_skus_any: dict[str, list[tuple[str, str]]] = {}
+    for s in d.get("skus") or []:
+        sid = str(s.get("skuId") or "").strip()
+        sname = str(s.get("name") or "").strip()
+        if not sid or not sid.isdigit():
+            continue
+        for pn in (s.get("plans") or []):
+            lst = plan_skus_any.setdefault(pn, [])
+            if all(x[0] != sid for x in lst):
+                lst.append((sid, sname))
+        for ak, info in (s.get("byAccount") or {}).items():
+            for pn in (info.get("plans") or []):
+                lst = plan_skus.setdefault((ak, pn), [])
+                if all(x[0] != sid for x in lst):
+                    lst.append((sid, sname))
+
+    def _plan_sku_html(p: dict) -> str:
+        sids = (plan_skus.get((p.get("account"), p.get("name")))
+                or plan_skus_any.get(p.get("name")) or [])
+        if not sids:
+            return ""
+        shown = " ".join(_sku_link(sid, nm) for sid, nm in sids[:4])
+        extra = ""
+        if len(sids) > 4:
+            rest = " ".join(_sku_link(sid, nm) for sid, nm in sids[4:])
+            extra = (f'<details><summary title="展开其余 {len(sids) - 4} 个 SKU">+{len(sids) - 4}</summary>'
+                     f' {rest}</details>')
+        return f' · <span class="plan-skus">SKU {shown}{extra}</span>'
+
     detail_rows, trend_rows = [], []
     for i, p in enumerate(plans):
         m = p["wins"]["w2"]
         roi, be = _n(m["roi"]), _n(p["breakeven"])
         head = (f'<td class="mono">{i + 1}</td>'
-                f'<td class="l"><b>{_e(p["name"])}</b><div class="sid">{_e(p["campaignId"])}</div></td>'
+                f'<td class="l"><b title="{_e(p["name"])}">{_e(_short_plan_name(p["name"]))}</b><div class="sid">{_e(p["campaignId"])}{_plan_sku_html(p)}</div></td>'
                 f'<td class="l">{_e(p["accountLabel"])}</td>'
                 f'<td class="l">{_e(p["typeLabel"])}</td>')
         tail = f'<td class="l" title="{_e(_plan_advice(p))}">{_badge(p["tier"])}</td></tr>'
         detail_rows.append(
-            f'<tr data-acct="{_e(p["account"])}" data-tier="{_e(p["tier"])}" '
+            f'<tr data-acct="{_e(p["account"])}" data-tier="{_e(p["tier"])}" data-full="{_e(p["name"])}" '
             f'data-sum-cost="{_n(m["cost"]):.2f}" data-sum-amt="{_n(m["amt"]):.2f}">' + head +
             f'<td class="mono" data-v="{_n(m["cost"])}">{_money(m["cost"])}</td>'
             f'<td class="mono" data-v="{_n(m["amt"])}">{_money(m["amt"])}</td>'
@@ -1009,7 +1166,7 @@ def page_plan(d) -> str:
         cells += (f'<td class="mono {"up" if droi >= 0 else "down"}" data-v="{droi}">{droi:+.2f}</td>'
                   f'<td data-v="{_n(p["wins"]["w2"]["roi"])}">'
                   f'{_spark([p["wins"][k]["roi"] for k in ("w0", "w1", "w2")], p["breakeven"])}</td>')
-        trend_rows.append(f'<tr data-acct="{_e(p["account"])}" data-tier="{_e(p["tier"])}">' + cells + tail)
+        trend_rows.append(f'<tr data-acct="{_e(p["account"])}" data-tier="{_e(p["tier"])}" data-full="{_e(p["name"])}">' + cells + tail)
 
     tchips = "".join(
         f'<div class="chip{" on" if k == "all" else ""}" data-f="{k}" onclick="applyTier(this)">{v}</div>'
@@ -1110,8 +1267,8 @@ def page_swa(d) -> str:
     blocks = []
     for p in plans:
         mem_rows = "".join(
-            f'<tr><td class="l">{_e(x.get("name"))}</td>'
-            f'<td class="mono">{_e(x.get("skuId"))}</td>'
+            f'<tr><td class="l" title="{_e(x.get("name"))}">{_e(_short_name(x.get("name")) or x.get("name"))}</td>'
+            f'<td class="mono">{_sku_link(x.get("skuId"), x.get("name") or "")}</td>'
             f'<td class="mono">{_money(x.get("szAmt"))}</td>'
             f'<td class="mono">{int(_n(x.get("szOrders")))}</td>'
             f'<td class="mono">{_num(x.get("szQty"), 1)}</td>'
@@ -1123,7 +1280,7 @@ def page_swa(d) -> str:
         inact_html = ""
         if inactive:
             inact_html = ("<p class='hint'>未生效商品（黑名单 / 供应商简码不一致等，不参与投放）："
-                          + "；".join(f'{_e(x.get("name"))}（{_e(x.get("skuId"))}）'
+                          + "；".join(f'{_e(x.get("name"))}（{_sku_link(x.get("skuId"), x.get("name") or "")}）'
                                      for x in inactive) + "</p>")
         blocks.append(f"""
 <div class="card" style="margin-top:14px">
