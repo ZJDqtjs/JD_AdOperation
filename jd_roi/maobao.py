@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -40,6 +41,7 @@ REVENUE_FACTORS = {
 DEFAULT_REVENUE_FACTOR = 1.0
 PLATFORM_RATE = 0.06          # supply = supplyGross × (1 - 扣点)
 CALIB_MIN, CALIB_MAX = 0.60, 1.40   # 校准系数范围，防止异常单把系数带飞
+CALIB_MAX_BULK = 12.0               # 商智只覆盖到一小部分件数时（如纳豆 101/650）允许的放大上限
 
 TEMP_LABEL = {"frozen": "冷冻品", "normal": "常温品"}
 
@@ -169,8 +171,77 @@ def load_bill(account_key: str, start: str, end: str) -> dict | None:
     return _read_json(_bills_path()).get(bill_key(account_key, start, end))
 
 
+def rows_sig(rows: list[dict] | None) -> str:
+    """利润行件数签名：缓存重算后用它判断校准是否过期。"""
+    parts = []
+    for r in rows or []:
+        try:
+            q = int(float(r.get("qty") or 0))
+        except (TypeError, ValueError):
+            q = 0
+        parts.append(f"{r.get('skuId')}:{q}")
+    parts.sort()
+    return hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
+
+
+def calibrate_from_items(account_key: str, items: list[dict],
+                         rows: list[dict] | None) -> None:
+    """用返利单的 SKU 收入/件数/成本 校准当前利润行。"""
+    sale_by_sku: dict[str, float] = {}
+    qty_by_sku: dict[str, float] = {}
+    for r in rows or []:
+        try:
+            q = float(r.get("qty") or 0)
+            f = float(r.get("frontPrice") or 0)
+        except (TypeError, ValueError):
+            continue
+        sid = str(r.get("skuId"))
+        if q > 0:
+            qty_by_sku[sid] = qty_by_sku.get(sid, 0) + q
+            if f > 0:
+                sale_by_sku[sid] = sale_by_sku.get(sid, 0) + q * f
+    calib = load_calib()
+    bucket = calib.setdefault(str(account_key), {})
+    for it in items or []:
+        sale = sale_by_sku.get(it.get("skuId")) or 0
+        if sale <= 0:
+            continue
+        ratio = float(it.get("revenue") or 0) / sale
+        q0 = qty_by_sku.get(it.get("skuId")) or 0
+        bq = float(it.get("qty") or 0)
+        qty_ratio = (bq / q0) if q0 > 0 and bq > 0 else 1.0
+        # 正常区间直接收；商智只覆盖到一小部分（例如纳豆 101/650 件）时，
+        # 允许收入系数与件数系数同步放大，避免把「少件」误判成「价格异常」。
+        bulk = (ratio > CALIB_MAX and qty_ratio > 1.4
+                and 0.75 <= ratio / qty_ratio <= 1.25)
+        if CALIB_MIN <= ratio <= CALIB_MAX or bulk:
+            entry = {"rev": round(ratio, 4)}
+            if q0 > 0 and bq > 0:
+                entry["qty"] = round(qty_ratio, 4)
+                entry["cost"] = round(float(it.get("cost") or 0) / bq, 2)
+            bucket[it.get("skuId")] = entry
+    _write_json(_calib_path(), calib)
+
+
+def ensure_calibration(account_key: str, rows: list[dict] | None,
+                       start: str, end: str) -> None:
+    """利润缓存变了（件数签名不同）就按已存返利单重算校准，不用重新上传。"""
+    bill = load_bill(account_key, start, end)
+    if not bill:
+        return
+    sig = rows_sig(rows)
+    if bill.get("rowsSig") == sig:
+        return
+    calibrate_from_items(account_key, bill.get("items") or [], rows)
+    bill["rowsSig"] = sig
+    bills = _read_json(_bills_path())
+    bills[bill_key(account_key, start, end)] = bill
+    _write_json(_bills_path(), bills)
+
+
 def import_bill(path: str | Path, rows: list[dict] | None = None,
-                account_key: str = "", rate: float | None = None) -> dict:
+                account_key: str = "", rate: float | None = None,
+                costs: dict | None = None) -> dict:
     """读取返利单明细 xlsx，汇总收入/成本；有利润行时顺便校准收入系数。
 
     返利单的「业务时间」决定它归属的区间，返回 total.start/end。
@@ -210,57 +281,39 @@ def import_bill(path: str | Path, rows: list[dict] | None = None,
     for sku, a in agg.items():
         profit = a["revenue"] - a["cost"]
         sf = rate * a["revenue"] - profit
+        c = (costs or {}).get(sku) or {}
         items.append({"skuId": sku, "itemName": a["itemName"], "qty": int(a["qty"]),
                       "revenue": round(a["revenue"], 2), "cost": round(a["cost"], 2),
                       "profit": round(profit, 2),
                       "margin": (profit / a["revenue"]) if a["revenue"] else None,
-                      "shortfall": round(sf, 2)})
+                      "shortfall": round(sf, 2),
+                      "channel": c.get("_source") or "warehouse"})
     items.sort(key=lambda x: -x["shortfall"])
     rev = sum(a["revenue"] for a in agg.values())
     cost = sum(a["cost"] for a in agg.values())
-    total = {"qty": int(sum(a["qty"] for a in agg.values())),
-             "revenue": round(rev, 2), "cost": round(cost, 2),
-             "profit": round(rev - cost, 2),
-             "margin": ((rev - cost) / rev) if rev else None,
-             "threshold": rate,
-             "shortfall": round(max(0.0, rate * rev - (rev - cost)), 2)}
+
+    def _sub(xs):
+        r0 = sum(x["revenue"] for x in xs)
+        c0 = sum(x["cost"] for x in xs)
+        return {"qty": int(sum(x["qty"] for x in xs)),
+                "revenue": round(r0, 2), "cost": round(c0, 2),
+                "profit": round(r0 - c0, 2),
+                "margin": ((r0 - c0) / r0) if r0 else None,
+                "threshold": rate,
+                "shortfall": round(max(0.0, rate * r0 - (r0 - c0)), 2)}
+
+    total = _sub(items)
+    total_wh = _sub([x for x in items if x["channel"] == "warehouse"])
+    total_nw = _sub([x for x in items if x["channel"] != "warehouse"])
     out = {"ok": True, "billNo": "/".join(sorted(bill_nos)) or "—",
            "start": dmin, "end": dmax, "items": items, "total": total,
+           "totalWarehouse": total_wh, "totalNonWarehouse": total_nw,
            "source": Path(path).name}
 
-    # 校准：收入 / 商智成交额
+    # 校准：收入 / 件数 / 结算单价
     if rows and account_key:
-        sale_by_sku: dict[str, float] = {}
-        for r in rows or []:
-            try:
-                q = float(r.get("qty") or 0)
-                f = float(r.get("frontPrice") or 0)
-            except (TypeError, ValueError):
-                continue
-            if q > 0 and f > 0:
-                sale_by_sku[str(r.get("skuId"))] = sale_by_sku.get(str(r.get("skuId")), 0) + q * f
-        calib = load_calib()
-        bucket = calib.setdefault(str(account_key), {})
-        qty_by_sku: dict[str, float] = {}
-        for r in rows or []:
-            try:
-                q = float(r.get("qty") or 0)
-            except (TypeError, ValueError):
-                continue
-            if q > 0:
-                qty_by_sku[str(r.get("skuId"))] = qty_by_sku.get(str(r.get("skuId")), 0) + q
-        for it in items:
-            sale = sale_by_sku.get(it["skuId"]) or 0
-            if sale > 0:
-                ratio = it["revenue"] / sale
-                if CALIB_MIN <= ratio <= CALIB_MAX:
-                    entry = {"rev": round(ratio, 4)}
-                    q0 = qty_by_sku.get(it["skuId"]) or 0
-                    if q0 > 0 and it["qty"] > 0:
-                        entry["qty"] = round(it["qty"] / q0, 4)
-                        entry["cost"] = round(it["cost"] / it["qty"], 2)
-                    bucket[it["skuId"]] = entry
-        _write_json(_calib_path(), calib)
+        calibrate_from_items(account_key, items, rows)
+        out["rowsSig"] = rows_sig(rows)
 
     bills = _read_json(_bills_path())
     bills[bill_key(str(account_key), dmin, dmax)] = out
@@ -269,7 +322,8 @@ def import_bill(path: str | Path, rows: list[dict] | None = None,
 
 
 def scan_docs_bills(account_key: str = "", rate: float | None = None,
-                    rows: list[dict] | None = None) -> list[dict]:
+                    rows: list[dict] | None = None,
+                    costs: dict | None = None) -> list[dict]:
     """自动导入 docs/ 与数据目录里还没导入过的「毛保-返利单号」明细表。"""
     done = {(x.get("source") or "") for x in _read_json(_bills_path()).values()}
     out = []
@@ -283,7 +337,8 @@ def scan_docs_bills(account_key: str = "", rate: float | None = None,
                 continue
             seen.add(p.name)
             try:
-                out.append(import_bill(p, rows=rows, account_key=account_key, rate=rate))
+                out.append(import_bill(p, rows=rows, account_key=account_key,
+                                       rate=rate, costs=costs))
             except Exception:  # noqa: BLE001  坏文件不阻断页面
                 continue
     return out
@@ -304,13 +359,24 @@ def diagnose(rows: list[dict], account_key: str | None = None,
     default_factor = factor_for(account_key, account_label)
     skus = (costs or {}).get("skus") or {}
     calib = load_calib().get(key) or {}
+    actual = load_bill(key, start, end)
+    bill_scope = {x["skuId"]: x for x in ((actual or {}).get("items") or [])}
+    bill_rate = ((actual or {}).get("total") or {}).get("threshold")
     groups = {
         "frozen": {"temp": "frozen", "label": TEMP_LABEL["frozen"], "qty": 0,
                    "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []},
         "normal": {"temp": "normal", "label": TEMP_LABEL["normal"], "qty": 0,
                    "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []},
     }
+    if bill_scope:
+        # 返利单已经下传：以它的 SKU 清单和点位为准。纳豆在 250860006 里是 10%，
+        # 不能按「冷冻 18%」那张单算；否则它的 3,466 元溢出会被漏掉。
+        rules = dict(rules)
+        rules["bill"] = float(bill_rate or 0.10)
+        groups["bill"] = {"temp": "bill", "label": "返利单 10% 范围", "qty": 0,
+                          "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []}
     skipped: list[dict] = []
+    non_warehouse: list[dict] = []
     for r in rows or []:
         try:
             qty = int(r.get("qty") or 0)
@@ -335,11 +401,13 @@ def diagnose(rows: list[dict], account_key: str | None = None,
             qty_f = float(qty_f)
         except (TypeError, ValueError):
             rev_f, qty_f = default_factor, 1.0
-        if not CALIB_MIN <= rev_f <= CALIB_MAX:
+        bulk = (rev_f > CALIB_MAX and qty_f > 1.4 and 0.75 <= rev_f / qty_f <= 1.25)
+        if not (CALIB_MIN <= rev_f <= CALIB_MAX or bulk):
             rev_f = default_factor
-        if not 0.5 <= qty_f <= 2.0:
+        if not 0.5 <= qty_f <= (CALIB_MAX_BULK if bulk else 2.0):
             qty_f = 1.0
         c = skus.get(sid) or {}
+        channel = c.get("_source") or "warehouse"
         try:
             gross = float(c.get("supplyGross") or 0)
         except (TypeError, ValueError):
@@ -355,19 +423,23 @@ def diagnose(rows: list[dict], account_key: str | None = None,
                 "qty": qty, "qtyEst": round(qty * qty_f, 1),
                 "frontPrice": round(front, 2),
                 "supply": round(supply, 2), "supplyGross": round(gross, 2),
-                "unitCost": round(unit_cost, 2),
+                "unitCost": round(unit_cost, 2), "channel": channel,
                 "factor": round(rev_f, 4), "qtyFactor": round(qty_f, 4)}
         if front <= 0 or gross <= 0:
             item["reason"] = "缺平均前台价" if front <= 0 else "缺扣点前供货价"
             skipped.append(item)
             continue
-        temp = temp_of(r.get("skuId"), r.get("itemName") or "")
+        if sid in bill_scope:
+            temp = "bill"
+            raw_thr = rules.get("bill")
+        else:
+            temp = temp_of(r.get("skuId"), r.get("itemName") or "")
+            raw_thr = rules.get(temp)
         sale = qty * front
         revenue = sale * rev_f
         qty_est = qty * qty_f
         cost = qty_est * unit_cost
         profit = revenue - cost
-        raw_thr = rules.get(temp)
         threshold = float(raw_thr) if raw_thr is not None else None
         sf = (threshold * revenue - profit) if threshold is not None else 0.0
         item.update({
@@ -378,6 +450,9 @@ def diagnose(rows: list[dict], account_key: str | None = None,
             "margin": (profit / revenue) if revenue else None,
             "threshold": threshold, "shortfall": round(sf, 2),
         })
+        if channel != "warehouse":
+            non_warehouse.append(item)
+            continue
         g = groups[temp]
         g["qty"] += qty
         g["sale"] += sale
@@ -387,7 +462,8 @@ def diagnose(rows: list[dict], account_key: str | None = None,
         g["items"].append(item)
 
     out_groups = []
-    for t in ("frozen", "normal"):
+    order = ("frozen", "normal", "bill") if bill_scope else ("frozen", "normal")
+    for t in order:
         g = groups[t]
         margin = (g["profit"] / g["revenue"]) if g["revenue"] else None
         raw_thr = rules.get(t)
@@ -405,7 +481,8 @@ def diagnose(rows: list[dict], account_key: str | None = None,
             "triggered": triggered, "shortfall": round(shortfall, 2),
         })
         g["items"].sort(key=lambda x: -(x.get("shortfall") or 0))
-        out_groups.append(g)
+        if g["items"]:
+            out_groups.append(g)
 
     total = {
         "qty": sum(g["qty"] for g in out_groups),
@@ -416,9 +493,20 @@ def diagnose(rows: list[dict], account_key: str | None = None,
         "profit": round(sum(g["profit"] for g in out_groups), 2),
     }
     total["margin"] = (total["profit"] / total["revenue"]) if total["revenue"] else None
-    actual = load_bill(key, start, end)
+    nw_rev = sum(float(x.get("revenue") or 0) for x in non_warehouse)
+    nw_cost = sum(float(x.get("cost") or 0) for x in non_warehouse)
+    nw_rate = float(rules.get("normal") or 0.10)
+    non_warehouse_total = {
+        "qty": sum(int(x.get("qty") or 0) for x in non_warehouse),
+        "revenue": round(nw_rev, 2), "cost": round(nw_cost, 2),
+        "profit": round(nw_rev - nw_cost, 2),
+        "margin": ((nw_rev - nw_cost) / nw_rev) if nw_rev else None,
+        "threshold": nw_rate,
+        "shortfall": round(nw_rate * nw_rev - (nw_rev - nw_cost), 2) if nw_rev else 0.0,
+    }
     return {"ok": True, "rules": rules, "groups": out_groups,
             "total": total, "skipped": skipped,
+            "nonWarehouse": non_warehouse, "nonWarehouseTotal": non_warehouse_total,
             "factors": {k: (v.get("rev", default_factor) if isinstance(v, dict) else v)
                         for k, v in calib.items()},
             "defaultFactor": default_factor, "actual": actual,

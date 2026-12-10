@@ -1,408 +1,304 @@
 # 京东广告运营分析服务（JD Ad ROI Service）
 
-把「京准通 + 商智」的抓取、按天入库、任意区间分析、可视化报表封装成一个**可 Docker 部署的常驻服务**：
+把「京准通 + 商智 + ERP 成本」的抓取、按天入库、区间聚合、利润/花费核算与可视化报表封装成一个可 Docker 部署的常驻服务：
 
-- **每天 0 点自动**抓取前一天的两个账号数据，**按天**存进 /data
-- 容器停机几天再起来会**自动补齐空洞**（缺口 ∪ 最近 N 天回刷，上限 `JD_MAX_BACKFILL_DAYS`）
-- 京准通是「点击后 15 天归因」，所以每晚还会**回刷最近 N 天**（默认 15 天）修正数据
-- 打开网页即可**自选任意区间**（昨天 / 近 2 天 / 近 3 天 / 近 14 天 / 任意日期）生成**聚合**分析报告
-- 报表在原有基础上升级：区间选择器、自动环比（前一等长周期）、操作日志逐条复盘、数据覆盖提示
+- **多账号**：每个店铺独立扫码登录、独立持久化 Profile，广告按 SKU 跨账号合并，成交按 SKU 去重取数。
+- **定时抓取 + 自动补洞**：默认每天 01:00（带 ±30 分钟抖动）抓取；停机期间缺的天自动补齐，上限 `JD_MAX_BACKFILL_DAYS`。
+- **回刷修正**：京准通是点击后 15 天归因、商智成交 T+1 未定稿，因此每晚回刷最近 15 天（`JD_REFRESH_DAYS`）。
+- **本地缓存优先**：同账号同区间直接读本地文件，不重复打接口；只有显式点「重新抓取」才重抓。批量请求带 0.8–1.6 秒随机间隔，避免风控。
+- **Web 控制台**：任意区间报表、环比、操作日志复盘、CPS/京准通花费、月度利润、毛保、团长活动、POP 订单、AI 解读等。
+- **单 worker**：FastAPI + Playwright + APScheduler，浏览器会话与抓取任务共用一把锁，必须 `--workers 1`。
+
+技术栈：Python 3.12 / FastAPI / Playwright（持久化 Profile）/ APScheduler / httpx / openpyxl。报表为自包含 HTML，内联 ECharts，离线可看。
 
 ---
 
 ## 1. 快速开始
 
-    git clone <this-repo> jd-ad && cd jd-ad
-    cp .env.example .env
-    docker compose up -d --build
+```bash
+git clone git@github.com:ZJDqtjs/JD_AdOperation.git jd-ad
+cd jd-ad
+cp .env.example .env          # 按需修改，端口 / 调度 / Token 等
+docker compose up -d --build
+```
 
-打开 http://localhost:8000 。
+打开 `http://localhost:8000`（`JD_WEB_PORT` 可改；当前生产机映射为 `8011:8000`）。
 
-首次启动后需要**扫码登录**（登录态是抓取的前提）：
+首次启动需要扫码登录：
 
-1. 打开 http://localhost:8000/login
-2. 选择账号 → 点「开始登录」
-3. 用**手机京东 App** 扫描页面上的二维码
-4. 状态变成「已登录」即成功；两个账号要**分别登录**
-5. 回到控制台，点「补近3天」或选日期「立即抓取」
+1. 打开 `/login`，选择账号，点「开始登录」；
+2. 用手机京东 App 扫描页面上的二维码；
+3. 状态变成「已登录」即成功；**每个账号要分别登录**；
+4. 回到控制台，点「补近 3 天」或选日期「立即抓取」。
 
-登录态保存在 ./docker-auth/<账号key>，容器重启后依然有效；JD 会话通常几天到两周过期，过期后再扫一次即可。
+登录态保存在 `docker-auth/<账号key>/`（浏览器持久化 Profile）。`sdtoken` 约 30 分钟过期，服务常驻时靠 `JD_KEEPALIVE=1` 定时续期；`jd_state.json` 只是备份，单独拷它无效。
 
 ---
 
-## 2. 目录与数据
+## 2. 数据流与目录
 
-    docker-data/                                  # = 容器内 /data
-      daily/<账号>/<YYYY-MM-DD>/<source>.json.gz  # 按天入库的原始数据
-      state.json                                  # 运行状态（最近一次抓取等）
-    docker-auth/                                  # = 容器内 /auth  浏览器 Profile / 登录态
-    docker-config/                                # = 容器内 /config
-      accounts.json                               # 账号配置（可选）
-      costs.json                                  # 每个 SKU 的真实成本（可选，强烈建议）
-      计算roi公式.xlsx                             # 成本表（Excel「计算公式」sheet）
+```text
+京准通 / 商智 / ERP
+        │  Playwright 抓取（限速、失败降级、断点续跑）
+        ▼
+docker-data/daily/<账号>/<YYYY-MM-DD>/<source>.json.gz
+        │  dailystore 区间聚合（纯本地，秒级）
+        ▼
+analyze2 / profit / report2 / fill_excel
+        │
+        ▼
+Web 页面（FastAPI） + 自包含 HTML 报表 + Excel 回填
+```
 
-source 取值：
+| 路径 | 说明 |
+|---|---|
+| `jd_roi/` | 全部业务代码：抓取、入库、分析、报表、Web API |
+| `jd_roi/webapp.py` | FastAPI 路由、页面、后台任务、登录会话 |
+| `jd_roi/report_ui/` | 全站导航与报表前端公共样式/脚本 |
+| `jd_roi/assets/echarts.min.js` | 内联到报表，离线可看（第三方 Apache-2.0，见 `NOTICE`） |
+| `docker-data/` → `/data` | 按天原始数据、CPS/花费/利润等缓存、运行状态 |
+| `docker-auth/` → `/auth` | 浏览器 Profile / 登录态（**不要提交**） |
+| `docker-config/` → `/config` | `accounts.json`、`costs.json`、成本表 Excel |
+| `config/*.example.*` | 账号与成本配置模板，复制成上面 `/config` 里的真实文件 |
+| `scripts/` | 运维/调试辅助脚本（同步登录态、导出、探测等） |
+| `tests/` | 测试套件，`run_all.py` 是入口 |
+| `docs/` | 数据来源与口径、趋势接口等说明 |
+
+按天入库的常见 `source`：
 
 | source | 含义 |
 |---|---|
-| jzt_campaign | 京准通概览-计划 |
-| jst_campaign | 智能投放-计划 |
-| jst_sku | 智能投放-商品（含 skuId，用于和商智对齐） |
-| jst_searchword | 智能投放-搜索词 |
-| kw | 快车-关键词 |
-| sz_product | 商智-商品明细 |
-| sz_flow | 商智-流量概况 |
-| oplog | 京准通操作日志（调整记录） |
+| `jzt_campaign` | 京准通概览-计划（账户总额、全站智能推广） |
+| `jst_campaign` / `jst_sku` | 智能投放-计划 / 商品（含 `skuId`） |
+| `jst_searchword` / `kw` | 智能投放搜索词 / 快车关键词 |
+| `sz_product` / `sz_flow` | 商智商品明细 / 流量概况 |
+| `kw_ad` | 快车创意报表（关键词花费按 SKU 归因） |
+| `oplog` | 京准通操作日志（调整复盘） |
 
-**任意区间分析 = 把这些按天文件聚合**，所以查询很快，也不受接口限流影响。
-
-> **换机器 / 重新部署时，`docker-data/` 必须手工搬 —— 它不会自动跟过去。**
-> compose 只是把它当挂载目录，全新 `docker compose up` 会建成空的：
-> 于是报表里只剩新部署之后抓到的那几天，之前的全没了。
-> 迁移方法：把老机器的 `docker-data/daily/` 整个拷进新机器的 `docker-data/daily/`。
-> 两点注意：
-> - **`state.json` 不用搬** —— 它是运行时产物，跑一次就会重新生成。
-> - 两边的日期有重叠时，**只补缺失的日期、别整段覆盖**：新机器上刚抓的数据
->   归因更完整（京准通是点击后 15 天归因），拿旧的盖新的反而会退步。
+> **换机器 / 重新部署时，`docker-data/` 必须手工搬**：compose 只是把它当挂载目录，全新部署会得到空目录。
+> 迁移 `docker-data/daily/` 即可，`state.json` 不用搬；日期重叠时**只补缺失日期、别整段覆盖**（新抓的数据归因更完整）。
 
 ---
 
 ## 3. 配置
 
-全部通过环境变量（见 .env.example / docker-compose.yml）：
+全部走环境变量，完整清单见 `.env.example` 与 `docker-compose.yml`。常用项：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| TZ | Asia/Shanghai | 时区，决定「0 点」是哪里的 0 点 |
-| JD_WEB_PORT | 8000 | 宿主机映射端口 |
-| JD_SCHEDULE_HOUR / JD_SCHEDULE_MINUTE | 0 / 5 | 每日抓取时间。0:05 是为了等前一天商智结算 |
-| JD_REFRESH_DAYS | 15 | 每晚回刷最近多少天（对齐 15 天归因窗口） |
-| JD_MAX_BACKFILL_DAYS | 120 | 停机后最多补多少天，防止一次补一年 |
-| JD_RUN_ON_START | 1 | 启动时发现昨天没数据就补跑 |
-| JD_ENABLE_SCHEDULER | 1 | 关掉就只保留手动抓取 |
-| JD_SCOPE | 空 | 只处理指定账号（逗号分隔），被排除的账号既不抓取也不进报表 |
-| JD_HEADLESS | 1 | 容器内必须无头 |
-| JD_SW_MAX_ROWS | 2000 | 搜索词按花费降序截断行数（覆盖约 99.9% 花费，避免限流） |
+| `TZ` | `Asia/Shanghai` | 决定「0 点」是哪个时区 |
+| `JD_WEB_HOST` / `JD_WEB_PORT` | `0.0.0.0` / `8000` | 容器内监听地址与宿主机映射端口 |
+| `JD_SCHEDULE_HOUR` / `JD_SCHEDULE_MINUTE` | `1` / `0` | 每日抓取时间；01:00 是为了等前一天商智结算 |
+| `JD_SCHEDULE_JITTER` | `30` | 基准时间 ±N 分钟随机浮动，避免固定节奏被风控 |
+| `JD_REFRESH_DAYS` | `15` | 每晚回刷最近多少天（对齐 15 天归因窗口） |
+| `JD_MAX_BACKFILL_DAYS` | `120` | 停机后最多补多少天 |
+| `JD_RUN_ON_START` / `JD_ENABLE_SCHEDULER` | `1` / `1` | 启动补跑 / 定时任务开关 |
+| `JD_KEEPALIVE` / `JD_KEEPALIVE_INTERVAL` | `1` / `1200` | 登录态保活开关与续期间隔（秒，须 < 30 分钟） |
+| `JD_SCOPE` | 空 | 只处理指定账号（逗号分隔 `key`） |
+| `JD_HEADLESS` | `1` | 容器内必须无头 |
+| `JD_SW_MAX_ROWS` | `2000` | 搜索词按花费降序截断行数，避免限流 |
+| `JD_COSTS_URL` / `JD_COSTS_TOKEN` | 空 | 供货方 ERP 成本接口；**Token 只写 `.env`** |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 空 | OpenAI 兼容端点，用于 AI 解读；Key 只写 `.env` |
+| `JD_AI_ENABLED` / `JD_AI_RANGE_DAYS` | `1` / `7` | 夜间自动生成最近 N 天 AI 解读 |
+| `JD_INDUSTRY` / `JD_INDUSTRY_AUTO_FETCH` | `1` / `1` | 行业大盘页签与缺缓存自动补抓 |
+| `JD_HOURLY` / `JD_HOURLY_PLANS` | `1` / `20` | 夜间抓分时趋势（只抓昨天、前 N 个计划） |
+| `JD_POP_ORDER` / `JD_CPS_DAYS` | `1` / `1` | POP 店订单 / CPS 订单明细按天缓存 |
+| `JD_URL_PREFIX` | 空 | 反代到子路径（如 `/jdfenxi`）时补齐页面链接与跳转 |
 
 ### 账号
 
-优先级：环境变量 JD_ACCOUNTS > /config/accounts.json > 内置默认。
+优先级：`JD_ACCOUNTS` 环境变量 > `/config/accounts.json` > 内置默认。格式见 `config/accounts.example.json`：
 
-    [
-      {"key": "main", "label": "主账号", "account_id": 10000000001},
-      {"key": "b",    "label": "账号B",  "account_id": 10000000002}
-    ]
+```json
+[
+  {"key": "main", "label": "主账号", "account_id": 10000000001, "main": true},
+  {"key": "b", "label": "账号B", "account_id": 10000000002}
+]
+```
 
-account_id 是「快车-关键词报表」接口需要的 pinIds。
+- 数组顺序决定页面账号下拉与登录页顺序；`↑/↓` 会写回文件。
+- 主账号用 `main: true` 显式标记，不等于第一位。
+- **换店要新开 `key`**，不要改老 key 的 `account_id`，否则花费会命中旧店铺缓存。
 
-### 成本（重要）
+### 成本与保本 ROI
 
-保本 ROI = 1 ÷ 毛利率。毛利率取不到真数就只能拍全店均值，而**生鲜各品毛利差好几倍**，
-共用一条线会把「其实打平」的商品判成「可以放大」。所以成本口径分三层，自动降级：
+成本口径按优先级自动降级：① 供货方 ERP 接口（每 SKU 结算价/货款/运费/包材/人工）→ ② `/config/costs.json` → ③ `config/roi-template.xlsx`「计算公式」sheet → ④ 内置示例（客单价 100 / 成本 70 / 运费 5 → 毛利率 25% → 保本 ROI 4.00）。未命中前两层的 SKU 在报表里标 `*`。
 
-| 优先级 | 来源 | 说明 |
-|---|---|---|
-| 1 | 供货方 ERP 接口 `JD_COSTS_URL` / `JD_COSTS_TOKEN` | 每个 SKU 的**每件到手结算价 + 货款 + 运费 + 包材 + 人工**，报表按各自保本线判定 |
-| 2 | `/config/costs.json` | 手工维护的同结构文件（接口不通、或想临时覆盖某个 SKU 时使用） |
-| 3 | Excel「计算公式」sheet | **全店一套**成本；文件也缺失时退化为内置示例口径（客单价 100 / 成本 70 / 运费 5 → 毛利率 25% → 保本 ROI 4.00） |
-
-第 1 层的口径。先把四个名字钉死，下文所有公式、报表列名与接口字段都用这套叫法：
+字段口径：
 
 | 术语 | 含义 | 代码字段 |
 |---|---|---|
-| **前台件单价** | 消费者实付 ÷ 件 = 商智该 SKU 成交额 ÷ 件数 | `frontPrice` |
-| **到手结算价** | 京东结算给我们的每件金额（已扣点）= 接口的 `supply` | `supply` |
-| **到手率** | 到手结算价 ÷ 前台件单价（入仓品常见 7~8.5 成） | `settleRate` |
-| **单件贡献** | 到手结算价 − 货款 − 运费 − 包材 − 人工 | `grossPerOrder` |
+| 前台件单价 | 消费者实付 ÷ 件 = 商智成交额 ÷ 成交件数 | `frontPrice` |
+| 到手结算价 | 京东结算给我们的每件金额（已扣点） | `supply` |
+| 到手率 | 到手结算价 ÷ 前台件单价 | `settleRate` |
+| 单件贡献 | 到手结算价 − 货款 − 运费 − 包材 − 人工 | `grossPerOrder` |
 
-> 到手结算价是**收入**（京东给我们的钱），不是成本，别再乘一遍扣点。
-
+```text
+单件贡献 = 到手结算价 − 货款 − 运费 − 包材 − 人工
+毛利率   = 单件贡献 ÷ 前台件单价
+保本 ROI = 1 ÷ 毛利率 ＝ 前台件单价 ÷ 单件贡献
+放量 ROI = 保本 ROI × 1.25
 ```
-单件贡献 = 到手结算价 − _goodsCost − shipping − package − labor
-毛利率   = 单件贡献 ÷ 前台件单价                    保本 ROI = 1 ÷ 毛利率
-保本 ROI = 前台件单价 ÷ 单件贡献                    放量 ROI = 保本 ROI × 1.25
-```
 
-**分母必须是前台件单价，不能用到手结算价**：京准通报的 ROI 分子就是前台成交额
-（实测广告客单价 ÷ 商智客单价 ≈ 1.05），拿「到手结算口径」的线去比「前台口径」的 ROI 会把线
-放低 15%~30%，将在亏的品判成达标。报表同时显示两个口径（占前台 / 占到手结算，后者 = ERP 的
-`_marginRate`，字段 `marginSettle` / `breakevenSettle`），判定只用「占前台」那条。
-
-`_goodsCost`（我方买货成本）是第 1 层唯一的成本字段；第 2 层等价字段叫 `goodsCost`。
-未命中接口/文件的 SKU 会**回落到第 3 层并在报表标 `*`**，成本来源、覆盖率、未接入清单都印在总结页。
-接口字段与待补充项见 `SKU成本接口对接说明.md`。Token 只写 `.env`（已在 `.gitignore`），不要提交。
-
-本地手工维护时，`/config/costs.json` 结构与接口响应一致：
-
-    {
-      "default": {"shipping": 5.0, "goodsCost": 40.0, "package": 0.0, "labor": 0.0, "returnRate": 0.05},
-      "skus": {
-        "100000000001": {"supply": 70.0, "goodsCost": 45.0, "shipping": 5.0, "package": 0.6, "labor": 0.4}
-      }
-    }
-
-入仓品「袋 ↔ 京东件」换算不确定时，写 `/config/costs_units.json`（`{"100000000001": 2}`，见
-`config/costs_units.example.json`）；供货方接口补上 `unitsPerSale` 后这个文件就不需要了。
-
-**成本表模板**：仓库提供 `config/roi-template.xlsx` —— 4 个 sheet（预算分配 / 计算公式 / 搜推词分析 /
-竞品分析表）的结构、公式与口径说明齐全，数据全部为示例值。复制成 `config/计算roi公式.xlsx` 后
-填入自己的客单价 / 成本 / 扣点 / 运费即可。真实成本表不入库。
+**分母必须是前台件单价**：京准通报的 ROI 分子是前台成交额，拿「到手结算口径」的线去比会把线放低 15%–30%，把亏损品误判为达标。报表同时显示两个口径，判定只用「占前台」。详见 `SKU成本接口对接说明.md`。
 
 ---
 
-## 4. 网页功能
+## 4. Web 页面
 
 | 页面 | 说明 |
 |---|---|
-| / | 控制台：区间选择器、数据覆盖日历、手动抓取/补数、任务与登录状态 |
-| /report?start=&end=&accounts= | 任意区间聚合报表（顶部自带区间选择器） |
-| /login | 扫码登录 |
-| /api/docs | 自动生成的 API 文档 |
+| `/` | 控制台：区间选择、数据覆盖日历、手动抓取/补数、任务与登录状态 |
+| `/report` | 任意区间聚合报表：总结 / 商品 ROI / 调整复盘 / 计划明细 / 搜索词诊断 / 行动清单 / 行业大盘 |
+| `/vs` | 两区间对比（「史上最强 vs 现代最强」） |
+| `/gmv-spend` | 成交额与花费：入仓品常温/冷冻两区间费比与净利 |
+| `/ai` | AI 分析台：每日解读 + 追问对话 |
+| `/paycomm` | CPS 付款佣金花费（按 SKU） |
+| `/paycomm/spend` | 京准通花费：智能投放 + 全站推广（按 SKU） |
+| `/cashflow` | 广告费流水：余额、充值/消费、每日流水 |
+| `/profit` | 月度利润：行集看京准通投放，花费跟投放账号，成交按 SKU 跨账号去重 |
+| `/maobao` | 毛保诊断：商智 + ERP 预估 vs 返利单实际 |
+| `/price` | SKU 前台价逐日走势与降价探寻 |
+| `/activity` | 团长活动报名日历与出单效果 |
+| `/pop` | POP 店订单统计与发货 Excel 导出 |
+| `/cache` | 本地缓存查看与单条删除 |
+| `/login` | 扫码/密码登录、账号顺序与主账号设置 |
+| `/api/docs` | FastAPI 自动生成的 API 文档 |
 
-报表页签：① 总结 ② 商品ROI交叉表 ③ 调整复盘 ④ 计划明细 ⑤ 搜索词诊断 ⑥ 行动清单。
-
-**区间怎么用**：以所选区间为最新一期，自动向前取两个**等长**区间做环比。
-例如选 2026-10-01 ~ 2026-10-03（3 天），会对比 9/28~9/30 和 9/25~9/27。
-
-**看绝对效率**用 7~14 天（受归因延迟影响小）；**看即时反应**用 1~3 天。
+区间报表以所选区间为最新一期，自动向前取两个**等长**区间做环比。看绝对效率用 7–14 天（受归因延迟影响小），看即时反应用 1–3 天。
 
 ---
 
 ## 5. 常用 API
 
-    curl localhost:8000/api/status
-    curl localhost:8000/api/coverage
-    curl "localhost:8000/api/analysis?start=2026-10-01&end=2026-10-03"
-    curl -X POST "localhost:8000/api/run?start=2026-10-01&end=2026-10-03&force=1"
-    curl -X POST "localhost:8000/api/login/start?account=main"
+```bash
+BASE=http://localhost:8000
+curl $BASE/healthz
+curl $BASE/api/status
+curl $BASE/api/coverage
+curl "$BASE/api/analysis?start=2026-10-01&end=2026-10-03"
+curl -X POST "$BASE/api/run?start=2026-10-01&end=2026-10-03&force=1"
+curl -X POST "$BASE/api/login/check?account=main&force=1"
+```
+
+完整接口见 `/api/docs`。所有重抓都走后台任务，轮询 `/api/*/status`；页面刷新或服务重启不会丢任务状态。
 
 ---
 
-## 6. 不用 Docker 也能跑
+## 6. 部署与更新
 
-    uv venv && uv pip install -r requirements.txt
-    python -m playwright install chromium
-    export JD_DATA_DIR=./data JD_AUTH_DIR=./auth JD_CONFIG_DIR=./config
-    python -m uvicorn jd_roi.webapp:app --host 0.0.0.0 --port 8000
+### 常规更新（代码已 bind mount）
+
+当前生产容器 `jd-roi` 把 `jd_roi/` 直接挂到 `/app/jd_roi`，因此拉代码后**只需重启容器**：
+
+```bash
+git pull origin dev
+docker restart jd-roi
+```
+
+⚠️ 线上容器的环境变量里有 `JD_COSTS_TOKEN`、`LLM_API_KEY` 等敏感值，而仓库根没有 `.env`。**不要对已有容器执行 `docker compose up` 重建**，否则这些变量会变空、登录与成本接口失效。需要改 compose 配置时先把真实值写进 `.env`（已在 `.gitignore`），或显式注入环境变量。
+
+### 镜像更新（新增依赖或基础环境变更）
+
+本机拉不动 docker.io 时，用 `docker/Dockerfile.deploy` 在现有镜像上叠加构建：
+
+```bash
+docker tag jd-roi:latest jd-roi:pre-$(date +%Y%m%d)
+docker build -f docker/Dockerfile.deploy \
+  --build-arg BASE_IMAGE=jd-roi:pre-$(date +%Y%m%d) -t jd-roi:new .
+docker tag jd-roi:new jd-roi:latest
+docker restart jd-roi
+```
+
+回滚：把 `jd-roi:pre-<日期>` 重新打成 `latest` 再重启即可。容器已配置 `init: true` 回收 Chromium 孤儿进程。
+
+### 本地开发
+
+```bash
+uv venv && uv pip install -r requirements.txt
+python -m playwright install chromium
+export JD_DATA_DIR=./data JD_AUTH_DIR=./auth JD_CONFIG_DIR=./config
+python -m uvicorn jd_roi.webapp:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+或用独立的开发容器（端口 8012，源码热重载，数据与登录态用 `docker-dev/` 独立副本）：
+
+```bash
+docker compose -f docker-compose.dev.yml up -d
+./scripts/dev_sync_auth.sh        # 需要时从线上同步冷冻 Profile
+```
+
+开发容器**必须关闭** `JD_ENABLE_SCHEDULER` / `JD_RUN_ON_START` / `JD_KEEPALIVE`（compose 里已关），否则会和线上同时登录同一账号、互相顶掉。
 
 单次抓取（不启服务）：
 
-    python -m jd_roi.scrape_day --days 3
-    python -m jd_roi.scrape_day 2026-09-27 2026-10-03
-    python -m jd_roi.scrape_day --account=b --force 2026-10-03 2026-10-03
-    python -m jd_roi.migrate_daily
+```bash
+python -m jd_roi.scrape_day --days 3
+python -m jd_roi.scrape_day 2026-09-27 2026-10-03
+python -m jd_roi.scrape_day --account=b --force 2026-10-03 2026-10-03
+```
 
 ---
 
-## 7. 排错
+## 7. 验证
+
+```bash
+python tests/run_all.py
+```
+
+无需登录、无需联网：测试用打桩替换浏览器与 HTTP，覆盖按天入库、区间聚合、调度、登录流程、端到端管线与容器布局。前提是可 import `requirements.txt` 的依赖，且已安装 Playwright Chromium；部分套件需要在容器内运行（宿主机可能缺依赖）。验收关注两点：新增套件全绿，失败项与改动前的基线一一对应。
+
+---
+
+## 8. 排错
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| 报表显示「数据不完整」 | 该区间有日期没入库。到控制台按日期「立即抓取」补齐 |
-| 换了机器/重新部署后没有历史数据 | `docker-data/` 是挂载目录，新部署时是**空的、不会自动迁移**（见 §2）。把老机器的 `docker-data/daily/` 拷过来即可；日期重叠时只补缺、别覆盖 |
-| 区间分析报「没有找到 X ~ Y 的数据」 | 该区间的按天数据里**只有 `oplog`**（操作日志）。一个账号算不算「有数据」的条件是窗口内有 `jzt_campaign`（京准通）或 `jst_campaign` / `jst_sku`（智能投放）之一——只有操作日志不算数，见 `analyze2._load_accounts` |
-| 抓取报「登录态已失效」 | JD 会话过期。打开 /login 重新扫码 |
-| 容器内扫码扫不了 | 无头浏览器遇到滑块/短信验证时无法完成。**替代方案**：在本地电脑跑一次 `python -m jd_roi.login --account=main`，然后把生成的 `auth/browser_profile`（或 `auth/<key>`）整个目录 + `auth/jd_state.json` 拷进 `./docker-auth/<key>/`，容器直接复用 |
-| 报表出现「口径降级」提示 | 该区间缺 jzt_campaign，账号总额退化为智能投放口径（不含全站智能推广） |
-| 商智某些天为空 | 商智**只提供到昨天**，且 endDate >= 今天 会返回空数组（不报错） |
-| 抓取报 -3010 限流 | 搜索词接口限流，脚本会自动退避重试；也可调小 JD_SW_MAX_ROWS |
-| 想改抓取时间 | 改 JD_SCHEDULE_HOUR / JD_SCHEDULE_MINUTE 后 docker compose up -d |
-| `docker build` 在 pip 阶段报 `ReadTimeoutError` | 容器内直连 pypi.org 太慢。Dockerfile 已带 `--retries 5 --timeout 60`；国内建议在 `.env` 里设 `PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/`（`.env.example` 默认已给），构建会快很多 |
-| 宿主机上堆积大量 `<defunct>` 僵尸进程 | 容器**没有 init**，而 `entrypoint.sh` 最后 `exec uvicorn` 让 uvicorn 成了容器内 PID 1。Chromium 是多进程浏览器，浏览器进程退出时它的子进程（zygote / GPU / 渲染器 / 崩溃处理器）被 reparent 给 PID 1，而 Python 不会 `wait()` 任意子进程 → 孤儿永久停在 `<defunct>`，越积越多（实测 2.7 天堆到 834 个）。**修法：compose 里加 `init: true`**（Docker 注入 tini 作 PID 1 专门回收孤儿），加完**必须重建容器**才生效（`docker compose up -d`） |
+| 报表显示「数据不完整」 | 区间内有日期没入库；到控制台按日期补抓 |
+| 换机器后没有历史数据 | `docker-data/` 是挂载目录，新部署为空；搬 `docker-data/daily/`，重叠日期只补缺失 |
+| 分析报「没有找到 X ~ Y 的数据」 | 区间内只有操作日志，没有广告/商智数据；需先抓取 |
+| 「登录态已失效」 | JD 会话过期，打开 `/login` 重新扫码 |
+| 容器内扫码扫不了 | 滑块/短信验证无法在无头环境完成；可在本地 `python -m jd_roi.login --account=main` 后把整个 Profile 目录拷进 `docker-auth/<key>/` |
+| 报表出现「口径降级」 | 缺 `jzt_campaign`，账户总额退化为智能投放口径（不含全站智能推广） |
+| 商智某些天为空 | 商智只提供到昨天，且 T+1 约为最终值的 52%–55%，T+3 才定稿；最近 15 天每晚自动回刷 |
+| 抓取报 -3010 限流 | 搜索词接口限流，脚本自动退避重试；可调小 `JD_SW_MAX_ROWS` |
+| 页面按钮点了没反应 | 多半是内联 JS 报错；用无头浏览器监听 `pageerror` 并检查 `window.PF` / `window.PC` 是否定义 |
+| 宿主机堆积 `<defunct>` 进程 | 容器需 `init: true` 注入 tini；compose 已配置，重建容器后生效 |
 
 ---
 
-## 8. 架构
+## 9. 文档与口径
 
-    scrape_day.py  ──►  dailystore (/data/daily/...)  ──►  analyze2.build(start,end)
-         ▲                        ▲                                │
-         │ APScheduler 每天 0:05   │ 网页选区间                      ▼
-      webapp.py  ─────────────────┘                          report2.render()
-
-- jd_roi/settings.py   全部路径与开关（环境变量驱动）
-- jd_roi/dailystore.py 按天读写 + 区间聚合（gzip JSON）
-- jd_roi/scrape_day.py 按天抓取，可续跑、限流退避、商智签名头自动重捕
-- jd_roi/analyze2.py   任意区间分析（windows_for(start,end) 生成三期）
-- jd_roi/report2.py    自包含 HTML（内联 ECharts）
-- jd_roi/webapp.py     FastAPI + APScheduler + 扫码登录会话
+- `docs/数据来源与口径梳理.md` —— 每个数字来自哪个平台/接口、为什么两个平台天然对不上。
+- `docs/京准通趋势接口与分时分析.md` —— 趋势与分时接口。
+- `SKU成本接口对接说明.md` —— 供货方 ERP 成本接口字段与降级规则。
+- `jd-ad-roi-optimizer_SKILL.md` —— 优化器完整流程、词分层与定档规则。
 
 ---
 
-## 9. 验证
+## 10. 隐私与安全
 
-一条命令跑全部测试（不需要登录、不需要联网）：
-
-    python tests/run_all.py
-
-包含 4 部分、共 90+ 项断言：
-
-| 套件 | 覆盖 |
-|---|---|
-| tests/test_range_agg.py | 按天入库 → 任意区间加总：3 天 / 单天 / 含缺失天区间、操作日志按区间切片、覆盖度 |
-| tests/test_pipeline_e2e.py | 冷启动空目录不报 500、夜间抓取编排逐天写库、二次运行跳过、区间聚合、报表渲染、**真起 uvicorn 打 HTTP** |
-| tests/test_scrape_live_http.py | **真实 Chromium + 把京东域名 route 打桩**，跑真实抓取代码：分页合并、-3010 退避重试、isDaily 按天拆分、商智 capture 动态签名头、操作日志按天落盘 |
-| tests/test_scheduler.py | CronTrigger 下一次触发 = 明天 00:05 (Asia/Shanghai)、连续两天同一时刻、任务体抓「到昨天为止的 N 天」窗口 |
-| tests/test_container_layout.py | 按 Dockerfile 的 ENV 与目录约定跑一遍：目录自动创建、开关生效、成本表缺失退化、该布局下 Web 能起能出报表 |
-| tests/test_login_flow.py | 真实浏览器 + 打桩登录页：自动点 .scan-login 切扫码、二维码可截、**服务端未放行时不会误报已登录**、放行后 storage_state 落盘 |
-| tests/run_all.py 内嵌 | Dockerfile COPY 源存在、requirements 可导入、EXPOSE 与 compose 端口一致、entrypoint 指向正确、echarts 资源在镜像内 |
-
-测试用打桩替换掉浏览器与 HTTP（scrape_day.launch_profile / fetch_* / SzFetcher），
-所以能在无登录、无网络的环境下把「调度 → 抓取 → 按天入库 → 区间聚合 → 报表 → Web」整条链路跑通。
-
-测试里出现的失败都是真问题，跑测试时别放过。已经这样抓到并修掉 6 个：操作日志读错数据源、
-商智汇总行被按天聚合丢掉、没有操作的天不落盘、保本线写死值与公式值打架、
-搜索词日抓用错接口 key（会静默漏掉全部搜索词）、操作日志调用签名错误被 except 吞掉。
-
-### 容器层：本机实际执行过的验证
-
-| 检查 | 命令 | 结果 |
-|---|---|---|
-| 依赖层可解析 | `uv venv tmp/imgvenv && uv pip install -r requirements.txt` | 全绿；干净 venv 里 `import jd_roi.webapp` 成功，17 条路由 |
-| 入口脚本 | `bash docker/entrypoint.sh`（把 uvicorn 换成打印桩） | 目录自动创建、示例配置铺到 /config、成本表缺失给出告警、uvicorn 参数正确 |
-| 浏览器 | `playwright install --with-deps chromium` | 镜像里执行（本机已有 chromium 可复用） |
-| **镜像构建** | WSL2(Arch) 内 `docker build -t jd-roi:latest .` | 构建成功：`jd-roi:latest`（1.89GB，内容 535MB），含 chromium / chromium-headless-shell / ffmpeg |
-| **容器运行** | `docker compose up -d --build` | 容器 `jd-roi` healthy；`/healthz` 200、`/login` 正常（含账号密码登录页签）、17 条路由；entrypoint 自动建目录并把示例配置铺到 /config |
-
-> 这台机器没有 Docker Desktop，WSL 的 Arch 又停在 2020 年（glibc 2.31，装不了新包）。
-> 解法是用 Docker 官方**静态二进制**（`download.docker.com/linux/static/stable/x86_64/`）
-> 解压到 `/opt/docker-static` 并软链到 `/usr/local/bin`，不动任何系统包；
-> 再配 `registry-mirrors`（daocloud / 1ms）绕开被墙的 `auth.docker.io`。
-
-### 端到端链路验收（已跑通）
-
-两个账号各自扫码登录后，用真实接口跑完整链路。下列为**示例数值，非真实经营数据**：
-
-| 步骤 | 结果 |
-|---|---|
-| 抓取 | `python -m jd_roi.scrape_day --account=b 2026-09-13 2026-10-06` → **23 天、0 错误**；每天 8 类数据源（概览/投放计划/投放商品/搜索词/关键词/商智商品/商智流量/操作日志）全部落盘 |
-| 主账号 | 已入库 15 天 |
-| 区间分析 | 5 天窗口（两账号）：花费 **¥19,000 → ¥18,000 → ¥18,000**、成交 **¥89,000 → ¥69,000 → ¥69,000**、ROI **4.6 → 3.9 → 3.8**；商智总成交 ¥134,000，广告贡献 **51%** |
-| 调整复盘 | 该区间 3 条可评估调整：**2 条正确、1 条有问题**（示例商品D ROI 2.4→3.3、示例商品A礼盒 3.6→5.7、示例商品B 2.4→1.9） |
-| 容器内复算 | 同一区间在容器里 `/report` 返回 **HTTP 200**，页面里就是同一组数字，容器状态 `healthy` |
-
-> 抓取过程中真实暴露并修掉了 3 个 bug：操作日志用新开空白页发 fetch（origin 为 about:blank → `Failed to fetch`）、
-> 搜索词日抓用错接口 key、操作日志调用签名错误被 `except` 吞掉。前两个都是"跑起来正常、数据是空的"这类静默失败。
-
-**全部验收项都已跑通**：Docker 构建 + 容器运行 + 真实抓取 + 任意区间报表 + 8 个测试套件全绿。
-
----
-
-## 10. 附：原有的本地脚本用法与安全说明
-
-> 以下为升级前（v2）的本地脚本流程，仍然可用；新部署建议直接用上面的服务方式。
-
-# JD_AdOperation
-
-京东广告投放（**京准通 / 商智**）数据抓取与 **ROI 运营分析**工具。
-
-用 Playwright 复用已扫码登录的浏览器 Profile，抓取京准通的推广计划、智能投放、搜索词与操作日志，以及商智的商品/流量/广告数据；
-**按 SKU 跨店铺合并**广告与成交，回填 ROI 模板 Excel，并生成自包含的可视化分析报告（内联 ECharts，离线可看）。
-
-> 本仓库**只包含代码与文档**。抓取数据、截图、Excel、登录态一律不入库，详见 [隐私与安全](#隐私与安全)。
-
----
-
-## 目录结构
-
-```
-.
-├── README.md
-├── jd-ad-roi-optimizer_SKILL.md   # 完整流程 SKILL（口径、规则、踩坑记录，最详细的参考）
-├── .gitignore
-└── jd_roi/
-    ├── config.py                  # 全局配置：路径、站点、日期窗口、多账号
-    ├── local_config.example.py    # 本地私有配置模板（真实账户 ID 放 local_config.py，不入库）
-    ├── browser.py                 # 持久化 Profile 启动 / 登录态判定
-    ├── login.py                   # 扫码登录，保存登录态
-    ├── capture.py                 # 抓包辅助
-    ├── store.py                   # 抓取结果落盘（data/*.json）
-    ├── scrape_all.py              # 一键抓取多窗口（w0/w1/w2）报表
-    ├── scrape_daily.py            # 日粒度抓取（调整前后对比用）
-    ├── scrape_jzt.py / scrape_jst_report.py / scrape_keyword.py   # 单接口抓取
-    ├── scrape_sz.py               # 商智（含动态签名头捕获）
-    ├── scrape_oplog.py            # 操作日志（调整记录）
-    ├── analyze.py / analyze2.py   # 分析：保本 ROI、词分层、跨账号按 SKU 合并
-    ├── report_html.py / report2.py# 生成自包含 HTML 报告
-    ├── fill_excel.py              # 回填 Excel（只写数值，保留公式）
-    ├── adjust_bid.py              # 批量调价
-    ├── probe_*.py                 # 接口探针（排查用）
-    ├── explore*.py                # 页面探索（排查用）
-    ├── diagnose.py                # 登录态 / Cookie 诊断
-    └── assets/echarts.min.js      # 内联到报告，离线可看
-```
-
-## 环境准备
-
-- Python 3.12
-- 依赖：`playwright`、`openpyxl`
-
-```bash
-python -m venv .venv
-.venv/Scripts/activate            # Windows；Linux/macOS 用 source .venv/bin/activate
-pip install playwright openpyxl
-playwright install chromium
-```
-
-### 配置账户 ID
-
-真实账户 ID 属于私有信息，不入库。取值优先级：
-
-1. 环境变量 `JD_ACCOUNT_ID_MAIN` / `JD_ACCOUNT_ID_B`
-2. 本地未跟踪文件 `jd_roi/local_config.py`
-3. `config.py` 中的占位符（仅用于跑通流程）
-
-```bash
-cp jd_roi/local_config.example.py jd_roi/local_config.py
-# 然后填入真实账户 ID
-```
-
-## 使用流程
-
-```bash
-# 1) 扫码登录（必须 headed，一次即可长期复用）
-python -m jd_roi.login                     # 主账号
-python -m jd_roi.login --account=b         # 其他账号（各自独立 Profile）
-
-# 2) 抓取：多个对比窗口（格式 w<key>=<起>:<止>）
-python -m jd_roi.scrape_all --account=main w0=2026-09-13:2026-09-19 w1=2026-09-20:2026-09-26 w2=2026-09-27:2026-10-03
-python -m jd_roi.scrape_daily 2026-09-01 2026-10-05 --account=main   # 日粒度
-
-# 3) 操作日志（调整记录），接口跨度大时要分段抓取
-python -m jd_roi.scrape_oplog sweep 2026-08-15 2026-10-05 --account=main
-
-# 4) 分析 + 出报告
-python -m jd_roi.analyze2                  # 跨账号按 SKU 交叉 + 调整复盘 -> data/analysis2.json
-python -m jd_roi.report2                   # -> ad_roi_report_v2.html
-
-# 5) 回填 ROI 模板
-python -m jd_roi.fill_excel
-```
-
-抓取结果统一落在 `data/[<account>/]*.json`（本地生成，不入库）。
-时间窗口注意：**商智只提供到「昨天」**，窗口含今天会返回空数据且不报错。
-
-核心口径（保本 ROI = 1 / 毛利率、点击 15 天成交口径、搜索/推荐拆分、词分层与定档规则等）见
-[`jd-ad-roi-optimizer_SKILL.md`](./jd-ad-roi-optimizer_SKILL.md)。
-
-## 隐私与安全
-
-仓库通过 `.gitignore` 强制排除以下内容，**请勿用 `-f` 强行提交**：
+仓库通过 `.gitignore` 排除以下内容，**请勿用 `-f` 强行提交**：
 
 | 排除项 | 原因 |
 |---|---|
-| `auth/`、`browser_profile*/` | 登录态 Cookie / localStorage，可被用于操作账号 |
-| `*.har` | 抓包文件，含完整请求头与 Cookie |
-| `data/` | 抓取数据与分析产物，含账号、店铺、商品与经营数据 |
+| `auth/`、`browser_profile*/`、`docker-auth/` | 登录态 Cookie / localStorage，可被用于操作账号 |
+| `docker-data/`、`data/` | 抓取数据含账号、店铺、商品与经营数据 |
+| `*.har` | 抓包文件含完整请求头与 Cookie |
 | `*.png` / `*.jpg` 等图片 | 页面截图会露出账号昵称与账户 ID |
 | `ad_roi_report*.html` | 报告内联了完整经营数据 |
-| `*.xlsx` | Excel 含客单价/成本/扣点等经营参数 |
-| `jd_roi/local_config.py`、`.env*` | 真实账户 ID 等本地私有配置 |
-| `tmp/`、`*.log`、`__pycache__/`、`.venv/`、IDE 目录 | 临时产物与本地环境 |
+| `*.xlsx`（模板除外） | Excel 含客单价/成本/扣点等经营参数 |
+| `jd_roi/local_config.py`、`.env*` | 真实账户 ID、Token 等私有配置 |
+| `tmp/`、`*.log`、`__pycache__/`、IDE 目录 | 临时产物与本地环境 |
 
-在本仓库中，示例与文档一律使用**占位符**（如 `ACCOUNT_ID = 10000000001`），不写入真实账号、店铺或金额。
-提交前建议自检：确认待提交文件中不含账号名、手机号、店铺昵称与真实账户 ID。
+示例与文档一律使用占位符，不写入真实账号、店铺或金额。提交前自检待提交文件是否含账号名、手机号、店铺昵称与真实账户 ID。
 
-## 免责声明
+---
 
-本工具仅用于**自有店铺**的广告投放数据分析。请遵守京东开放平台及各站点服务条款，
-合理控制抓取频率，避免对线上服务造成压力。
+## 11. 开源协议
+
+本项目采用 [Apache License 2.0](./LICENSE)。仓库内联的 `jd_roi/assets/echarts.min.js` 来自 Apache ECharts，按其原始 Apache-2.0 许可使用并保留版权声明；其他第三方声明见 [NOTICE](./NOTICE)。
+
+## 12. 免责声明
+
+本工具仅用于**自有店铺**的广告投放数据分析。请遵守京东开放平台及各站点服务条款，合理控制抓取频率，避免对线上服务造成压力。

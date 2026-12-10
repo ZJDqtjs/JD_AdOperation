@@ -105,7 +105,7 @@ function cardFilter(card){
     var tr=rows[i], ok=true;
     if(tier!=='all' && (tr.dataset.tier||'')!==tier) ok=false;
     if(ok && acct!=='all' && (tr.dataset.acct||'').split(',').indexOf(acct)<0) ok=false;
-    if(ok && q && !matchQuery(tr.textContent, q)) ok=false;
+    if(ok && q && !matchQuery(tr.textContent + ' ' + (tr.dataset.full || ''), q)) ok=false;
     tr.style.display=ok?'':'none';
     var pv=tr.closest('[data-pview]');
     if(!pv || pv.style.display!=='none'){

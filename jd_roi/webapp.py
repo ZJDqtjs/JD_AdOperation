@@ -16,7 +16,7 @@
 
 API：
     GET  /api/status            运行状态 / 登录状态 / 最近一次任务
-    GET  /api/cps/days          CPS 按天缓存（团长活动订单明细，完成日口径）
+    GET  /api/cps/days          CPS 按天缓存（京东联盟订单明细，完成日口径）
     GET  /api/cps/skus          区间 CPS 的按 SKU 明细（同上，拼按天缓存）
     GET  /api/coverage          按天数据覆盖情况
     GET  /api/analysis          区间分析 JSON
@@ -1008,12 +1008,13 @@ PAYCOMM_KINDS = {
         "api": "/api/paycomm",
         "title": "CPS 花费",
         "eyebrow": "花费一览 · CPS",
-        "metaline": ["京准通「数据看板 → 商品数据」口径",
-                     "按 SKU 逐个取「付款佣金金额」",
+        "metaline": ["京准通「数据看板 → 商品数据」的付款佣金口径",
+                     "联盟订单明细按完成日汇总（含团长活动、官方活动）",
                      "请求已限速（每个 SKU 间隔 0.8~1.6 秒）"],
         "switch": ("/paycomm/spend", "看京准通花费 →"),
-        "webKeys": ["payCommAmount", "payCommRate", "preCommAmount", "clicks", "uv",
-                    "orderCnt", "orderGmv", "fiOrderCnt", "orderUserCnt", "roi"],
+        "webKeys": ["payCommAmount", "fiOrderCnt", "orderUserCnt", "roi",
+                    "payCommRate", "preCommAmount", "clicks", "uv",
+                    "orderCnt", "orderGmv"],
         "kpis": [
             {"label": "SKU 数", "key": None, "type": "int"},
             {"label": "付款佣金合计", "key": "payCommAmount", "type": "money",
@@ -1055,6 +1056,12 @@ PAYCOMM_NOTES = {
     "cps": """
 <p><b>付款佣金金额</b> = 已结算/付款口径的佣金（接口 <code>payCommAmount</code>），与「数据看板 → 商品数据」页面一致；
 <b>预估佣金</b>是下单时预估、后续可能因退款变化。</p>
+<p>这里是<b>全部 CPS 渠道</b>的已完成订单（团长活动 + 官方活动 + 其他联盟推广），按<b>订单完成日</b>记账；
+「团长活动」页那儿的「预估费用」只算指定团长活动、按下单日预估，<b>两者不能互相替代</b>。</p>
+<p><b>付款佣金 / 完成订单量</b>来自联盟订单明细（完成日口径，一次抓一天，和「数据看板」付款佣金一致）；
+<b>点击 / 引入UV / 下单订单量 / 下单金额 / 预估佣金 / 比率</b>只能按 SKU 从「数据看板 → 商品数据」取，
+首次查一个区间会自动补齐这些列（每个 SKU 间隔 0.8~1.6 秒，100 个 SKU 约 2~5 分钟），
+补齐后整段落缓存，之后同一区间再查直接秒开。补齐前这些列显示「—」，不会用 0 冒充。</p>
 <p>区间内没有任何 CPS 成交的商品不会出现在列表里。抓取按 SKU 串行（每个 SKU 间隔 0.8~1.6 秒），
 100 个 SKU 约 2~3 分钟，全程占用浏览器登录态，期间不要同时扫码登录。</p>""",
     "spend": """
@@ -1078,12 +1085,25 @@ PAYCOMM_NOTES = {
 }
 
 PAYCOMM_CSS = """
+.wrap{max-width:1560px}
 .pcbar{height:8px;background:var(--hair);border-radius:9999px;overflow:hidden;margin-top:14px}
 .pcbar i{display:block;height:100%;width:0;background:var(--primary);transition:width .35s ease}
-#pcTable th{cursor:pointer;user-select:none;white-space:nowrap}
+#pcTable,#pfTable{border-collapse:separate;border-spacing:0}
+#pcTable th,#pfTable th{cursor:pointer;user-select:none;white-space:nowrap;padding:8px 9px;font-size:12.5px}
+#pcTable td,#pfTable td{padding:8px 9px;font-size:12.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .tblwrap.long{max-height:72vh;overflow:auto}
-.tblwrap.long thead th{position:sticky;top:0;background:var(--canvas);z-index:1}
-td.nm{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tblwrap.long thead th{position:sticky;top:0;background:var(--canvas);z-index:2}
+#pcTable .st1,#pfTable .st1{position:sticky;left:0;z-index:3;background:var(--canvas);
+  min-width:116px;width:116px;max-width:116px;box-sizing:border-box}
+#pcTable .st2,#pfTable .st2{position:sticky;left:116px;z-index:3;background:var(--canvas);
+  min-width:200px;max-width:240px;box-sizing:border-box;
+  border-right:1px solid var(--hair);box-shadow:4px 0 8px -4px rgba(0,0,0,.09)}
+#pcTable .st1.st-end,#pfTable .st1.st-end{min-width:140px;width:auto;max-width:220px;
+  border-right:1px solid var(--hair);box-shadow:4px 0 8px -4px rgba(0,0,0,.09)}
+#pcTable thead th.st1,#pcTable thead th.st2,
+#pfTable thead th.st1,#pfTable thead th.st2{z-index:5;background:var(--canvas)}
+#pcTable tbody tr:hover td,#pfTable tbody tr:hover td{background:#fbf8f3}
+td.nm{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 td.hot{font-weight:700;color:var(--ink)}
 .toolbar .fld{display:inline-flex;align-items:center;gap:6px;margin:0 10px 8px 0}
 .grid.g5{grid-template-columns:repeat(5,minmax(0,1fr))}
@@ -1211,10 +1231,10 @@ function aggregate(list){
 function head(){
   var cat = (DIM === 'cat');
   var h = cat
-    ? '<tr><th class="l noSort" data-key="category">品类</th>'
+    ? '<tr><th class="l noSort st1 st-end" data-key="category">品类</th>'
       + '<th class="n noSort" data-key="__n">SKU数</th>'
-    : '<tr><th class="l noSort" data-key="skuId">SKU</th>'
-      + '<th class="l noSort" data-key="itemName">商品名称</th>';
+    : '<tr><th class="l noSort st1" data-key="skuId">SKU</th>'
+      + '<th class="l noSort st2" data-key="itemName">商品名称</th>';
   cols().forEach(function(k){
     var mark = SORT.k===k ? (SORT.d<0?' ↓':' ↑') : '';
     h += '<th class="n noSort" data-key="' + k + '">' + esc(LBL[k]||k) + mark + '</th>';
@@ -1231,11 +1251,11 @@ function rowsHtml(list){
       return '<td class="n'+hot+'">'+fmt(r[k],TYP[k])+'</td>';
     }).join('');
     if(cat){
-      return '<tr><td class="l"><b>'+esc(r.category)+'</b></td>'
+      return '<tr><td class="l st1 st-end"><b>'+esc(r.category)+'</b></td>'
         + '<td class="n">'+r.__n+'</td>'+tds+'</tr>';
     }
-    return '<tr><td class="l"><b>'+esc(r.skuId)+'</b></td>'
-      + '<td class="l nm" title="'+esc(r.itemName)+'">'+esc(r.itemName || '—')+'</td>'+tds+'</tr>';
+    return '<tr><td class="l st1"><b>'+esc(r.skuId)+'</b></td>'
+      + '<td class="l nm st2" title="'+esc(r.itemName)+'">'+esc(r.itemName || '—')+'</td>'+tds+'</tr>';
   }).join('');
 }
 function kpisHtml(){
@@ -1725,13 +1745,21 @@ def _paycomm_start(runner, account, start, end, force: bool = False) -> dict:
         note = ("「全部账号」：有账号还没有该区间缓存，正在逐个补抓…" if not force
                 else "「全部账号」重新抓取中（会覆盖各账号该区间缓存）…")
         return runner.run_all_background(start, end, note=note)
+    thin_note = None
     try:
         if not force:
             # 1) 精确命中（账号+起+止完全一致）  2) 多段相邻缓存拼接（8月 + 9月 → 8/1~9/30）
             for lookup in (runner.use_cache, runner.use_stitched):
                 got = lookup(acc, start, end)
-                if got is not None:
-                    return got
+                if got is None:
+                    continue
+                # 只有「联盟订单明细」按天缓存：付款佣金对得上，但点击/UV/下单/预估是空的。
+                # 不能把这张半截表当成结果返回，继续走逐 SKU 的数据看板补全（抓完落整段缓存）。
+                if runner.mode == "cps" and got.get("metricsMissing"):
+                    thin_note = ("该区间只有联盟订单明细的按天缓存（不含点击/UV/下单/预估），"
+                                 "正在用「数据看板」逐 SKU 补全看板指标…")
+                    break
+                return got
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     busy = _paycomm_other_running(runner.mode)
@@ -1745,8 +1773,8 @@ def _paycomm_start(runner, account, start, end, force: bool = False) -> dict:
                 "error": f"正在执行数据抓取（{who}，{info.get('acquiredAt') or ''} 开始），"
                          f"浏览器登录态被占用，等它结束再查；这期间可以先看已有缓存"}
     try:
-        note = ("该区间没有完整缓存（现有缓存见下方列表），开始抓取…" if not force
-                else "重新抓取中（会覆盖该区间缓存）…")
+        note = thin_note or ("该区间没有完整缓存（现有缓存见下方列表），开始抓取…" if not force
+                             else "重新抓取中（会覆盖该区间缓存）…")
         return runner.run_background(acc, start, end, note=note)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
@@ -1850,7 +1878,7 @@ def api_paycomm_spend_cache_delete(account: str | None = None, start: str = "", 
 
 @app.get("/api/cps/days")
 def api_cps_days(start: str = "", end: str = "", account: str = ""):
-    """CPS 按天缓存（团长活动订单明细，完成日口径）——ERP「广告利润」直接读这份。
+    """CPS 按天缓存（京东联盟订单明细，完成日口径）——ERP「广告利润」直接读这份。
 
     与「花费一览 → CPS」的区间缓存不同：这里一次抓一天、按天落盘，任意区间/子区间
     都能拼，不用每换一个区间就整段重抓；夜间任务每天补前一天，所以始终是活的。
@@ -1869,7 +1897,7 @@ def api_cps_days(start: str = "", end: str = "", account: str = ""):
         keys = [account]
     accounts = [activity.cps_days_summary(k, s, e) for k in keys]
     return {"ok": True, "mode": "cps", "source": "activity_orders",
-            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "sourceLabel": "京东联盟 · 订单明细（完成日口径，全部 CPS 渠道）",
             "start": s, "end": e, "days": len(span),
             "today": settings.today().isoformat(),
             "accounts": accounts,
@@ -1878,7 +1906,7 @@ def api_cps_days(start: str = "", end: str = "", account: str = ""):
 
 @app.get("/api/cps/skus")
 def api_cps_skus(account: str = "", start: str = "", end: str = ""):
-    """区间 CPS 的按 SKU 明细（团长活动按天缓存拼出来，完成日口径）。
+    """区间 CPS 的按 SKU 明细（联盟订单明细按天缓存拼出来，完成日口径）。
 
     ERP 的「成交口径 · SKU」用它把 CPS 拆到 SKU。区间里缺任意一天就整段返回
     ok=False（不让调用方拿别的区间凑数），ERP 会把这段算作没有明细并提示。
@@ -1894,7 +1922,7 @@ def api_cps_skus(account: str = "", start: str = "", end: str = ""):
     if not data:
         return {"ok": False, "error": "该区间按天缓存不完整"}
     return {"ok": True, "mode": "cps", "source": "activity_orders",
-            "sourceLabel": "团长活动 · 订单明细（完成日口径）",
+            "sourceLabel": "京东联盟 · 订单明细（完成日口径，全部 CPS 渠道）",
             "account": key, "start": s, "end": e, "total": data.get("total"),
             "rows": [{"sku": str(r.get("skuId") or ""),
                       "name": r.get("itemName") or "",
@@ -2512,8 +2540,8 @@ def api_cashflow_export(start: str = "", end: str = ""):
 # ================================================================ 月度利润分析
 # 商智成交件数 × ERP 到手结算价 / 毛利每件，再扣 CPS 与京准通花费 → 净利。
 # 取数与计算在 jd_roi/profit.py，这里只做页面与接口。
-PROFIT_WEB_KEYS = ["qty", "frontPrice", "supply", "arrival", "grossPerOrder",
-                   "gross", "cpsCost", "jztCost", "net", "netRate"]
+PROFIT_WEB_KEYS = ["qty", "net", "netRate", "frontPrice", "supply",
+                   "arrival", "grossPerOrder", "gross", "cpsCost", "jztCost"]
 
 PROFIT_KPIS = [
     {"label": "SKU 数", "key": None, "type": "int"},
@@ -2577,8 +2605,8 @@ function aggregate(list){
 function head(){
   var cat = (DIM==='cat');
   var h = cat
-    ? '<tr><th class="l noSort" data-key="category">品类</th><th class="n noSort" data-key="__n">SKU数</th>'
-    : '<tr><th class="l noSort" data-key="skuId">SKU</th><th class="l noSort" data-key="itemName">商品名称</th>';
+    ? '<tr><th class="l noSort st1 st-end" data-key="category">品类</th><th class="n noSort" data-key="__n">SKU数</th>'
+    : '<tr><th class="l noSort st1" data-key="skuId">SKU</th><th class="l noSort st2" data-key="itemName">商品名称</th>';
   cols().forEach(function(k){
     var mark = SORT.k===k ? (SORT.d<0?' ↓':' ↑') : '';
     h += '<th class="n noSort" data-key="'+k+'">'+esc(LBL[k]||k)+mark+'</th>';
@@ -2594,10 +2622,10 @@ function rowsHtml(list){
       return '<td class="n'+hot+'">'+fmt(r[k],TYP[k])+'</td>';
     }).join('');
     if(cat){
-      return '<tr><td class="l"><b>'+esc(r.category)+'</b></td><td class="n">'+r.__n+'</td>'+tds+'</tr>';
+      return '<tr><td class="l st1 st-end"><b>'+esc(r.category)+'</b></td><td class="n">'+r.__n+'</td>'+tds+'</tr>';
     }
-    return '<tr><td class="l"><b>'+esc(r.skuId)+'</b></td>'
-      + '<td class="l nm" title="'+esc(accTip(r))+'">'+esc(r.itemName||'—')+'</td>'+tds+'</tr>';
+    return '<tr><td class="l st1"><b>'+esc(r.skuId)+'</b></td>'
+      + '<td class="l nm st2" title="'+esc(accTip(r))+'">'+esc(r.itemName||'—')+'</td>'+tds+'</tr>';
   }).join('');
 }
 function kpisHtml(){
@@ -2866,7 +2894,11 @@ function mbActualCard(a, estimate){
     + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保：尚未导入返利单</h2>'
     + '<div class="hint" style="margin:0">返利单次月下传。上面是<b>预警预估</b>；收到后到「毛保诊断」页导入返利单，'
     + '页面会自动重算实际补差并校准收入系数。</div></div>';
-  var t=a.total||{}, diff=(t.shortfall||0)-(estimate||0);
+  var t=a.total||{}, tw=a.totalWarehouse||{}, tn=a.totalNonWarehouse||{};
+  var diff=((tw.shortfall!=null?tw.shortfall:t.shortfall)||0)-(estimate||0);
+  var split=(tw.shortfall!=null)
+    ? '<span>入仓部分 <b>¥'+fmt(tw.shortfall,'money')+'</b></span>'
+      + '<span>非入仓部分 <b>¥'+fmt(tn.shortfall,'money')+'</b></span>' : '';
   return '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
     + '<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 '+esc(a.billNo||'')
     + ' <span class="tagline">'+esc(a.start||'')+' ~ '+esc(a.end||'')+'</span></h2>'
@@ -2875,8 +2907,8 @@ function mbActualCard(a, estimate){
     + '<span>成本 <b>¥'+fmt(t.cost,'money')+'</b></span>'
     + '<span>毛利 <b>¥'+fmt(t.profit,'money')+'</b></span>'
     + '<span>毛利率 <b>'+mbPct(t.margin)+'</b></span>'
-    + '<span>实际补差 <b style="color:var(--redink)">¥'+fmt(t.shortfall,'money')+'</b></span>'
-    + '<span>与预估差 <b>¥'+fmt(diff,'money')+'</b></span></div></div>';
+    + '<span>合计补差 <b style="color:var(--redink)">¥'+fmt(t.shortfall,'money')+'</b></span>'
+    + '<span>与入仓预估差 <b>¥'+fmt(diff,'money')+'</b></span>'+split+'</div></div>';
 }
 function maobao(){
   if(!ROWS.length){ msg('先查询出利润明细，再做毛保诊断','bad'); return; }
@@ -2898,8 +2930,9 @@ function maobao(){
           + '<div class="tm" style="margin:0">'
           + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
           + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
-          + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
-          + '<div class="hint" style="margin:8px 0 0">商智成交额多为券前/含补贴价，返利单收入是券后实付，'
+          + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span>'
+          + '<span>范围 <b>仅入仓品</b></span></div>'
+          + '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估；商智成交额多为券前/含补贴价，返利单收入是券后实付，'
           + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
         : '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
           + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
@@ -3120,17 +3153,26 @@ def _mb_bill_card(actual: dict, estimate: float) -> str:
                 '<div class="hint" style="margin:0">返利单次月才下传。下面金额是用商智 + ERP 成本做的'
                 '<b>预警预估</b>；收到返利单后点「导入返利单」，页面会自动重算实际补差并校准收入系数。</div></div>')
     t = actual.get("total") or {}
-    diff = float(t.get("shortfall") or 0) - float(estimate or 0)
+    tw = actual.get("totalWarehouse") or {}
+    tn = actual.get("totalNonWarehouse") or {}
+    diff = float((tw or t).get("shortfall") or 0) - float(estimate or 0)
     items = actual.get("items") or []
     top = "".join(
-        f'<tr><td class="l"><b>{_e(it.get("skuId"))}</b></td>'
+        f'<tr><td class="l">{"入仓" if it.get("channel") == "warehouse" else "非入仓"}</td>'
+        f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
         f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
         f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
         f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
         f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
         f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
         f'<td class="n">¥{_mb_num(it.get("shortfall"))}</td></tr>'
-        for it in items[:8])
+        for it in items[:10])
+    split = ""
+    if tw or tn:
+        split = ('<div class="tm" style="margin:8px 0 0">'
+                 f'<span>入仓部分 <b>¥{_mb_num(tw.get("shortfall"))}</b></span>'
+                 f'<span>非入仓部分 <b>¥{_mb_num(tn.get("shortfall"))}</b></span>'
+                 '<span class="tagline">天麻/芦笋等非入仓品单独列示，不混进入仓毛保</span></div>')
     return (
         '<div class="card" style="margin-top:14px;border-left:4px solid var(--redink)">'
         f'<h2 style="margin:0 0 8px;font-size:16px">实际毛保 · 返利单 {_e(actual.get("billNo"))}'
@@ -3140,10 +3182,11 @@ def _mb_bill_card(actual: dict, estimate: float) -> str:
         f'<span>成本 <b>¥{_mb_num(t.get("cost"))}</b></span>'
         f'<span>毛利 <b>¥{_mb_num(t.get("profit"))}</b></span>'
         f'<span>毛利率 <b>{_mb_num(t.get("margin"), "pct")}</b></span>'
-        f'<span>实际补差 <b style="color:var(--redink)">¥{_mb_num(t.get("shortfall"))}</b></span>'
-        f'<span>与预估差 <b>¥{_mb_num(diff)}</b></span></div>'
+        f'<span>合计补差 <b style="color:var(--redink)">¥{_mb_num(t.get("shortfall"))}</b></span>'
+        f'<span>与入仓预估差 <b>¥{_mb_num(diff)}</b></span></div>'
+        + split
         + ('<div class="tblwrap long" style="margin-top:12px"><table><thead><tr>'
-           '<th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
+           '<th class="l">渠道</th><th class="l">SKU</th><th class="l">商品名称</th><th class="n">件数</th>'
            '<th class="n">收入</th><th class="n">成本</th><th class="n">毛利率</th>'
            f'<th class="n">{_mb_num(t.get("threshold"), "pct")} 缺口</th></tr></thead><tbody>' + top
            + '</tbody></table></div>' if top else '')
@@ -3173,7 +3216,7 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         for it in (g.get("items") or []):
             rows.append(
                 '<tr>'
-                f'<td class="l">{"冷冻" if it.get("temp") == "frozen" else "常温"}</td>'
+                f'<td class="l">{"冷冻" if it.get("temp") == "frozen" else ("返利单" if it.get("temp") == "bill" else "常温")}</td>'
                 f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
                 f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
                 f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
@@ -3211,8 +3254,9 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         '<div class="tm" style="margin:0">'
         f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(estimate)}</b></span>'
         f'<span>收入系数 <b>{_mb_num(factor)}</b>（默认，逐 SKU 见表）</span>'
-        f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span></div>'
-        '<div class="hint" style="margin:8px 0 0">商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
+        f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span>'
+        '<span>范围 <b>仅入仓品</b></span></div>'
+        '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估；商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
         '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>')
     no_rule_card = (
         '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
@@ -3249,7 +3293,9 @@ def _maobao_diag(acc: str, start: str, end: str) -> dict | None:
     rules = maobao.rules_for(acc, data.get("accountLabel"))
     rate = float((rules or {}).get("normal") or 0.10)
     maobao.scan_docs_bills(account_key=acc, rate=rate,
-                           rows=data.get("rows") or [])
+                           rows=data.get("rows") or [],
+                           costs=(costs or {}).get("skus") or {})
+    maobao.ensure_calibration(acc, data.get("rows") or [], start, end)
     return maobao.diagnose(data.get("rows") or [], acc,
                            data.get("accountLabel"), costs, start, end)
 
@@ -3379,8 +3425,10 @@ async def maobao_import_bill(request: Request):
     rate = float((rules or {}).get("normal") or 0.10)
     cached = _profit.load_cached(acc, start, end) or {}
     try:
+        costs = settings.load_costs(start, end)
         out = maobao.import_bill(path, rows=cached.get("rows") or [],
-                                 account_key=acc, rate=rate)
+                                 account_key=acc, rate=rate,
+                                 costs=(costs or {}).get("skus") or {})
         s, e = out.get("start"), out.get("end")
         if s and e:
             start, end = s, e
@@ -4647,7 +4695,10 @@ def activity_page(request: Request):
             sku_title = "商品效果（该活动报名商品 · 区分账号与生效时间）"
         cp_title = "出单团长（团长整体，含其他活动/账号）"
         banner_note = ("订单 / GMV / 费用来自订单明细（按 cpActId 精确归集到本活动，GMV 取计佣成交额 cosPrice，与 CPS 数据看板同口径）；"
-                       "下方一行为该团长在所选区间的整体诊断数据（含其他活动）。")
+                       "下方一行为该团长在所选区间的整体诊断数据（含其他活动）。"
+                       "<br>注意：这里的「预估费用」是<b>团长活动的下单日预估</b>（佣金+团长服务费），"
+                       "不是 CPS 花费；CPS 花费（付款佣金、按完成日、含官方活动等全部渠道）见"
+                       " <a href=\"/paycomm\">花费一览 → CPS</a>。")
         if not use_orders:
             banner_note = ("当前区间没有订单明细缓存，先按系统记录的报名商品估算；"
                            "下方一行为该团长在所选区间的整体诊断数据（含其他活动）。")
@@ -4937,18 +4988,21 @@ def api_activity_effect(act: str = "", sku: str = "", start: str = "", end: str 
 # 数据只读本地按天入库的商智商品明细（jd_roi/pricewatch.py），不发任何请求。
 # 前台件单价 = 成交金额 ÷ 成交件数，所以「有成交才有价」：某天 0 件，这天就没有价。
 PRICE_CSS = """
-#pwTable td.l{text-align:left}
-/* 10 列要塞进一屏：单元格留白收窄一点，并禁止「↑ 0.22%」被折成两行 */
-#pwTable th,#pwTable td{padding:9px 8px}
+.wrap{max-width:1440px}
+#pwTable{width:100%}
+#pwTable td.l{text-align:left;max-width:268px}
+/* 11 列要塞进一屏：单元格留白收窄一点，并禁止「↑ 0.22%」被折成两行 */
+#pwTable th,#pwTable td{padding:8px 6px;font-size:12.5px}
+#pwTable th{white-space:nowrap}
 #pwTable td{white-space:nowrap}
 .qrow{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .tblwrap.long{max-height:74vh}
 /* 页头快捷链接：不让「→」被挤到下一行 */
 .pagehead .actions a.btn{white-space:nowrap}
-.pwsku{display:flex;align-items:center;gap:9px;min-width:0}
-.pwsku img,.pwsku .pwph{width:34px;height:34px;border-radius:6px;object-fit:cover;
-  background:var(--soft);flex:0 0 34px;display:block}
-.pwsku .nm{font-size:12.5px;line-height:1.35;color:var(--ink);max-width:300px;overflow:hidden;
+.pwsku{display:flex;align-items:center;gap:7px;min-width:0}
+.pwsku img,.pwsku .pwph{width:32px;height:32px;border-radius:6px;object-fit:cover;
+  background:var(--soft);flex:0 0 32px;display:block}
+.pwsku .nm{font-size:12.5px;line-height:1.35;color:var(--ink);max-width:190px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 .pwsku .id{font-size:11px;color:var(--muted2);font-family:var(--mono)}
 .pwcur{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
@@ -4985,7 +5039,7 @@ PRICE_CSS = """
 .pwcopy.ok{border-color:#2E9E5B;color:#2E9E5B;background:#eefaf2}
 .pwsub{font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5;
   white-space:nowrap}
-.pwspark{width:118px;height:26px;display:block;margin-left:auto}
+.pwspark{width:86px;height:26px;display:block;margin-left:auto}
 tr.pwrow{cursor:pointer}
 tr.pwrow:hover td{background:#fbf8f3}
 tr.pwrow.on td{background:var(--surface-card)}
@@ -5015,6 +5069,7 @@ var SORT = {k:'amt', d:-1};
 var COLS = [
   {k:'__item',  t:'商品',      l:1},
   {k:'priceLatest', t:'最新前台价'},
+  {k:'supplyGross', t:'采购价', hint:'OpenAPI 扣点前供货价（supplyGross）'},
   {k:'changeDodPct', t:'较上日',
    hint:'真的是紧邻的上一天：今天对比昨天同一时刻；中间有 0 成交的天就不给涨跌幅'},
   {k:'changePct', t:'较区间初'},
@@ -5046,7 +5101,9 @@ function skuLink(sid){
 /* 分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」），hover/复制仍保留完整标题 */
 var SN_BRANDS = ['京鲜生', '京地达', '沛沛佳'];
 var SN_PRODUCTS = [
-  '普罗旺斯西红柿', '紫罗兰车厘番茄', '车厘番茄', '紫拇指小玉米', '拇指小玉米', '拇指玉米',
+  '普罗旺斯西红柿', '紫罗兰车厘番茄', '红宝石沙瓤番茄', '车厘番茄', '草莓番茄',
+  '双色水果五彩椒', '双色五彩椒', '双色彩椒', '五彩椒', '荔浦芋头',
+  '紫拇指小玉米', '拇指小玉米', '拇指玉米',
   '花糯小玉米', '脱皮甜糯玉米粒', '水果甜玉米段', '水果玉米段', '水果玉米粒', '甜玉米粒', '水果玉米',
   '铁棍山药片', '牛奶小芋头', '黑紫土豆', '天山雪莲果', '哈斯牛油果', '磨皮去芯莲子',
   '黑牛肝菌片', '黑牛肝菌', '黑牛肝', '紫皮独头蒜', '独头蒜', '蒜独头蒜',
@@ -5059,6 +5116,8 @@ var SN_PRODUCTS = [
 var SN_ALIAS = {
   '普罗旺斯西红柿': '普罗旺斯番茄',
   '紫罗兰车厘番茄': '车厘番茄',
+  '红宝石沙瓤番茄': '红宝石番茄',
+  '双色水果五彩椒': '双色五彩椒',
   '脱皮甜糯玉米粒': '脱皮玉米粒',
   '水果甜玉米段': '甜玉米段',
   '磨皮去芯莲子': '去芯莲子',
@@ -5086,12 +5145,13 @@ function shortName(raw){
 
   var specs = [], singleSpecs = [];
   function grabSingle(_, v){
-    var val = String(v || '').replace(/\s+/g, '');
+    var val = String(v || '').replace(/\s+/g, '').replace(/克/g, 'g').replace(/起$/g, '+');
     if(val && singleSpecs.indexOf(val) < 0) singleSpecs.push(val);
     return ' ';
   }
-  var masked = rest.replace(/(?:单果径?|果径|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|cm|mm)\+?)/gi, grabSingle);
-  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g)\+?)/gi, grabSingle);
+  var masked = rest.replace(/(?:单果径?|果径|特大果|超大果|大果|中果|小果|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|克|cm|mm)[+起]?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g|克)[+起]?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*(?:g|克|cm|mm)[+起])/gi, grabSingle);
 
   var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*\/\s*[袋盒包])?)/i);
   if(mWt) specs.push(mWt[1].replace(/\s+/g, ''));
@@ -5275,13 +5335,14 @@ function rowHtml(r){
   var showPrice = pp !== null ? pp : r.priceLatest;
   return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)">'
     + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+img
-      + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(r.itemName||'—')+'</div>'
+      + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(shortName(r.itemName)||r.itemName||'—')+'</div>'
       + '<div class="id">'+skuLink(r.skuId)+'</div></div></div></td>'
     + '<td><span class="pwcur">'+money(showPrice)+'</span>'
       + (pp !== null ? ' '+badges(r.probeBadges, r.probeSeckill) : '')
       + '<div class="pwsub">'+esc(String(r.latestDay||'').slice(5))
       + (r.realtime ? ' <span class="pwrt">实时</span>' : '')
       + ' · '+cnt(r.priceDays)+'天有价</div></td>'
+    + '<td>'+money(r.supplyGross)+'</td>'
     + '<td>'+pctCell(r.changeDodPct, dodExtra)
       + '<div class="pwsub">'+esc(dodSub)+'</div></td>'
     + '<td>'+pctCell(r.changePct, chgExtra)+'</td>'
@@ -6444,8 +6505,6 @@ def price_page(request: Request):
       <button type="button" class="chip" onclick="PWQUICK('month')">本月</button>
       <button type="button" class="chip" onclick="PWQUICK('lastmonth')">上月</button>
     </span>
-    <button type="button" class="btn sec mini" style="margin-left:auto"
-            onclick="CMP.togglePanel()">竞品面板</button>
   </div>
   <div class="hint" id="pwMsg" style="min-height:20px">读取本地商智商品明细…</div>
   <div class="pwcover" id="pwCover"></div>
@@ -6481,7 +6540,9 @@ def price_page(request: Request):
 
 <div class="pwSplit">
 <div class="card" id="pwTableCard" style="margin-top:18px">
-  <h2>价格变化 <span class="tagline">点任意一行看逐日曲线</span></h2>
+  <h2>价格变化 <span class="tagline">点任意一行看逐日曲线</span>
+    <button type="button" class="btn sec mini" style="margin-left:auto"
+            onclick="CMP.togglePanel()">竞品面板</button></h2>
   <div class="toolbar">
     <input id="pwFilter" placeholder="筛选 SKU / 商品名…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.render()"
            style="min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line)">
@@ -6605,6 +6666,21 @@ def api_price(account: str | None = None, start: str = "", end: str = ""):
     except Exception as exc:  # noqa: BLE001
         data["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
+    # 补充 OpenAPI 采购价（supplyGross，扣点前供货价）
+    try:
+        cost_skus = (settings.load_costs(span[0], span[-1]) or {}).get("skus") or {}
+        for r in data.get("rows") or []:
+            c = cost_skus.get(str(r.get("skuId") or "")) or {}
+            sg = c.get("supplyGross")
+            if sg is not None and sg != "":
+                try:
+                    v = float(sg)
+                    if v > 0:
+                        r["supplyGross"] = round(v, 2)
+                except (TypeError, ValueError):
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 

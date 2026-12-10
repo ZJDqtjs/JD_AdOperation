@@ -271,12 +271,18 @@ tbody tr:hover{background:var(--soft)}
 .bars i.hi{background:var(--green)} .bars i.lo{background:var(--red)}
 
 /* ---------------------------------------------------------------- 商品单元 */
-.prod{display:flex;align-items:center;gap:10px;min-width:250px;text-align:left}
-.prod img{width:38px;height:38px;border-radius:var(--r-sm);object-fit:cover;background:var(--soft);flex:none;
+.prod{display:flex;align-items:center;gap:8px;min-width:168px;max-width:220px;text-align:left}
+.prod img{width:34px;height:34px;border-radius:var(--r-sm);object-fit:cover;background:var(--soft);flex:none;
   border:1px solid var(--hair)}
-.prod .nm{font-weight:600;font-size:12.5px;line-height:1.4;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.prod .sid{font-size:11px;color:var(--muted);font-family:var(--mono)}
+.prod > div{min-width:0;flex:1}
+.prod .nm{font-weight:600;font-size:12.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prod .sid,.sid{font-size:11px;color:var(--muted);font-family:var(--mono)}
+.skulink{color:var(--muted);text-decoration:none;border-bottom:1px dashed var(--hair);font-family:var(--mono)}
+.skulink:hover{color:var(--primary);border-bottom-color:var(--primary)}
+.plan-skus{display:inline-flex;flex-wrap:wrap;gap:4px;margin-left:6px;vertical-align:baseline}
+.plan-skus details{display:inline}
+.plan-skus summary{list-style:none;cursor:pointer;color:var(--primary);font-size:11px;display:inline}
+.plan-skus summary::-webkit-details-marker{display:none}
 
 /* ---------------------------------------------------------------- 图表 */
 .chart{width:100%;height:330px}

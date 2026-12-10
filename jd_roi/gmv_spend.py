@@ -117,10 +117,23 @@ def _load_swa_maps(accounts) -> dict:
 
 
 def _load_spu_maps(accounts) -> dict:
-    """账号 → SPU → 全部成员 SKU（spu_skus.json），用于全站智能 153 的 SPU 归集。"""
+    """账号 → SPU → **全部**成员 SKU（spu_skus.json，建计划选品池，不含已有计划的黑名单）。"""
     maps = {}
     paths = [("main", settings.DATA_DIR / "spu_skus.json")]
     paths += [(a["key"], settings.DATA_DIR / a["key"] / "spu_skus.json") for a in accounts]
+    for key, p in paths:
+        if p.exists():
+            got = _read_json(p).get("map") or {}
+            if got:
+                maps[key] = got
+    return maps
+
+
+def _load_plan_maps(accounts) -> dict:
+    """账号 → campaignId → 拉黑之后在投的 SKU（spu_plan_skus.json，抓花费时落盘）。"""
+    maps = {}
+    paths = [("main", settings.DATA_DIR / "spu_plan_skus.json")]
+    paths += [(a["key"], settings.DATA_DIR / a["key"] / "spu_plan_skus.json") for a in accounts]
     for key, p in paths:
         if p.exists():
             got = _read_json(p).get("map") or {}
@@ -160,9 +173,14 @@ def _spu_members(spu: str, spu_maps: dict, wh: dict) -> set[str]:
 
 
 def _split_spu_cost(spu: str, cost: float, spu_maps: dict, wh: dict,
-                    sz_day: dict[str, float]) -> dict[str, float]:
-    """全站智能 153 等 SPU 级花费 → SKU。同温层直接按成员平分；跨温层按当日成交占比。"""
-    members = _spu_members(spu, spu_maps, wh)
+                    sz_day: dict[str, float], plan_skus: list | None = None) -> dict[str, float]:
+    """全站智能 153 等 SPU 级花费 → SKU。同温层直接按成员平分；跨温层按当日成交占比。
+
+    plan_skus 是计划行的在投 SKU（已扣「设置SKU黑名单」），优先用它；拿不到才退回 SPU 全量。
+    """
+    members = {str(s) for s in (plan_skus or [])} & wh
+    if not members:
+        members = _spu_members(spu, spu_maps, wh)
     if not members or cost <= 0:
         return {}
     temps = {_temp(s, wh) for s in members}
@@ -182,7 +200,7 @@ def _cps_day(acc_key: str, day: str) -> dict:
 
 
 def _collect(a_start: str, a_end: str, accounts, wh: dict,
-             swa_maps: dict, spu_maps: dict) -> tuple[list[dict], dict]:
+             swa_maps: dict, spu_maps: dict, plan_maps: dict | None = None) -> tuple[list[dict], dict]:
     """一个区间的 SKU 明细。返回 (rows, extra)。"""
     accounts = list(accounts or [])
     sz = defaultdict(lambda: {"gmv": 0.0, "qty": 0.0, "name": ""})
@@ -222,7 +240,9 @@ def _collect(a_start: str, a_end: str, accounts, wh: dict,
                     continue
                 spu = str(r.get("spuId") or "")
                 cost = _f(r.get("cost"))
-                split = _split_spu_cost(spu, cost, spu_maps, wh, sz_day)
+                psk = ((plan_maps or {}).get(key) or {}).get(str(r.get("campaignId"))) or {}
+                split = _split_spu_cost(spu, cost, spu_maps, wh, sz_day,
+                                        plan_skus=psk.get("skus"))
                 if split:
                     for sid, v in split.items():
                         other[sid] += v
@@ -296,7 +316,7 @@ def _summary(rows: list[dict]) -> dict:
 
 
 def _daily_series(start: str, end: str, accounts, wh: dict,
-                  swa_maps: dict, spu_maps: dict) -> dict:
+                  swa_maps: dict, spu_maps: dict, plan_maps: dict | None = None) -> dict:
     """按天：常温/冷冻的商智成交额与总广告花费（跨账号，成交按 SKU 去重）。"""
     dates, gmv_n, gmv_f, spend_n, spend_f = [], [], [], [], []
     for day in _span(start, end):
@@ -328,7 +348,9 @@ def _daily_series(start: str, end: str, accounts, wh: dict,
                     continue
                 spu = str(r.get("spuId") or "")
                 cost = _f(r.get("cost"))
-                split = _split_spu_cost(spu, cost, spu_maps, wh, sz_day)
+                psk = ((plan_maps or {}).get(key) or {}).get(str(r.get("campaignId"))) or {}
+                split = _split_spu_cost(spu, cost, spu_maps, wh, sz_day,
+                                        plan_skus=psk.get("skus"))
                 if split:
                     for sid, v in split.items():
                         spend[_temp(sid, wh)] += v
@@ -367,16 +389,17 @@ def build(a_start: str, a_end: str, b_start: str, b_end: str, accounts: list) ->
         raise ValueError("ERP 成本表里没有可用的入仓品 SKU，请先检查成本接口/缓存。")
     swa_maps = _load_swa_maps(accounts)
     spu_maps = _load_spu_maps(accounts)
+    plan_maps = _load_plan_maps(accounts)
 
-    a_rows, a_extra = _collect(a_start, a_end, accounts, wh, swa_maps, spu_maps)
-    b_rows, b_extra = _collect(b_start, b_end, accounts, wh, swa_maps, spu_maps)
+    a_rows, a_extra = _collect(a_start, a_end, accounts, wh, swa_maps, spu_maps, plan_maps)
+    b_rows, b_extra = _collect(b_start, b_end, accounts, wh, swa_maps, spu_maps, plan_maps)
     a_tot = _summary(a_rows)
     b_tot = _summary(b_rows)
     days_a, days_b = _days(a_start, a_end), _days(b_start, b_end)
 
     start = min(a_start, b_start)
     end = max(a_end, b_end)
-    series = _daily_series(start, end, accounts, wh, swa_maps, spu_maps)
+    series = _daily_series(start, end, accounts, wh, swa_maps, spu_maps, plan_maps)
     series["bStart"] = b_start
 
     amap = {r["skuId"]: r for r in a_rows}

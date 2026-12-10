@@ -980,9 +980,10 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                     f.close()
                 sz = {}
 
-                # --- 全站智能推广（campaignType=153）是按 SPU 投的：SPU 下没拉黑的 SKU 都在投，
-                #     SPU 级的花费必须在这几个 SKU 之间平分（拉黑的不参与）。
-                #     接口一次能拿全部 SPU 的生效 SKU，映射与日期无关，落一份缓存给报表用。
+                # --- 全站智能推广（campaignType=153）是按 SPU 投的：SPU 下的 SKU 可以拉黑，
+                #     这里落的是 **SPU 全量成员**（forbidden/list 是建计划选品池，读不到已有计划的
+                #     黑名单，blackSkuNum 恒 0）。真正在投的 SKU 在花费页用
+                #     /dspad/smartmax/ad/list 的计划行 skuIdList 取，别拿这份当生效名单。
                 if "jzt_campaign" in kinds:
                     try:
                         from .paycomm import fetch_msa_spu_skus
@@ -1007,8 +1008,27 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                                                 for k, v in info.items()}},
                                        key)
                             split = sum(1 for v in info.values() if len(v.get("skus") or []) > 1)
-                            log(f"[{label}] 全站智能推广 SPU 生效 SKU：{len(info)}/{len(spus)} 个 SPU"
-                                f"（{split} 个要平分）")
+                            log(f"[{label}] 全站智能推广 SPU 全量成员：{len(info)}/{len(spus)} 个 SPU"
+                                f"（{split} 个含多个 SKU；是否在投见 spu_plan_skus）")
+                            # 计划级在投 SKU（已扣 SKU 黑名单）：利润页/SPU 归集按它分摊
+                            try:
+                                from .paycomm import MSA_SMART_PAGE, fetch_msa_plan_skus
+                                p_jzt.goto(MSA_SMART_PAGE, wait_until="domcontentloaded",
+                                           timeout=90000)
+                                p_jzt.wait_for_timeout(6000)
+                                plans = fetch_msa_plan_skus(p_jzt)
+                                if plans:
+                                    store.save("spu_plan_skus",
+                                               {"fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
+                                                "map": {str(cid): {"skus": v.get("skus") or [],
+                                                                   "spu": v.get("spu") or 0}
+                                                        for cid, v in plans.items()}},
+                                               key)
+                                    hit = sum(1 for v in plans.values() if len(v.get("skus") or []) > 1)
+                                    log(f"[{label}] 全站智能推广计划在投 SKU：{len(plans)} 个计划"
+                                        f"（{hit} 个多 SKU 分摊）")
+                            except Exception as exc:  # noqa: BLE001
+                                log(f"[{label}] 全站智能推广计划在投 SKU 失败：{exc}")
                     except Exception as exc:  # noqa: BLE001
                         acc_sum["errors"].append(f"spu_skus: {exc}")
                         log(f"[{label}] 全站智能推广 SPU 映射失败：{exc}")
