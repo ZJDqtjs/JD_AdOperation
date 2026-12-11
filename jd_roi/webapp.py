@@ -1102,6 +1102,10 @@ PAYCOMM_CSS = """
   border-right:1px solid var(--hair);box-shadow:4px 0 8px -4px rgba(0,0,0,.09)}
 #pcTable thead th.st1,#pcTable thead th.st2,
 #pfTable thead th.st1,#pfTable thead th.st2{z-index:5;background:var(--canvas)}
+#pfTable tfoot td{position:sticky;bottom:0;z-index:4;background:var(--soft);font-weight:700;
+  color:var(--ink);border-top:2px solid var(--hair)}
+#pfTable tfoot td.st1,#pfTable tfoot td.st2{z-index:6;background:var(--soft)}
+#pfTable tfoot tr.filtered td,#pfTable tfoot tr.filtered td.st1,#pfTable tfoot tr.filtered td.st2{background:#f7f1e6}
 #pcTable tbody tr:hover td,#pfTable tbody tr:hover td{background:#fbf8f3}
 td.nm{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 td.hot{font-weight:700;color:var(--ink)}
@@ -2578,6 +2582,57 @@ function msg(s,kind){ var el=$('pfMsg'); if(!el) return; el.textContent=s||'';
 function kpi(lbl,val,sub){ return '<div class="kpi"><div class="lbl">'+esc(lbl)+'</div><div class="val">'+val+'</div>'
   + (sub?'<div class="sub">'+esc(sub)+'</div>':'') + '</div>'; }
 function cols(){ return (DIM==='cat') ? WEB.filter(function(k){ return RATIO.indexOf(k)<0; }) : WEB; }
+var SN_BRANDS = ['京鲜生', '京地达', '沛沛佳'];
+function shortName(raw){
+  var s = String(raw == null ? '' : raw).trim();
+  if(!s) return '';
+  var brand = '', rest = s, i;
+  for(i = 0; i < SN_BRANDS.length; i++){
+    if(rest.indexOf(SN_BRANDS[i]) === 0){
+      brand = SN_BRANDS[i]; rest = rest.slice(brand.length); break;
+    }
+  }
+  rest = rest.replace(/^[\s·•]*(?:精选|甄选|惠选)[\s·•]*/, '');
+  var specs = [], singleSpecs = [];
+  function grabSingle(_, v){
+    var val = String(v || '').replace(/\s+/g, '').replace(/克/g, 'g').replace(/起$/g, '+');
+    if(val && singleSpecs.indexOf(val) < 0) singleSpecs.push(val);
+    return ' ';
+  }
+  var masked = rest.replace(/(?:单果径?|果径|特大果|超大果|大果|中果|小果|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|克|cm|mm)[+起]?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g|克)[+起]?)/gi, grabSingle);
+  masked = masked.replace(/(\d+(?:\.\d+)?\s*(?:g|克|cm|mm)[+起])/gi, grabSingle);
+  var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g|克)(?:\s*[*×x]\s*\d+\s*(?:礼盒|盒|袋|包|罐|瓶)|\s*\/\s*[袋盒包])?)/i);
+  if(mWt) specs.push(mWt[1].replace(/\s+/g, '').replace(/克/g, 'g'));
+  var mCnt = masked.match(/(\d+\s*[粒个包])(?:装)?/);
+  if(mCnt){
+    var cval = mCnt[1].replace(/\s+/g, '');
+    if((!mWt || /[粒个]$/.test(cval)) && specs.indexOf(cval) < 0) specs.push(cval);
+  }
+  for(i = 0; i < singleSpecs.length; i++){
+    if(specs.indexOf(singleSpecs[i]) < 0) specs.push(singleSpecs[i]);
+  }
+  if(!singleSpecs.length){
+    var mGrade = rest.match(/(特大果|超大果|大果|中果|小果|大片)/);
+    if(mGrade) specs.push(mGrade[1]);
+  }
+  // 品牌之后、首个规格之前的文本才是商品名称，规格之后均为关键词不参与品名提取
+  var headSrc = rest.replace(/^\s*1\/4\s*/, '');
+  var cutIdx = headSrc.search(/(?:净重|单果径?|果径|特大果|超大果|大果|中果|小果|加冰|\d+(?:\.\d+)?\s*(?:斤|kg|g|克|粒|个|包|cm|mm))/i);
+  var head = (cutIdx >= 0 ? headSrc.slice(0, cutIdx) : headSrc).trim();
+  if(/\s/.test(head)) head = head.split(/\s+/)[0];
+  head = head
+    .replace(/^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|山东|广西|东北|安徽|河南焦作|四川|福建|贵州)+/, '')
+    .replace(/^(?:当季|新鲜|晒干|精选|甄选|惠选|老味珍珠|老味|速冻|冷冻|野生|原味)+/, '');
+  if(head.charAt(0) === '鲜' && head.length >= 4) head = head.slice(1);
+  if(head.charAt(0) === '干' && head.length >= 4 && head.indexOf('干货') !== 0) head = head.slice(1);
+  head = head
+    .replace(/(?:精选干货|油炸半成品|干货|精选|装)+$/, '')
+    .replace(/^蒜(?=独头蒜)/, '')
+    .replace(/(?:长杆西兰苔|清甜脆嫩).*$/, '');
+  var prod = head.trim() || rest.trim().slice(0, 10);
+  return [brand, prod].concat(specs).filter(Boolean).join(' ');
+}
 function accTip(r){
   var L = INIT.labels || {};
   function j(a){ return (a||[]).map(function(k){ return L[k] || k; }).join('、'); }
@@ -2625,8 +2680,66 @@ function rowsHtml(list){
       return '<tr><td class="l st1 st-end"><b>'+esc(r.category)+'</b></td><td class="n">'+r.__n+'</td>'+tds+'</tr>';
     }
     return '<tr><td class="l st1"><b>'+esc(r.skuId)+'</b></td>'
-      + '<td class="l nm st2" title="'+esc(accTip(r))+'">'+esc(r.itemName||'—')+'</td>'+tds+'</tr>';
+      + '<td class="l nm st2" title="'+esc(accTip(r))+'">'+esc(shortName(r.itemName)||r.itemName||'—')+'</td>'+tds+'</tr>';
   }).join('');
+}
+function footHtml(list, filtered){
+  if(!list.length) return '';
+  var cat = (DIM==='cat');
+  var sum = {}, sumN = 0;
+  var netWithArr = 0, arrTotal = 0, arrQty = 0;
+  var frontAmt = 0, frontQty = 0, grossQty = 0;
+  cols().forEach(function(k){ sum[k] = 0; });
+  list.forEach(function(r){
+    if(cat) sumN += (num(r.__n) || 0);
+    var q = num(r.qty) || 0;
+    var arr = num(r.arrival) || 0;
+    var net = num(r.net);
+    var fp = num(r.frontPrice);
+    var gr = num(r.gross);
+    if(arr > 0){
+      arrTotal += arr;
+      arrQty += q;
+      if(net !== null) netWithArr += net;
+    }
+    if(fp !== null && q > 0){ frontAmt += fp * q; frontQty += q; }
+    if(gr !== null && q > 0){ grossQty += q; }
+    cols().forEach(function(k){
+      if(RATIO.indexOf(k) < 0){
+        var v = num(r[k]);
+        if(v !== null) sum[k] += v;
+      }
+    });
+  });
+  var tds = cols().map(function(k){
+    var hot = (k==='net') ? ' hot' : '';
+    if(k === 'netRate'){
+      var nr = arrTotal > 0 ? (netWithArr / arrTotal * 100) : null;
+      return '<td class="n" title="有结算价 SKU 净利合计 ÷ 到手金额合计">' + fmt(nr, 'num') + '</td>';
+    }
+    if(k === 'frontPrice'){
+      var avgFp = frontQty > 0 ? (frontAmt / frontQty) : null;
+      return '<td class="n" title="按成交件数加权均价">' + fmt(avgFp, 'money') + '</td>';
+    }
+    if(k === 'supply'){
+      var avgSp = arrQty > 0 ? (arrTotal / arrQty) : null;
+      return '<td class="n" title="到手金额合计 ÷ 有结算价件数">' + fmt(avgSp, 'money') + '</td>';
+    }
+    if(k === 'grossPerOrder'){
+      var avgGr = grossQty > 0 ? (sum.gross / grossQty) : null;
+      return '<td class="n" title="毛利合计 ÷ 成交件数">' + fmt(avgGr, 'money') + '</td>';
+    }
+    return '<td class="n'+hot+'">' + fmt(sum[k], TYP[k]) + '</td>';
+  }).join('');
+  var cls = filtered ? ' class="filtered"' : '';
+  var lbl = filtered ? '筛选合计' : '合计';
+  if(cat){
+    return '<tr'+cls+'><td class="l st1 st-end">'+lbl+'（'+list.length+' 个品类）</td>'
+      + '<td class="n">'+fmt(sumN,'int')+'</td>'+tds+'</tr>';
+  }
+  return '<tr'+cls+'><td class="l st1">'+lbl+'</td>'
+    + '<td class="l st2">'+(filtered ? ('匹配 '+list.length+' / '+ROWS.length+' 个 SKU') : ('共 '+list.length+' 个 SKU'))+'</td>'
+    + tds + '</tr>';
 }
 function kpisHtml(){
   var out = '';
@@ -2684,6 +2797,8 @@ function render(){
   });
   $('pfHead').innerHTML = head();
   $('pfBody').innerHTML = rowsHtml(list);
+  var pfFoot = $('pfFoot');
+  if(pfFoot) pfFoot.innerHTML = footHtml(list, !!kw);
   $('pfKpis').innerHTML = kpisHtml();
   $('pfKpis').style.display = '';
   $('pfCount').textContent = cat
@@ -3061,7 +3176,7 @@ def profit_page(request: Request):
     <span class="hint" id="pfCount"></span>
   </div>
   <div class="tblwrap long">
-    <table id="pfTable"><thead id="pfHead"></thead><tbody id="pfBody"></tbody></table>
+    <table id="pfTable"><thead id="pfHead"></thead><tbody id="pfBody"></tbody><tfoot id="pfFoot"></tfoot></table>
   </div>
 </div>
 
@@ -3080,6 +3195,9 @@ def profit_page(request: Request):
 
 <div class="note" style="margin-top:18px">
   <p><b>到手金额</b> = 商智成交件数 × ERP「到手结算价 supply」（京东结算给我们的每件金额，已扣点）。</p>
+  <p><b>前台价 ≠ 到手结算价</b>：前台价 = 商智成交额 ÷ 件数，是<b>消费者实付</b>（可能已扣平台券）；
+     到手结算价是<b>京东结算给我们的钱</b>（可能含平台补贴）。有平台补贴的商品，到手结算价会高于前台价，
+     这不是抓错数，利润本来就按到手结算价算。</p>
   <p><b>毛利</b> = 成交件数 × 「毛利/件」= 到手结算价 − 货款 − 运费 − 包材 − 人工（<b>未扣广告</b>），
      与「分析报表」里的同一列完全同口径。</p>
   <p><b>净利</b> = 毛利 − CPS 花费（付款佣金）− 京准通花费（快车：智能投放 / 关键词 / 全站智能推广 + 全站营销）。
@@ -5098,51 +5216,18 @@ function skuLink(sid){
        + ' onclick="event.stopPropagation()" title="在新标签打开京东商品页">'
        + esc(s) + '</a>';
 }
-/* 分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」），hover/复制仍保留完整标题 */
+/* 分词精简商品名：品牌名 + 商品 + 规格（品牌后、首个规格前为品名，规格后关键词忽略） */
 var SN_BRANDS = ['京鲜生', '京地达', '沛沛佳'];
-var SN_PRODUCTS = [
-  '普罗旺斯西红柿', '紫罗兰车厘番茄', '红宝石沙瓤番茄', '车厘番茄', '草莓番茄',
-  '双色水果五彩椒', '双色五彩椒', '双色彩椒', '五彩椒', '荔浦芋头',
-  '紫拇指小玉米', '拇指小玉米', '拇指玉米',
-  '花糯小玉米', '脱皮甜糯玉米粒', '水果甜玉米段', '水果玉米段', '水果玉米粒', '甜玉米粒', '水果玉米',
-  '铁棍山药片', '牛奶小芋头', '黑紫土豆', '天山雪莲果', '哈斯牛油果', '磨皮去芯莲子',
-  '黑牛肝菌片', '黑牛肝菌', '黑牛肝', '紫皮独头蒜', '独头蒜', '蒜独头蒜',
-  '冻干黑花生', '七彩冻干花生', '干七彩花生', '黑花生粒', '晒干黑花生', '黑花生', '七彩花生',
-  '文玩小南瓜', '水果西芹', '包浆豆腐', '五指毛桃', '速冻毛豆粒', '速冻甜青豆粒', '蔬菜礼包',
-  '毛豆粒', '甜青豆粒', '什锦蔬菜', '冷冻细薯条', '细薯条', '椴木小银耳', '小银耳',
-  '松茸干片', '鹿茸菇', '羊肚菌', '虫草花', '鸡油菌', '金耳菌', '黑木耳', '鲜百合',
-  '娃娃菜', '佛手柑', '冰糖橙', '西兰苔', '彩椒', '天麻', '党参', '茯苓', '黄芪', '香菇', '葫芦'
-];
-var SN_ALIAS = {
-  '普罗旺斯西红柿': '普罗旺斯番茄',
-  '紫罗兰车厘番茄': '车厘番茄',
-  '红宝石沙瓤番茄': '红宝石番茄',
-  '双色水果五彩椒': '双色五彩椒',
-  '脱皮甜糯玉米粒': '脱皮玉米粒',
-  '水果甜玉米段': '甜玉米段',
-  '磨皮去芯莲子': '去芯莲子',
-  '蒜独头蒜': '独头蒜',
-  '晒干黑花生': '黑花生',
-  '干七彩花生': '七彩花生',
-  '速冻毛豆粒': '毛豆粒',
-  '速冻甜青豆粒': '甜青豆粒',
-  '冷冻细薯条': '细薯条',
-  '椴木小银耳': '小银耳',
-  '黑牛肝': '黑牛肝菌'
-};
 function shortName(raw){
   var s = String(raw == null ? '' : raw).trim();
   if(!s) return '';
   var brand = '', rest = s, i;
   for(i = 0; i < SN_BRANDS.length; i++){
     if(rest.indexOf(SN_BRANDS[i]) === 0){
-      brand = SN_BRANDS[i];
-      rest = rest.slice(brand.length);
-      break;
+      brand = SN_BRANDS[i]; rest = rest.slice(brand.length); break;
     }
   }
   rest = rest.replace(/^[\s·•]*(?:精选|甄选|惠选)[\s·•]*/, '');
-
   var specs = [], singleSpecs = [];
   function grabSingle(_, v){
     var val = String(v || '').replace(/\s+/g, '').replace(/克/g, 'g').replace(/起$/g, '+');
@@ -5152,10 +5237,8 @@ function shortName(raw){
   var masked = rest.replace(/(?:单果径?|果径|特大果|超大果|大果|中果|小果|果)\s*(\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*(?:g|kg|克|cm|mm)[+起]?)/gi, grabSingle);
   masked = masked.replace(/(\d+(?:\.\d+)?\s*[-~]\s*\d+(?:\.\d+)?\s*(?:cm|mm|g|克)[+起]?)/gi, grabSingle);
   masked = masked.replace(/(\d+(?:\.\d+)?\s*(?:g|克|cm|mm)[+起])/gi, grabSingle);
-
-  var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*\/\s*[袋盒包])?)/i);
-  if(mWt) specs.push(mWt[1].replace(/\s+/g, ''));
-
+  var mWt = masked.match(/(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g|克)(?:\s*[*×x]\s*\d+\s*(?:礼盒|盒|袋|包|罐|瓶)|\s*\/\s*[袋盒包])?)/i);
+  if(mWt) specs.push(mWt[1].replace(/\s+/g, '').replace(/克/g, 'g'));
   var mCnt = masked.match(/(\d+\s*[粒个包])(?:装)?/);
   if(mCnt){
     var cval = mCnt[1].replace(/\s+/g, '');
@@ -5168,22 +5251,20 @@ function shortName(raw){
     var mGrade = rest.match(/(特大果|超大果|大果|中果|小果|大片)/);
     if(mGrade) specs.push(mGrade[1]);
   }
-
-  var bestIdx = 1e9, bestLen = 0, prod = '';
-  for(i = 0; i < SN_PRODUCTS.length; i++){
-    var p = SN_PRODUCTS[i], idx = rest.indexOf(p);
-    if(idx >= 0 && (idx < bestIdx || (idx === bestIdx && p.length > bestLen))){
-      bestIdx = idx; bestLen = p.length;
-      prod = SN_ALIAS[p] || p;
-    }
-  }
-  if(!prod){
-    var tmp = rest.trim()
-      .replace(/^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|安徽|河南焦作|四川|山东|福建|广西|贵州)+/, '')
-      .replace(/^(?:当季|新鲜|鲜|干货|1\/4|原味|精选|甄选|惠选)+/, '');
-    tmp = tmp.split(/(?:净重|\d+(?:\.\d+)?\s*(?:斤|kg|g|个|粒|包)|\s+)/)[0].trim();
-    prod = (tmp || rest).slice(0, 8);
-  }
+  var headSrc = rest.replace(/^\s*1\/4\s*/, '');
+  var cutIdx = headSrc.search(/(?:净重|单果径?|果径|特大果|超大果|大果|中果|小果|加冰|\d+(?:\.\d+)?\s*(?:斤|kg|g|克|粒|个|包|cm|mm))/i);
+  var head = (cutIdx >= 0 ? headSrc.slice(0, cutIdx) : headSrc).trim();
+  if(/\s/.test(head)) head = head.split(/\s+/)[0];
+  head = head
+    .replace(/^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|山东|广西|东北|安徽|河南焦作|四川|福建|贵州)+/, '')
+    .replace(/^(?:当季|新鲜|晒干|精选|甄选|惠选|老味珍珠|老味|速冻|冷冻|野生|原味)+/, '');
+  if(head.charAt(0) === '鲜' && head.length >= 4) head = head.slice(1);
+  if(head.charAt(0) === '干' && head.length >= 4 && head.indexOf('干货') !== 0) head = head.slice(1);
+  head = head
+    .replace(/(?:精选干货|油炸半成品|干货|精选|装)+$/, '')
+    .replace(/^蒜(?=独头蒜)/, '')
+    .replace(/(?:长杆西兰苔|清甜脆嫩).*$/, '');
+  var prod = head.trim() || rest.trim().slice(0, 10);
   return [brand, prod].concat(specs).filter(Boolean).join(' ');
 }
 /* 行首 @ 复制按钮：一键复制链接 / 商品名 / 前台价 / 拥服（取最近一次团长活动，无则 12+3） */
@@ -9986,6 +10067,26 @@ def _pop_orders_nightly() -> None:
         _log_progress(f"POP 店订单抓取失败：{type(exc).__name__}: {exc}")
 
 
+def _pop_orders_cutoff() -> None:
+    """POP 店订单：每天 15:59 截单前自动拉取昨天与今天（最近 2 天），不受 10 小时防重限制。"""
+    if not settings.POP_ORDER_ENABLED or not settings.order_accounts():
+        return
+    if pop_orders.status().get("running"):
+        _log_progress("POP 店订单 15:59 定时拉取：已有抓取在运行，本次跳过")
+        return
+    try:
+        end = ds.today()
+        start = end - dt.timedelta(days=1)
+        days = ds.day_span(start.isoformat(), end.isoformat())
+        res = pop_orders.start(days, log=_log_progress)
+        _log_progress(
+            f"POP 店订单定时拉取（{settings.POP_ORDER_CUTOFF_HOUR:02d}:{settings.POP_ORDER_CUTOFF_MINUTE:02d}）："
+            f"{'开始抓取 ' + ' / '.join(days) if res.get('ok') else res.get('error')}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log_progress(f"POP 店订单定时拉取失败：{type(exc).__name__}: {exc}")
+
+
 def _spawn_pop_orders(delay: int = 0) -> None:
     """起一个后台线程抓 POP 订单；10 小时内只安排一次，避免调度/重启重复触发。"""
     if not settings.POP_ORDER_ENABLED or not settings.order_accounts():
@@ -10184,6 +10285,14 @@ def _startup():
                                         timezone=settings.TZ),
                             id="activity-perf", replace_existing=True,
                             max_instances=1, coalesce=True, misfire_grace_time=3600)
+            if settings.POP_ORDER_ENABLED and settings.order_accounts():
+                from apscheduler.triggers.cron import CronTrigger
+                sch.add_job(_pop_orders_cutoff,
+                            CronTrigger(hour=settings.POP_ORDER_CUTOFF_HOUR,
+                                        minute=settings.POP_ORDER_CUTOFF_MINUTE,
+                                        timezone=settings.TZ),
+                            id="pop-orders-cutoff", replace_existing=True,
+                            max_instances=1, coalesce=True, misfire_grace_time=600)
             sch.start()
             app.state.scheduler = sch
             _t, _off = _schedule_target()
@@ -10194,6 +10303,10 @@ def _startup():
                 print(f"[webapp] 团长诊断补抓已启动：每天 "
                       f"{settings.ACTIVITY_PERF_HOUR:02d}:{settings.ACTIVITY_PERF_MINUTE:02d} "
                       f"补最近 2 天", flush=True)
+            if settings.POP_ORDER_ENABLED and settings.order_accounts():
+                print(f"[webapp] POP 店订单定时拉取已启动：每天 "
+                      f"{settings.POP_ORDER_CUTOFF_HOUR:02d}:{settings.POP_ORDER_CUTOFF_MINUTE:02d} "
+                      f"自动拉取昨天与今天（{settings.TZ}）", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[webapp] 调度启动失败：{exc}", flush=True)
         if settings.SZ_RETRY_ENABLED:

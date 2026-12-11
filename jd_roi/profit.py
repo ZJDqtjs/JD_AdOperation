@@ -373,8 +373,8 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
         info = "、".join(f"{g['skuId']}（{g['used']} 元，接口给 {g['rejected']}）"
                          for g in guard[:6])
         data["notes"].append(
-            f"{len(guard)} 个 SKU 的 ERP 单件货款成本比上一版暴涨 3 倍以上且高于到手结算价，"
-            f"已沿用上一版数值：{info}。请让供货方核对最近几天的成本记录。")
+            f"{len(guard)} 个 SKU 的 ERP 单件成本异常（暴涨 3 倍以上或骤降一半），"
+            f"已沿用最近一版正常成本：{info}。请让供货方核对最近几天的成本记录。")
     return changed
 
 
@@ -1345,8 +1345,8 @@ class ProfitRunner:
             if guard:
                 info = "、".join(f"{g['skuId']}（{g['used']} 元，接口给 {g['rejected']}）"
                                  for g in guard[:6])
-                notes.append(f"{len(guard)} 个 SKU 的 ERP 单件货款成本比上一版暴涨 3 倍以上"
-                             f"且高于到手结算价，已沿用上一版数值，避免算出假亏损：{info}。"
+                notes.append(f"{len(guard)} 个 SKU 的 ERP 单件成本异常（暴涨 3 倍以上或骤降一半），"
+                             f"已沿用最近一版正常成本，避免算出假毛利/假亏损：{info}。"
                              f"请让供货方核对最近几天的成本记录。")
             if not (costs or {}).get("skus"):
                 notes.append("ERP 成本接口没有返回任何 SKU（可能 Token 失效或区间无数据），"

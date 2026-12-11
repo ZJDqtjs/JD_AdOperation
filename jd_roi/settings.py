@@ -203,6 +203,8 @@ SZ_RT_INTERVAL = _env_int("JD_SZ_RT_INTERVAL", 1800)            # 秒（默认 3
 POP_ORDER_ENABLED = _env_bool("JD_POP_ORDER", True)
 POP_ORDER_REFRESH_DAYS = _env_int("JD_POP_ORDER_REFRESH_DAYS", 7)     # 每晚回刷最近 N 天
 POP_ORDER_BACKFILL_DAYS = _env_int("JD_POP_ORDER_BACKFILL_DAYS", 30)  # 首次补多少天
+POP_ORDER_CUTOFF_HOUR = _env_int("JD_POP_ORDER_CUTOFF_HOUR", 15)      # 每天截单前自动拉取（小时）
+POP_ORDER_CUTOFF_MINUTE = _env_int("JD_POP_ORDER_CUTOFF_MINUTE", 59)  # 每天截单前自动拉取（分钟）
 
 # ---------------- CPS 按天缓存 ----------------
 # 京准通「订单明细」按**完成日**查询，逐单 totalCosFee（佣金+团长服务费+平台服务费）
@@ -573,6 +575,135 @@ def costs_cached(date_from: str = "", date_to: str = "") -> dict | None:
     return data if data.get("skus") else None
 
 
+def _costs_find_overlap(date_from: str, date_to: str) -> dict:
+    """找一份「日期区间有重叠、且按区间拉过」的成本表，避免借用 default/无关区间。
+
+    优先级：完全覆盖 > 重叠天数最多 > 结束日最接近。只收 _unranged != True 的表
+    （默认窗口那份是全量历史均价，拿它算某天的到手结算价会虚高）。
+    """
+    if not (date_from and date_to):
+        return {}
+    import datetime as dt
+    try:
+        q0 = dt.date.fromisoformat(date_from)
+        q1 = dt.date.fromisoformat(date_to)
+    except ValueError:
+        return {}
+    if q1 < q0:
+        q0, q1 = q1, q0
+    best, best_score = {}, None
+    for p in COSTS_CACHE_DIR.glob("costs_*.json"):
+        if p.name == "costs_default.json":
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(d, dict) or not d.get("skus") or d.get("_unranged"):
+            continue
+        q = d.get("_query") or {}
+        try:
+            r0 = dt.date.fromisoformat(q.get("date_from") or "")
+            r1 = dt.date.fromisoformat(q.get("date_to") or "")
+        except ValueError:
+            continue
+        lo, hi = max(q0, r0), min(q1, r1)
+        if hi < lo:
+            continue
+        overlap = (hi - lo).days + 1
+        covers = 1 if (r0 <= q0 and r1 >= q1) else 0
+        score = (covers, overlap, -abs((r1 - q1).days))
+        if best_score is None or score > best_score:
+            best, best_score = d, score
+    return best
+
+
+_COSTS_REF_CACHE: dict = {"at": 0.0, "data": {}}
+
+
+def _costs_ref_rows() -> dict:
+    """每个 SKU 的「最近一版正常成本行」：取按区间拉过的快照里，总成本不低于中位数一半的最新一条。
+
+    不能拿 costs_cache.json 当参照：它可能就是刚拉坏的那份（12-10 的葫芦货款只有 2.6）。
+    """
+    now = time.time()
+    if _COSTS_REF_CACHE["data"] and now - _COSTS_REF_CACHE["at"] < 3600:
+        return _COSTS_REF_CACHE["data"]
+    keys = ("_goodsCost", "shipping", "package", "labor", "fixed")
+    samples: dict = {}
+    for p in COSTS_CACHE_DIR.glob("costs_*.json"):
+        if p.name == "costs_default.json":
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(d, dict) or not d.get("skus") or d.get("_unranged"):
+            continue
+        q = d.get("_query") or {}
+        for sid, rec in d["skus"].items():
+            try:
+                total = sum(float(rec.get(k) or 0) for k in keys)
+            except (TypeError, ValueError):
+                continue
+            if total <= 0:
+                continue
+            stamp = str(rec.get("_lastDate") or q.get("date_to")
+                        or rec.get("_fetched_at") or "")
+            samples.setdefault(sid, []).append((stamp, total, rec))
+    out: dict = {}
+    for sid, rows in samples.items():
+        totals = sorted(t for _s, t, _r in rows)
+        med = totals[len(totals) // 2]
+        good = [(s, r) for s, t, r in rows if t >= med * 0.5]
+        if not good:
+            continue
+        _s, r = max(good, key=lambda x: x[0])
+        out[sid] = {k: r.get(k) for k in keys + ("supply", "supplyGross", "platformRate")
+                    if isinstance(r.get(k), (int, float))}
+    _COSTS_REF_CACHE.update({"at": now, "data": out})
+    return out
+
+
+def _guard_costs_drop(data: dict, ref: dict) -> dict:
+    """拦掉「单件成本骤降」的成本行：用该 SKU 最近一版正常成本兜底。
+
+    只防骤降（新总成本 < 参照的 50%）：供货方某几天的脏记录会把区间均价拉低，
+    例如葫芦 11-05~11-11 货款从 6.5 掉到 0.3~2.6，月毛利因此虚高。
+    """
+    skus = data.get("skus") or {}
+    ref_skus = _costs_ref_rows() or ((ref or {}).get("skus") or {})
+    if not skus or not ref_skus:
+        return data
+    keys = ("_goodsCost", "shipping", "package", "labor", "fixed")
+    warn: list = []
+    for sid, rec in list(skus.items()):
+        r = ref_skus.get(sid) or {}
+        try:
+            new_total = sum(float(rec.get(k) or 0) for k in keys)
+            ref_total = sum(float(r.get(k) or 0) for k in keys)
+        except (TypeError, ValueError):
+            continue
+        if new_total <= 0 or ref_total <= 0 or new_total >= ref_total * 0.5:
+            continue
+        for k in keys:
+            v = r.get(k)
+            if isinstance(v, (int, float)) and v >= 0:
+                rec[k] = round(float(v), 4)
+        # 成本行不可信时，同一行的 supply 也可能是跨期均价：只降不升，避免把收入换高
+        cur_sup = rec.get("supply")
+        ref_sup = r.get("supply")
+        if (isinstance(cur_sup, (int, float)) and isinstance(ref_sup, (int, float))
+                and cur_sup > 0 and ref_sup > 0):
+            rec["supply"] = min(float(cur_sup), float(ref_sup))
+        warn.append({"skuId": sid, "name": rec.get("_name") or "",
+                     "used": round(ref_total, 2), "rejected": round(new_total, 2),
+                     "kind": "drop"})
+    if warn:
+        data.setdefault("_guard", []).extend(warn)
+    return data
+
+
 def _costs_cache_write(data: dict, date_from: str = "", date_to: str = "") -> None:
     """区间文件 + 「最近一次」两份都写（后者给状态页和成本护栏对比用）。"""
     targets = [COSTS_CACHE_FILE]
@@ -744,8 +875,12 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
         own_age = time_ago(own.get("_fetched_at"))
         latest = _costs_cache_read()                     # 最近一次拉到的（可能是别的区间）
         latest_has = bool(latest.get("skus"))
+        # 本区间没拉过时，优先借「日期有重叠、且按区间拉过」的表，
+        # 不能直接借 default 全量历史均价：那会把到手结算价算高（12-07 实测 21.6 vs 19.0）。
+        overlap = _costs_find_overlap(date_from, date_to)
+        overlap_has = bool(overlap.get("skus"))
         failed = None
-        if force or not (own_has or latest_has):
+        if force or not (own_has or overlap_has or latest_has):
             # 用户显式要求刷新，或本地一份都没有：只能同步等接口
             try:
                 t0 = time.time()
@@ -758,7 +893,7 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                                           f"{fq.get('date_to') or '默认窗口'}｜"
                                           f"updatedAt {fresh.get('updatedAt', '—')}"
                                           f"｜耗时 {time.time() - t0:.1f}s"}
-                return fresh
+                return _guard_costs_drop(fresh, latest)
             except Exception as e:  # noqa: BLE001  断网/Token 失效/5xx 都走缓存，不阻断报表
                 print(f"[成本表] 接口拉取失败，改用本地缓存/costs.json：{type(e).__name__}: {e}")
                 failed = e
@@ -775,7 +910,17 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                                 "detail": f"{rng} 的成本表已 {int(own_age / 3600)} 小时，"
                                           f"先用旧值出报表，已在后台按本区间刷新"}
                 _costs_refresh_async(date_from, date_to)
-            return own
+            return _guard_costs_drop(own, latest)
+        if overlap_has:
+            oq = overlap.get("_query") or {}
+            o_age = time_ago(overlap.get("_fetched_at"))
+            COSTS_SOURCE = {"kind": "本地缓存（借用区间）",
+                            "detail": f"{rng} 的成本表本地还没拉过，先用 "
+                                      f"{oq.get('date_from')} ~ {oq.get('date_to')} "
+                                      f"的区间均价（{int(o_age / 60)} 分钟前）立即出报表，"
+                                      f"已在后台按 {rng} 拉取，拉完再查即以本区间为准"}
+            _costs_refresh_async(date_from, date_to)
+            return _guard_costs_drop(overlap, latest)
         if latest_has:
             # 本区间还没拉过：先借最近一版立即出报表（不白屏），并在后台补本区间的表。
             # 「借」必须写在明面上，报表与成本面板都能看到这个口径差。

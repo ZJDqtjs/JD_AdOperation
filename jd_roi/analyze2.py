@@ -866,8 +866,8 @@ def sku_rows(accts, model, costs=None):
             warn = []
             if _f(cost.get("supply")) >= _f(cost.get("aov")) > 0:
                 cost["supplyOverPrice"] = True
-                warn.append(f"到手结算价 ¥{_f(cost.get('supply'))} ≥ 前台件单价 ¥{_f(cost.get('aov'))}，"
-                            f"成本或售价口径待确认（是否为促销价/跨期）")
+                warn.append(f"到手结算价 ¥{_f(cost.get('supply'))} ≥ 前台件单价 ¥{_f(cost.get('aov'))}："
+                            f"若有平台补贴属正常（利润按到手结算价算），否则成本/售价口径待确认")
             # 入仓品的 _qty 是「全部记录」汇总（接口不吃 date_from/date_to），
             # 跟本区间的商智件数没有可比性，只对出库口径做这个体检
             if ratio >= 1.3 and _f(cost.get("unitFactor")) <= 1 and cost.get("erpSource") == "sale":
