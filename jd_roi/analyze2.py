@@ -687,6 +687,7 @@ def sku_rows(accts, model, costs=None):
     units = settings.costs_unit_map()
     spumap = spu_sku_maps(accts)
     planmap = plan_sku_maps(accts)
+    unresolved: set = set()   # 拿不到计划级/SPU 成员、只能按 SPU 记账的 SPU
     kwCost = {wk: defaultdict(float) for wk in WKEYS}   # 已归因的关键词花费（按 SKU）
     aggAd = {wk: defaultdict(lambda: {"cost": 0.0, "amt": 0.0, "ord": 0, "imp": 0,
                                       "clk": 0, "cart": 0, "byAcct": {}, "plans": set()})
@@ -720,7 +721,17 @@ def sku_rows(accts, model, costs=None):
             # 全站智能推广（campaignType=153）是按 **SPU** 投的：计划行上的 spuId 不是 skuId。
             # 以前直接把它当 skuId 记账，等于把整个 SPU 的钱都算到「id 恰好等于 spuId」的那一个
             # SKU 上（葫芦 SPU 只算了中果）。现在优先按**计划行在投 SKU**（已扣黑名单），
-            # 拿不到计划级名单时才退回 SPU 全量成员平分（尾差给最后一个）。
+            # 拿不到计划级名单才退回 SPU 全量成员；两者都拿不到时**不再冒充 SKU**，
+            # 而是记成 `spu:<id>` 的 SPU 级行并打标，页面会标注「按 SPU 记账」。
+            # 花费没有 SKU 级依据 → 平分；成交/订单按各 SKU 商智成交占比拆（同为 SPU 口径）。
+            sz_amt = {}
+            sz_ord = {}
+            for s in w.get("sz") or []:
+                if s.get("__summary__"):
+                    continue
+                sid0 = str(s.get("skuId") or "")
+                sz_amt[sid0] = _f(s.get("amt"))
+                sz_ord[sid0] = _i(s.get("orders"))
             for r in (w["jzt"] or {}).get("rows", []):
                 if _i(r.get("campaignType")) != 153:
                     continue
@@ -729,16 +740,31 @@ def sku_rows(accts, model, costs=None):
                     continue
                 psk = ((planmap.get(k) or {}).get(str(r.get("campaignId"))) or {}).get("skus") or []
                 info = (spumap.get(k) or {}).get(spu) or {}
-                skus = [str(x) for x in (psk or info.get("skus") or [])] or [spu]
+                skus = [str(x) for x in (psk or info.get("skus") or [])]
+                spu_level = not skus
+                if spu_level:
+                    skus = [f"spu:{spu}"]
+                    unresolved.add(spu)
                 c, am, o = _f(r.get("cost")), _f(r.get("totalOrderSum")), _i(r.get("totalOrderCnt"))
                 imp, clk, cart = (_i(r.get("impressions")), _i(r.get("clicks")),
                                   _i(r.get("totalCartCnt")))
                 n = len(skus)
+                tot_amt = 0.0 if spu_level else sum(sz_amt.get(x, 0.0) for x in skus)
+                tot_ord = 0 if spu_level else sum(sz_ord.get(x, 0) for x in skus)
+                acc_c = acc_a = acc_o = 0.0
                 for i, sid in enumerate(skus):
                     last = (i == n - 1)
-                    cc = round(c - round(c / n, 2) * (n - 1), 2) if last else round(c / n, 2)
-                    aa = round(am - round(am / n, 2) * (n - 1), 2) if last else round(am / n, 2)
-                    oo = o - int(o / n) * (n - 1) if last else int(o / n)
+                    cc = round(c - acc_c, 2) if last else round(c / n, 2)
+                    if tot_amt > 0:
+                        aa = (round(am - acc_a, 2) if last
+                              else round(am * sz_amt.get(sid, 0.0) / tot_amt, 2))
+                    else:
+                        aa = round(am - acc_a, 2) if last else round(am / n, 2)
+                    if tot_ord > 0:
+                        oo = (int(o - acc_o) if last
+                              else int(o * sz_ord.get(sid, 0) / tot_ord))
+                    else:
+                        oo = int(o - acc_o) if last else int(o / n)
                     t = aggAd[wk][sid]
                     t["cost"] += cc
                     t["amt"] += aa
@@ -747,7 +773,12 @@ def sku_rows(accts, model, costs=None):
                     t["clk"] += int(clk / n)
                     t["cart"] += int(cart / n)
                     t["fromPlan"] = True
+                    if spu_level:
+                        t["spuLevel"] = spu
                     ac = t["byAcct"].setdefault(k, {"cost": 0.0, "amt": 0.0, "ord": 0, "plans": set()})
+                    acc_c += cc
+                    acc_a += aa
+                    acc_o += oo
                     ac["cost"] += cc
                     ac["amt"] += aa
                     ac["ord"] += oo
@@ -806,6 +837,8 @@ def sku_rows(accts, model, costs=None):
         for wk in WKEYS:
             ad = aggAd[wk].get(sid)
             m = _metrics(ad["imp"], ad["clk"], ad["cost"], ad["ord"], ad["amt"], ad["cart"]) if ad else _empty()
+            if ad and ad.get("spuLevel"):
+                m["spuLevel"] = ad["spuLevel"]
             sz = szMap[wk].get(sid)
             if sz:
                 m["szAmt"] = round(sz["amt"], 2)
@@ -831,6 +864,9 @@ def sku_rows(accts, model, costs=None):
                      or aggAd["w0"].get(sid, {}).get("plans") or [])
         campaign = sorted(plans_any)[0] if plans_any else ""
         name = szInfo.get("name") or (f"{campaign} · {sid[-6:]}" if campaign else f"SKU {sid}")
+        if sid.startswith("spu:"):
+            spu_id = sid.split(":", 1)[1]
+            name = f"{campaign or '全站智能'} · SPU {spu_id}（未取到在投SKU，按SPU记账）"
         aovRef = 0.0
         for wk in WKEYS:
             if per[wk]["szAmt"] and per[wk]["szOrders"]:
@@ -939,6 +975,9 @@ def sku_rows(accts, model, costs=None):
         if e["szAmt"] > 0:
             no_ad.append(e)
     no_ad.sort(key=lambda x: -x["szAmt"])
+    for r in rows:
+        if r["skuId"].startswith("spu:"):
+            r["spuLevel"] = r["skuId"].split(":", 1)[1]
     return rows, no_ad[:20]
 
 
@@ -1087,7 +1126,12 @@ def swa_rows(accts):
             pick = "w2" if e["wins"]["w2"]["cost"] > 0 else "w1"
             latest = e["wins"][pick]
             info = (swamap.get(k) or {}).get(e["spu"]) or {}
-            members = [str(x) for x in (info.get("skus") or [])] or [e["spu"]]
+            members = [str(x) for x in (info.get("skus") or [])]
+            spu_level = not members
+            if spu_level:
+                # 抓不到 /swa/forbidden/list 的历史 SPU：保留花费，但标注「按 SPU 记账」，
+                # 不能伪装成一个 SKU（旧逻辑会悄悄把 SPU 当 SKU 出现在商品表里）
+                members = [e["spu"]]
             w = a["ds"]["wins"][pick] or {}
             sz = {}
             for s in w.get("sz") or []:
@@ -1100,8 +1144,11 @@ def swa_rows(accts):
             for sid in members:
                 cc, aa, oo = alloc.get(sid, (0.0, 0.0, 0))
                 s = sz.get(sid) or {}
-                mem.append({"skuId": sid, "name": names.get(sid) or (e["name"] if sid == e["spu"]
-                                                                    else f"SKU {sid}"),
+                mem.append({"skuId": "" if spu_level else sid,
+                            "name": (f"SPU {e['spu']}（未取到投放SKU，按SPU记账）" if spu_level
+                                     else (names.get(sid) or (e["name"] if sid == e["spu"]
+                                                              else f"SKU {sid}"))),
+                            "spuLevel": spu_level,
                             "cost": round(cc, 2), "amt": round(aa, 2), "ord": int(oo),
                             "roi": round(aa / cc, 2) if cc else 0.0,
                             "szAmt": round(_f(s.get("amt")), 2), "szOrders": _i(s.get("orders")),

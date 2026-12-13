@@ -2149,7 +2149,7 @@ class PayCommRunner:
             plan_skus = spend.pop("planSkus", None) or {}
             if plan_skus:
                 try:
-                    store.save("spu_plan_skus",
+                    store.save_merge_map("spu_plan_skus",
                                {"fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
                                 "map": plan_skus}, account)
                 except Exception:  # noqa: BLE001

@@ -474,6 +474,8 @@ def sku_chart_payload(d) -> dict:
     """
     rows = []
     for s in d["skus"]:
+        if str(s.get("skuId") or "").startswith("spu:"):
+            continue   # SPU 级记账行不进 SKU 图，避免被当成单个商品比较
         ba = s.get("byAcctWins") or {}
         if not ba:
             continue
@@ -824,12 +826,18 @@ def _sku_row(i, s, labels) -> str:
                    '最近 1~2 天属正常滞后，2~3 天后自动补齐"')
         net_attr = ' title="商智成交未出全，净利按广告成交兜底估算，会偏低；等商智回补后再看"'
         mark = "*"
+    tid = str(s.get("skuId") or "")
+    if tid.startswith("spu:"):
+        sid_html = ('<span class="mini" title="平台已删/不返回该计划的在投 SKU，只能按 SPU 记账；'
+                    '这笔钱在账号总额里，但不参与 SKU 级利润结论">SPU级·未拆分</span>')
+    else:
+        sid_html = _sku_link(s["skuId"], s.get("name") or "")
     return (
         f'<tr data-tier="{_e(tier)}" data-acct="{_e(accts)}" data-full="{_e(s["name"])}" '
         f'data-sum-cost="{_n(cur["cost"]):.2f}" data-sum-amt="{_n(cur["amt"]):.2f}">'
         f'<td class="mono">{i}</td>'
         f'<td class="l"><div class="prod">{img}<div><div class="nm" title="{_e(s["name"])}｜{_e(shops)}">'
-        f'{_e(_short_name(s["name"]) or s["name"])}</div><div class="sid">{_sku_link(s["skuId"], s.get("name") or "")}{_cost_flag(s)}</div></div></div></td>'
+        f'{_e(_short_name(s["name"]) or s["name"])}</div><div class="sid">{sid_html}{_cost_flag(s)}</div></div></div></td>'
         f'<td class="l">{pills or "—"}</td>'
         f'<td class="mono" data-v="{_n(cur["cost"])}" title="{_e(_cost_split_tip(s, cur))}">'
         f'{_money(cur["cost"])}</td>'
@@ -900,6 +908,12 @@ def page_sku(d) -> str:
     sz_mark = '<span class="gapmark" title="该列有账号数据不全">*</span>' if sz_gap else ""
     empty_row = ('<tr><td colspan="18" class="l">所选区间没有任何广告花费（可换日期或账号）</td></tr>'
                  if not rows else "")
+    n_spu = sum(1 for s in skus if str(s.get("skuId") or "").startswith("spu:"))
+    spu_cost = sum(_n(s["wins"]["w2"]["cost"]) for s in skus
+                   if str(s.get("skuId") or "").startswith("spu:"))
+    spu_note = (f'<br><b>{n_spu} 条按 SPU 记账</b>（¥{_money(spu_cost)}）：这些 153 计划平台已删/'
+                f'不返回在投 SKU 名单，花费只到 SPU 级，<b>不参与 SKU 级利润结论</b>。'
+                if n_spu else "")
     return f"""
 <div class="card">
   <h2>商品 ROI 交叉表 <span class="tagline">按 SKU 合并账号广告 · 商智成交分店展示</span></h2>
@@ -909,7 +923,7 @@ def page_sku(d) -> str:
     {cost_label}合计 <b>¥{_money(tot_cost)}</b> · 广告成交 <b>¥{_money(tot_amt)}</b>
     （ROI <b>{_n(tot_amt) / max(tot_cost, 1):.2f}</b>）· 商智总成交 <b>¥{_money(tot_sz)}</b> ·
     估算净利 <b>¥{_money(tot_net)}</b>。
-    <span style="margin-left:6px">全站营销为独立口径，请到「⑤ 全站营销」页单独看。</span>
+    <span style="margin-left:6px">全站营销为独立口径，请到「⑤ 全站营销」页单独看。</span>{spu_note}
   </p>
   <details class="caliber-note">
     <summary>口径与公式说明（ROI / 保本线 / 商智滞后 / 关键词归因）</summary>

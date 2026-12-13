@@ -903,7 +903,7 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                             from .paycomm import fetch_swa_delivery
                             mp = fetch_swa_delivery(p_jzt, start, end)
                             if mp:
-                                store.save("swa_skus", {
+                                store.save_merge_map("swa_skus", {
                                     "fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
                                     "map": {str(k): {
                                         "skus": [int(x) for x in (v.get("skus") or [])],
@@ -1018,7 +1018,7 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                                 p_jzt.wait_for_timeout(6000)
                                 plans = fetch_msa_plan_skus(p_jzt)
                                 if plans:
-                                    store.save("spu_plan_skus",
+                                    store.save_merge_map("spu_plan_skus",
                                                {"fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
                                                 "map": {str(cid): {"skus": v.get("skus") or [],
                                                                    "spu": v.get("spu") or 0}
