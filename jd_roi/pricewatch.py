@@ -421,3 +421,221 @@ def run_nightly(accounts=None, days_back: int = 3, log=None) -> list:
             out.append({k: snap[k] for k in
                         ("account", "label", "day", "skuCount", "up", "down", "avgPrice")})
     return out
+
+
+# ---------------------------------------------------------------- 秒杀周期预测
+_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _probe_seckill_history() -> dict[str, list[str]]:
+    """扫描本地商品页探寻记录（data/price/probe_*.json），汇总被验证过「京东秒杀」的 SKU 日期。"""
+    out: dict[str, list[str]] = {}
+    root = settings.DATA_DIR / SNAP_SUBDIR
+    if not root.exists():
+        return out
+    for p in sorted(root.glob("probe_*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        day = str(d.get("day") or p.stem[6:16])
+        rows = d.get("rows")
+        if not isinstance(rows, dict):
+            continue
+        for sid, info in rows.items():
+            if not isinstance(info, dict):
+                continue
+            sk = info.get("seckill") or {}
+            badges = info.get("badges") or []
+            if sk.get("on") or any(isinstance(b, dict) and b.get("key") == "seckill" for b in badges):
+                lst = out.setdefault(str(sid), [])
+                if day not in lst:
+                    lst.append(day)
+    return out
+
+
+def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7) -> dict:
+    """基于近 60 天逐日前台价，自动识别周期性秒杀/降价规律并预测未来秒杀日期。
+
+    算法思路：
+    1. 对每个 SKU 取最近 45 个有价日，以 75 分位数作为常规价基准（对偶发降价鲁棒）；
+    2. 识别「相对常规价跌幅 ≥ 3% 且跌额 ≥ ¥0.5，且相对前一日或后一日有明显下探」的局部低谷，
+       连续 2 天的同一场活动合并为起始日；
+    3. 在最近 6 次间隔中搜索主周期 P（2~14 天），要求至少 2 次精准命中且近半数落在 P±1 天内，
+       且距最近一次低谷不超过 max(2P+2, 10) 天（过滤已结束的老活动）；
+    4. 结合商品页探寻历史（probe_*.json）标注「秒杀已验证」，并输出未来 7 天预测日历。
+    """
+    today = ds.today()
+    start = (today - _timedelta(days=max(lookback - 1, 29))).isoformat()
+    end = today.isoformat()
+    data = build(account, start, end)
+    days = data.get("days") or []
+    rows = data.get("rows") or []
+    probe_hist = _probe_seckill_history()
+
+    # 图表展示最近 35 天历史走势
+    tail_n = min(35, len(days))
+    chart_days = days[-tail_n:] if tail_n else []
+
+    out_rows: list[dict] = []
+    for r in rows:
+        spark = r.get("spark") or []
+        spark_qty = r.get("sparkQty") or []
+        pts = [(d, p) for d, p in zip(days, spark) if p is not None and p > 0]
+        recent = pts[-45:]
+        if len(recent) < 10:
+            continue
+        prices = [p for _, p in recent]
+        sp = sorted(prices)
+        base = sp[int(len(sp) * 0.75)]
+        if base <= 0:
+            continue
+
+        # 识别局部降价低谷（排除永久性调价：要求比前一天或后一天至少低 2.5%）
+        dips: list[tuple[str, float, float]] = []
+        for idx, (d_str, p) in enumerate(recent):
+            drop_pct = (p - base) / base * 100.0
+            if drop_pct <= -3.0 and (base - p) >= 0.5:
+                prev_p = recent[idx - 1][1] if idx > 0 else base
+                next_p = recent[idx + 1][1] if idx + 1 < len(recent) else base
+                if (p <= prev_p * 0.975) or (p <= next_p * 0.975):
+                    d_dt = _date.fromisoformat(d_str)
+                    if dips and (d_dt - _date.fromisoformat(dips[-1][0])).days == 1:
+                        if p < dips[-1][1]:
+                            dips[-1] = (dips[-1][0], p, round(drop_pct, 1))
+                        continue
+                    dips.append((d_str, p, round(drop_pct, 1)))
+        if len(dips) < 3:
+            continue
+
+        dip_dates = [_date.fromisoformat(x[0]) for x in dips]
+        gaps = [(dip_dates[i] - dip_dates[i - 1]).days for i in range(1, len(dip_dates))]
+        rec_gaps = gaps[-6:]
+
+        best_p, best_score, best_exact, best_near = None, -1.0, 0, 0
+        for cand in range(2, 15):
+            exact = sum(1 for g in rec_gaps if g == cand)
+            near = sum(1 for g in rec_gaps if abs(g - cand) <= 1)
+            dbl = sum(1 for g in rec_gaps if g == cand * 2)
+            if exact < 2:
+                continue
+            score = exact * 25 + near * 6 + dbl * 10 - cand * 0.1
+            if score > best_score:
+                best_score, best_p, best_exact, best_near = score, cand, exact, near
+        if not best_p:
+            continue
+        if best_near / len(rec_gaps) < 0.5:
+            continue
+
+        last_dip = dip_dates[-1]
+        days_since = (today - last_dip).days
+        if days_since > max(best_p * 2 + 2, 10):
+            continue
+
+        on_today = (last_dip == today)
+        next_after_today = last_dip + _timedelta(days=best_p)
+        while next_after_today <= today:
+            next_after_today += _timedelta(days=best_p)
+
+        if on_today:
+            target_dt = today
+            eta = 0
+            status = "active"
+        else:
+            cand_dt = last_dip + _timedelta(days=best_p)
+            while cand_dt < today:
+                cand_dt += _timedelta(days=best_p)
+            target_dt = cand_dt
+            eta = (target_dt - today).days
+            status = "today" if eta == 0 else ("tomorrow" if eta == 1 else "upcoming")
+
+        # 未来 14 天内的预测秒杀日列表（用于日历统计与图表标线）
+        future_dates: list[str] = []
+        cur_dt = target_dt
+        limit_dt = today + _timedelta(days=13)
+        while cur_dt <= limit_dt:
+            future_dates.append(cur_dt.isoformat())
+            cur_dt += _timedelta(days=best_p)
+
+        ratio = best_exact / len(rec_gaps)
+        conf = "高" if (best_exact >= 3 and ratio >= 0.6) else "中"
+        recent_dips = dips[-4:]
+        avg_dip = round(sum(x[1] for x in recent_dips) / len(recent_dips), 2)
+        drop_yuan = round(base - avg_dip, 2)
+        drop_pct = round((avg_dip - base) / base * 100.0, 1)
+
+        sid = str(r.get("skuId") or "")
+        p_dates = probe_hist.get(sid) or []
+
+        out_rows.append({
+            "skuId": sid,
+            "itemName": r.get("itemName") or "",
+            "img": r.get("img") or "",
+            "amt": r.get("amt") or 0,
+            "qty": r.get("qty") or 0,
+            "latestPrice": r.get("priceLatest"),
+            "latestDay": r.get("latestDay"),
+            "period": best_p,
+            "confidence": conf,
+            "exactHits": best_exact,
+            "totalGaps": len(rec_gaps),
+            "status": status,
+            "eta": eta,
+            "targetDate": target_dt.isoformat(),
+            "nextDate": next_after_today.isoformat(),
+            "futureDates": future_dates,
+            "normalPrice": round(base, 2),
+            "estSeckillPrice": avg_dip,
+            "dropYuan": drop_yuan,
+            "dropPct": drop_pct,
+            "historyDips": [{"day": x[0], "price": x[1], "dropPct": x[2]} for x in dips[-6:]],
+            "probeVerified": bool(p_dates),
+            "probeDates": p_dates[-5:],
+            "spark": spark[-tail_n:] if tail_n else [],
+            "sparkQty": spark_qty[-tail_n:] if tail_n else [],
+        })
+
+    out_rows.sort(key=lambda x: (
+        x["eta"],
+        0 if x["status"] == "active" else 1,
+        0 if x["confidence"] == "高" else 1,
+        -(x["amt"] or 0),
+    ))
+
+    # 未来 7 天预测日历
+    calendar = []
+    for offset in range(max(horizon, 7)):
+        d_dt = today + _timedelta(days=offset)
+        d_iso = d_dt.isoformat()
+        lbl = "今天" if offset == 0 else ("明天" if offset == 1 else ("后天" if offset == 2 else _WEEKDAYS[d_dt.weekday()]))
+        hit_cnt = sum(1 for x in out_rows if d_iso in x["futureDates"])
+        active_cnt = sum(1 for x in out_rows if x["status"] == "active" and offset == 0)
+        high_cnt = sum(1 for x in out_rows if d_iso in x["futureDates"] and x["confidence"] == "高")
+        calendar.append({
+            "day": d_iso,
+            "md": d_iso[5:],
+            "label": lbl,
+            "weekday": _WEEKDAYS[d_dt.weekday()],
+            "count": hit_cnt,
+            "activeCount": active_cnt,
+            "highCount": high_cnt,
+        })
+
+    return {
+        "ok": True,
+        "account": account,
+        "label": _label(account),
+        "today": end,
+        "lookback": lookback,
+        "days": chart_days,
+        "calendar": calendar,
+        "summary": {
+            "total": len(out_rows),
+            "high": sum(1 for x in out_rows if x["confidence"] == "高"),
+            "active": sum(1 for x in out_rows if x["status"] == "active"),
+            "today": sum(1 for x in out_rows if x["eta"] == 0),
+            "tomorrow": sum(1 for x in out_rows if x["eta"] == 1),
+            "verified": sum(1 for x in out_rows if x["probeVerified"]),
+        },
+        "rows": out_rows,
+    }

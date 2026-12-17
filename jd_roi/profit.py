@@ -896,7 +896,8 @@ class ProfitRunner:
         return payload
 
     def run_background(self, account: str, start: str, end: str, force: bool = False,
-                       accounts: list[str] | None = None) -> dict:
+                       accounts: list[str] | None = None, after=None) -> dict:
+        """after(payload|None)：任务结束后回调（月中复盘用它落 HTML 快照）。"""
         start, end = norm_range(start, end)
         want = [str(a) for a in (accounts or [account or ""]) if str(a)]
         if not want or "all" in want:
@@ -929,6 +930,7 @@ class ProfitRunner:
                                  "error": None, "finishedAt": settings.now_iso(),
                                  "message": "命中本地缓存拼接：" + " + ".join(stitched["pieces"])
                                             + "（未请求商智）"})
+                        self._notify(after, stitched)
                         return {"ok": True, "cached": True, "stitched": True, "jobId": job_id,
                                 "pieces": stitched["pieces"], "savedAt": stitched.get("savedAt"),
                                 "rows": len(stitched["rows"]), "busy": running}
@@ -945,6 +947,7 @@ class ProfitRunner:
                                             "error": None, "finishedAt": settings.now_iso(),
                                             "message": f"命中本地缓存（{cached.get('savedAt')} 计算），"
                                                        f"需要最新数据请点「重新计算」"})
+                    self._notify(after, cached)
                     return {"ok": True, "cached": True, "jobId": job_id,
                             "savedAt": cached.get("savedAt"), "rows": len(cached["rows"]),
                             "busy": running}
@@ -970,7 +973,8 @@ class ProfitRunner:
                             f"只补抓 {tail_start} ~ {end}…" if prefix else "正在启动浏览器…"),
                 "error": None, "startedAt": settings.now_iso(), "finishedAt": None})
         t = threading.Thread(target=self._work, args=(job_id, keys, tail_start, end),
-                             kwargs={"prefix": prefix, "picked": picked, "full": (start, end)},
+                             kwargs={"prefix": prefix, "picked": picked, "full": (start, end),
+                                     "after": after},
                              name=f"profit-{key}", daemon=True)
         self._thread = t
         t.start()
@@ -1128,8 +1132,18 @@ class ProfitRunner:
                 f"空尾段没有落缓存，明天再查会自动补上。")
         return merged
 
+    @staticmethod
+    def _notify(after, payload: dict | None) -> None:
+        """任务结束回调；失败只打日志，不影响利润结果本身。"""
+        if not after:
+            return
+        try:
+            after(payload)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[profit] after 回调失败: {type(exc).__name__}: {exc}", flush=True)
+
     def _work(self, job_id: str, accounts: list[str], start: str, end: str,
-              prefix: dict | None = None, picked=None, full=None) -> None:
+              prefix: dict | None = None, picked=None, full=None, after=None) -> None:
         """逐账号取商智成交与花费缓存，最后按 SKU 合并成一张利润表。
 
         为什么要跨账号：京准通的花费是「谁投的广告」记在谁的账户下，
@@ -1385,6 +1399,7 @@ class ProfitRunner:
                           total=len(merged["rows"]), done=len(merged["rows"]),
                           message=f"已复用本地 {prefix.get('start')} ~ {prefix.get('end')}；"
                                   f"{start} ~ {end} 暂无数据（没抓取、也没落缓存）")
+                self._notify(after, merged)
                 return
 
             spend_txt = "、".join(f"{by_account[a]['label']} {by_account[a]['totals']['jztCost']:,.2f}"
@@ -1464,9 +1479,11 @@ class ProfitRunner:
                       total=len(rows), done=len(rows),
                       message=(f"完成：{label} 各一张表（共 {sum(len(b['rows']) for b in by_account.values())} 行），"
                                f"{by_account[main_acc]['label']} 净利 {totals['net']:,.2f} 元"))
+            self._notify(after, payload)
         except Exception as exc:  # noqa: BLE001
             self._set(running=False, error=f"{type(exc).__name__}: {exc}",
                       finishedAt=settings.now_iso(), message=f"失败：{exc}")
+            self._notify(after, None)
 
 
 # ================================================================ 本地缓存清单
