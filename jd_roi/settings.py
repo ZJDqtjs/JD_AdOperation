@@ -257,6 +257,23 @@ DEFAULT_ACCOUNTS = [
 ]
 
 
+LOGIN_TYPES = ("jzt", "pop", "union")
+LOGIN_TYPE_LABELS = {
+    "jzt": "京准通商家",
+    "pop": "POP订单店",
+    "union": "普通京东/联盟",
+}
+
+
+def _infer_login_type(a: dict) -> str:
+    raw = str(a.get("login_type") or "").strip().lower()
+    if raw in LOGIN_TYPES:
+        return raw
+    if bool(a.get("orders_only")) or "pop" in str(a.get("label") or "").lower():
+        return "pop"
+    return "jzt"
+
+
 def _normalize(accs: list) -> list:
     out = []
     for a in accs:
@@ -266,12 +283,26 @@ def _normalize(accs: list) -> list:
         acc = dict(a)
         acc["key"] = key
         acc["label"] = a.get("label") or key
-        acc["account_id"] = a.get("account_id") or 0
+        login_type = _infer_login_type(acc)
+        acc["login_type"] = login_type
+        acc["account_id"] = 0 if login_type == "union" else int(a.get("account_id") or 0)
         acc["user_data_dir"] = a.get("user_data_dir") or default_profile_dir(key)
         # 「主账号」用显式标记，不再依赖列表第一位：调整显示顺序时主账号不会跟着漂
         acc["main"] = bool(a.get("main"))
-        # 「只看订单」的店铺（POP 店）：不参与任何广告抓取/报表，只按天缓存订单列表
-        acc["orders_only"] = bool(a.get("orders_only"))
+        # 「只看订单」的店铺（POP 店）：关联 /pop 订单页
+        if login_type == "pop":
+            acc["orders_only"] = True
+        elif login_type == "union":
+            acc["orders_only"] = False
+        else:
+            acc["orders_only"] = bool(a.get("orders_only"))
+        # 是否在控制台与广告/经营报表中展示（普通京东/联盟账号不参与广告报表）
+        if login_type == "union":
+            acc["show_in_reports"] = False
+        elif "show_in_reports" in a and a["show_in_reports"] is not None:
+            acc["show_in_reports"] = bool(a["show_in_reports"])
+        else:
+            acc["show_in_reports"] = not acc["orders_only"]
         out.append(acc)
     return out
 
@@ -337,43 +368,91 @@ def get_account(key: str | None = None) -> dict:
                                          "user_data_dir": str(AUTH_DIR / "main")}
 
 
-def is_order_account(acc) -> bool:
-    """这个账号是否「只看订单」（不抓广告）。
+def account_login_type(acc) -> str:
+    """账号登录通道：jzt（京准通商家）/ pop（POP订单店）/ union（普通京东/联盟）。"""
+    if not isinstance(acc, dict):
+        acc = get_account(str(acc)) if acc else get_account()
+    return _infer_login_type(acc)
 
-    显式标记 orders_only 优先；老配置没写标记时，账号名里带 pop 的也按订单账号处理，
-    避免升级后把 POP 店当成广告账号去抓京准通。
+
+def is_union_account(acc) -> bool:
+    """是否普通京东 / 京东联盟账号（走个人 passport.jd.com 登录，不参与广告报表）。"""
+    return account_login_type(acc) == "union"
+
+
+def is_order_account(acc) -> bool:
+    """这个账号是否 POP 订单店铺（在 /pop 订单页使用）。
+
+    显式 login_type=="pop" 或 orders_only 优先；老配置没写标记时，账号名里带 pop 也按 POP 订单账号处理。
     """
     if not isinstance(acc, dict):
         acc = get_account(str(acc)) if acc else get_account()
+    lt = str(acc.get("login_type") or "").strip().lower()
+    if lt == "union":
+        return False
+    if lt == "pop":
+        return True
+    if lt == "jzt":
+        return bool(acc.get("orders_only"))
     return bool(acc.get("orders_only")) or "pop" in str(acc.get("label") or "").lower()
+
+
+def is_report_account(acc) -> bool:
+    """是否在控制台与广告/经营报表中展示（并参与夜间广告/商智抓取）。"""
+    if not isinstance(acc, dict):
+        acc = get_account(str(acc)) if acc else get_account()
+    if is_union_account(acc):
+        return False
+    if "show_in_reports" in acc and acc["show_in_reports"] is not None:
+        return bool(acc["show_in_reports"])
+    return not is_order_account(acc)
 
 
 def order_accounts(accs: list | None = None) -> list:
     return [a for a in (ACCOUNTS if accs is None else accs) if is_order_account(a)]
 
 
+def union_accounts(accs: list | None = None) -> list:
+    return [a for a in (ACCOUNTS if accs is None else accs) if is_union_account(a)]
+
+
 def ad_accounts(accs: list | None = None) -> list:
-    return [a for a in (ACCOUNTS if accs is None else accs) if not is_order_account(a)]
+    return [a for a in (ACCOUNTS if accs is None else accs) if is_report_account(a)]
 
 
-# ---------------- 账号管理（网页「登录」页可以增删改名） ----------------
-# 只把 key/label/account_id 写回 accounts.json；user_data_dir 用默认值时省略。
+# ---------------- 账号管理（网页「登录」页可以增删改名/配置类型与报表展示） ----------------
+# 只把必要配置字段写回 accounts.json；user_data_dir 用默认值时省略。
 def _accounts_payload(accs: list) -> list:
     out = []
     for a in accs:
         key = str(a.get("key") or "").strip()
         if not key:
             continue
+        lt = _infer_login_type(a)
+        orders_only = (lt == "pop") or (lt == "jzt" and bool(a.get("orders_only")))
+        if lt == "union":
+            show = False
+        elif "show_in_reports" in a and a["show_in_reports"] is not None:
+            show = bool(a["show_in_reports"])
+        else:
+            show = not orders_only
         item = {"key": key,
                 "label": (a.get("label") or key),
-                "account_id": int(a.get("account_id") or 0)}
+                "account_id": 0 if lt == "union" else int(a.get("account_id") or 0)}
         custom_dir = a.get("user_data_dir")
         if custom_dir and str(custom_dir) != default_profile_dir(key):
             item["user_data_dir"] = str(custom_dir)
         if a.get("main"):
             item["main"] = True
-        if a.get("orders_only"):
+        if lt != "jzt":
+            item["login_type"] = lt
+        if orders_only:
             item["orders_only"] = True
+        # 显式保存与默认不一致的展示设置（或统一在关闭/开启 POP 报表时记录）
+        if show != (not orders_only and lt != "union"):
+            item["show_in_reports"] = show
+        elif lt in ("pop", "union") and not show:
+            item["show_in_reports"] = False
         out.append(item)
     return out
 
@@ -416,16 +495,74 @@ def _next_key() -> str:
     return f"acct{i}"
 
 
-def add_account(label: str, account_id: int = 0, key: str | None = None) -> dict:
+def add_account(label: str, account_id: int = 0, key: str | None = None,
+                login_type: str = "jzt", show_in_reports: bool | None = None) -> dict:
     """新增账号（还没登录，登录后 profile 落到 AUTH_DIR/<key>）。"""
     key = (key or "").strip() or _next_key()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", key):
         raise ValueError("账号 key 只能用字母/数字/下划线/短横线")
     if any(a["key"] == key for a in ACCOUNTS):
         raise ValueError(f"账号 key 已存在：{key}")
+    lt = str(login_type or "jzt").strip().lower()
+    if lt not in LOGIN_TYPES:
+        raise ValueError(f"不支持的账号类型：{login_type}")
     label = (label or "").strip() or key
-    accs = _accounts_payload(ACCOUNTS) + [
-        {"key": key, "label": label, "account_id": int(account_id or 0)}]
+    if show_in_reports is None:
+        show = (lt == "jzt")
+    else:
+        show = False if lt == "union" else bool(show_in_reports)
+    item = {
+        "key": key,
+        "label": label,
+        "account_id": 0 if lt == "union" else int(account_id or 0),
+        "login_type": lt,
+        "orders_only": (lt == "pop"),
+        "show_in_reports": show,
+    }
+    accs = _accounts_payload(ACCOUNTS) + [item]
+    save_accounts(accs)
+    apply_accounts(accs)
+    return get_account(key)
+
+
+def update_account(key: str, *, label: str | None = None,
+                   login_type: str | None = None,
+                   show_in_reports: bool | None = None,
+                   account_id: int | None = None) -> dict:
+    """更新账号配置（名称 / 登录类型 / 控制台报表展示开关 / 账户ID），立即写回 accounts.json。"""
+    key = str(key or "").strip()
+    accs = _accounts_payload(ACCOUNTS)
+    hit = next((a for a in accs if a["key"] == key), None)
+    if hit is None:
+        raise ValueError("账号不存在")
+    if label is not None:
+        lb = str(label).strip()
+        if not lb:
+            raise ValueError("名称不能为空")
+        hit["label"] = lb
+    prev_lt = _infer_login_type(hit)
+    if login_type is not None:
+        lt = str(login_type).strip().lower()
+        if lt not in LOGIN_TYPES:
+            raise ValueError(f"不支持的账号类型：{login_type}")
+        hit["login_type"] = lt
+        if lt == "pop":
+            hit["orders_only"] = True
+            if show_in_reports is None and prev_lt != "pop":
+                hit["show_in_reports"] = False
+        elif lt == "union":
+            hit["orders_only"] = False
+            hit["show_in_reports"] = False
+            hit["account_id"] = 0
+        else:  # jzt
+            hit["orders_only"] = False
+            if show_in_reports is None and prev_lt == "union":
+                hit["show_in_reports"] = True
+    cur_lt = _infer_login_type(hit)
+    if show_in_reports is not None:
+        hit["show_in_reports"] = False if cur_lt == "union" else bool(show_in_reports)
+    if account_id is not None and cur_lt != "union":
+        hit["account_id"] = max(int(account_id or 0), 0)
     save_accounts(accs)
     apply_accounts(accs)
     return get_account(key)

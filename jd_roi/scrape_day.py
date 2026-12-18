@@ -1181,8 +1181,8 @@ def default_range(days: int | None = None):
 
 
 def newest_day(accounts=None) -> str | None:
-    """所有账号里最新一天的数据日期。"""
-    accounts = accounts or settings.ACCOUNTS
+    """所有参与报表账号里最新一天的数据日期。"""
+    accounts = accounts or settings.ad_accounts() or settings.ACCOUNTS
     newest = None
     for a in accounts:
         for kind in ("jzt_campaign", "jst_campaign", "sz_product", "kw"):
@@ -1199,7 +1199,7 @@ def catchup_range(accounts=None, max_days: int | None = None):
     这里从库里最新一天的下一天开始补，并用 max_days 兜住上限。
     返回 (start, end)；已经是最新且无需回刷时返回 None。
     """
-    accounts = accounts or settings.ACCOUNTS
+    accounts = accounts or settings.ad_accounts() or settings.ACCOUNTS
     end = ds.today() - dt.timedelta(days=1)
     refresh_start = end - dt.timedelta(days=max(settings.REFRESH_DAYS - 1, 0))
     cap = max_days if max_days is not None else settings.MAX_BACKFILL_DAYS
@@ -1234,7 +1234,7 @@ def main() -> int:
             kinds = [k.strip() for k in a.split("=", 1)[1].split(",") if k.strip()]
         else:
             rest.append(a)
-    accs = [settings.get_account(account)] if account else settings.ACCOUNTS
+    accs = [settings.get_account(account)] if account else settings.ad_accounts()
     if rest and len(rest) >= 2:
         start, end = rest[0], rest[1]
     else:

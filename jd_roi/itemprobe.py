@@ -238,11 +238,16 @@ def _probe_one(page, sku: str) -> dict:
     price = _parse_price(raw.get("priceText") or "")
     if price is None:
         price = _parse_price(scope)
+    biz_final = _f(ms.get("finalPrice"))
+    if biz_final and (price is None or biz_final < price):
+        price = biz_final
     if price is None:
         rec["error"] = "未取到商品页价格（可能已下柜或触发验证）"
         return rec
     rec["price"] = round(price, 2)
     rec["priceText"] = (raw.get("priceText") or "")[:120]
+    m_cpn = re.search(r"满\s*\d+(?:\.\d+)?\s*减\s*\d+(?:\.\d+)?", hay)
+    rec["couponLabel"] = re.sub(r"\s+", "", m_cpn.group(0)) if m_cpn else ""
     if not rec["name"]:
         rec["name"] = rec["title"][:200]
     return rec
@@ -331,6 +336,7 @@ def attach(rows: list, day: str | None = None,
         r["probeBadges"] = only
         r["probeReason"] = "、".join(b.get("label") or "" for b in only)
         r["probeSeckill"] = rec.get("seckill") or {"on": False}
+        r["probeCoupon"] = rec.get("couponLabel") or ""
         r["probeError"] = rec.get("error") or ""
         r["probeName"] = rec.get("name") or ""
         r["probeUrl"] = rec.get("finalUrl") or rec.get("url") or ""

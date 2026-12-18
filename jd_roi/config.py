@@ -24,6 +24,11 @@ USER_DATA_DIR = AUTH_DIR / "browser_profile"
 
 # 登录入口
 LOGIN_URL = os.getenv("JD_LOGIN_URL", "https://jxinquiry.jd.com/detail/bid")
+UNION_HOME = os.getenv("JD_UNION_HOME", "https://union.jd.com/overview")
+UNION_LOGIN_URL = os.getenv(
+    "JD_UNION_LOGIN_URL",
+    "https://passport.jd.com/new/login.aspx?ReturnUrl=https%3A%2F%2Funion.jd.com%2Foverview",
+)
 
 # 目标站点
 JZT_HOME = "https://jzt.jd.com/msa/#/list/tab/plan?objective=overview"

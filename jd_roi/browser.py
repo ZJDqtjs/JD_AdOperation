@@ -257,6 +257,78 @@ def session_ok(page: Page, retries: int = 2) -> bool:
     return False
 
 
+def jd_cookie_pin(context: BrowserContext) -> str:
+    """从 `.jd.com` Cookie 里提取可读昵称或 pin（用于登录成功提示）。"""
+    import urllib.parse
+    picked = {}
+    try:
+        for c in context.cookies():
+            if not c.get("domain", "").endswith("jd.com"):
+                continue
+            name = c.get("name") or ""
+            val = c.get("value") or ""
+            if name in ("unick", "pin", "pinId") and val:
+                picked[name] = val
+    except Exception:  # noqa: BLE001
+        return ""
+    for k in ("unick", "pin", "pinId"):
+        if picked.get(k):
+            try:
+                return urllib.parse.unquote(picked[k])[:40]
+            except Exception:  # noqa: BLE001
+                return str(picked[k])[:40]
+    return ""
+
+
+def union_session_ok(context: BrowserContext, page: Page) -> bool:
+    """普通京东 / 京东联盟会话判定（不依赖京准通权限）。
+
+    必须同时满足：
+      1. 存在 `.jd.com` 登录票据 Cookie（thor / pin / pinId）；
+      2. 当前不在 `passport.jd.com` / `passport.shop.jd.com` / `plogin.m.jd.com` 登录页；
+      3. 当前不在未登录态的 `union.jd.com/index`（带 returnUrl 或内嵌 passport 登录框）；
+      4. 当前页内没有可见的 `passport.jd.com` 登录 iframe。
+    """
+    if not has_login(context):
+        return False
+    try:
+        url = (page.url or "").strip()
+    except Exception:  # noqa: BLE001
+        return False
+    low = url.lower()
+    if not low or "jd.com" not in low:
+        return False
+    if any(k in low for k in ("passport.jd.com", "passport.shop.jd.com",
+                              "plogin.m.jd.com", "login.aspx", "/common/loginpage")):
+        return False
+    if re.search(r"union\.jd\.com/(?:index)?(?:[?#]|$)", low):
+        return False
+    try:
+        has_login_iframe = page.evaluate("""() => {
+          const fs = Array.from(document.querySelectorAll('iframe'));
+          return fs.some(f => /passport\\.jd\\.com|passport\\.shop\\.jd\\.com/i.test(f.src || ''));
+        }""")
+        if has_login_iframe:
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def pop_session_ok(context: BrowserContext, page: Page) -> bool:
+    """POP 商家后台订单页会话判定（不要求开通京准通）。"""
+    if not has_login(context):
+        return False
+    try:
+        url = (page.url or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if not url or "jd.com" not in url:
+        return False
+    return not any(k in url for k in ("passport.jd.com", "passport.shop.jd.com",
+                                      "plogin.m.jd.com", "/login"))
+
+
 def launch_profile(headless: bool | None = None, account: str | None = None):
     """使用持久化 Profile 抓取（含 cookies + localStorage，最稳）。
 

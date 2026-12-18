@@ -65,7 +65,8 @@ from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
 
 from . import (activity, aijobs, ai_page, analyze2, analyze_ai, cashflow, compete, config,
                dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, midmonth,
-               paycomm, pop_orders, pricewatch, profit, report2, scrape_day, settings, vs)
+               paycomm, pop_orders, pricewatch, profit, report2, scrape_day, settings,
+               unionprice, vs)
 
 settings.ensure_dirs()
 app = FastAPI(title="京东广告运营分析服务", docs_url="/api/docs", redoc_url=None)
@@ -546,18 +547,17 @@ function loginBadge(st){{
 function renderLogin(j){{
   var val=document.getElementById('loginVal'), hint=document.getElementById('loginHint');
   if(!val) return;
-  var accs=j.accounts||[];
+  var allAccs=j.accounts||[];
+  var accs=allAccs.filter(function(a){{ return a.showInReports !== false; }});
+  var hiddenCnt=allAccs.length - accs.length;
   var parts=accs.map(function(a){{
     var b=loginBadge(a.state)[0];
     return (accs.length>1 ? '<span class="mini" style="color:var(--muted)">'+(a.label||a.key)+' </span>' : '')+b;
   }});
-  var overall='idle';
-  if(accs.some(function(a){{return a.state==='checking';}})) overall='checking';
-  else if(accs.length && accs.every(function(a){{return a.state==='logged_in';}})) overall='logged_in';
-  else if(accs.some(function(a){{return a.state==='logged_out'||a.state==='error';}})) overall='logged_out';
   if(!accs.length){{ val.innerHTML=loginBadge(j.checkState==='checking'?'checking':'idle')[0]; }}
   else {{ val.innerHTML=parts.join('　'); }}
-  hint.textContent = j.message || (j.checkState==='checking' ? '正在检查登录态…' : '点击「检查登录」确认落盘登录态是否有效');
+  var baseHint = j.message || (j.checkState==='checking' ? '正在检查登录态…' : '点击「检查登录」确认落盘登录态是否有效');
+  hint.textContent = baseHint + (hiddenCnt > 0 ? ('（已隐藏 ' + hiddenCnt + ' 个非报表账号，见登录页）') : '');
 }}
 function loadLogin(){{
   fetch('/api/login/accounts').then(r=>r.json()).then(function(j){{
@@ -5304,6 +5304,31 @@ PRICE_CSS = """
   transition:all .15s}
 .pwcopy:hover{border-color:var(--primary);color:var(--primary);background:var(--soft)}
 .pwcopy.ok{border-color:#2E9E5B;color:#2E9E5B;background:#eefaf2}
+.pwwatch{flex:0 0 auto;width:22px;height:22px;padding:0;border-radius:6px;
+  border:1px solid var(--hair);background:var(--canvas);color:var(--muted2);
+  font-size:13px;line-height:20px;text-align:center;cursor:pointer;transition:all .15s}
+.pwwatch:hover{border-color:#d97706;color:#d97706;background:#fffbeb}
+.pwwatch.on{border-color:#f59e0b;color:#d97706;background:#fef3c7}
+.wl-addwrap{position:relative;flex:1;min-width:240px;max-width:420px}
+.wl-addwrap input{width:100%;box-sizing:border-box;padding:7px 10px;border-radius:8px;
+  border:1px solid var(--line);background:var(--canvas);font-size:12.5px}
+.wl-drop{position:absolute;left:0;right:0;top:100%;margin-top:4px;z-index:30;
+  background:var(--canvas);border:1px solid var(--line);border-radius:10px;
+  box-shadow:0 10px 28px rgba(0,0,0,.12);max-height:280px;overflow:auto;display:none}
+.wl-drop.on{display:block}
+.wl-opt{display:flex;align-items:center;gap:8px;padding:7px 10px;cursor:pointer;
+  font-size:12px;border-bottom:1px solid var(--hair)}
+.wl-opt:last-child{border-bottom:none}
+.wl-opt:hover{background:var(--soft)}
+.wl-opt .wlo-nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wl-opt .wlo-id{font-family:var(--mono);font-size:11px;color:var(--muted2)}
+.wl-opt .wlo-tag{font-size:11px;color:#d97706;font-weight:600}
+.wl-src{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;line-height:16px;
+  background:var(--soft);color:var(--muted);border:1px solid var(--hair);vertical-align:middle}
+.wl-src.u{background:#eefaf2;color:#1e6b3a;border-color:#bfe6cc}
+.wl-diff{font-size:11.5px;font-weight:600}
+.wl-diff.save{color:#2E9E5B}
+.wl-diff.high{color:#d64545}
 .pwsub{font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5;
   white-space:nowrap}
 .pwspark{width:86px;height:26px;display:block;margin-left:auto}
@@ -5363,8 +5388,20 @@ details.pwfold .pwfold-body{margin-top:10px;padding-top:10px;border-top:1px soli
 .skst{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .skst-active{background:#fdeaea;color:#c0272d;border:1px solid #f6c9c9}
 .skst-today{background:#fff0e6;color:#c4511a;border:1px solid #f4cfb8}
+.skst-pending{background:#fffaf0;color:#9a6700;border:1px dashed #e2c574}
+.skst-missed{background:var(--soft);color:var(--muted2);border:1px solid var(--hair);text-decoration:line-through}
 .skst-tomorrow{background:#fef7e6;color:#a86b08;border:1px solid #f1dfae}
 .skst-upcoming{background:var(--soft);color:var(--muted);border:1px solid var(--hair)}
+.skprobe-mini{padding:1px 6px;border-radius:4px;border:1px solid var(--hair);background:var(--canvas);
+  color:var(--muted);font-size:10.5px;cursor:pointer;margin-left:4px}
+.skprobe-mini:hover{border-color:var(--primary);color:var(--primary);background:var(--soft)}
+.skpaused{margin-top:12px;padding:10px 14px;border-radius:10px;background:var(--soft);
+  border:1px solid var(--hair);font-size:12px;color:var(--muted)}
+.skpaused summary{cursor:pointer;font-weight:600;color:var(--ink)}
+.skpaused-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.skpaused-item{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;
+  background:var(--canvas);border:1px solid var(--hair);cursor:pointer;font-size:11.5px;color:var(--ink)}
+.skpaused-item:hover{border-color:var(--primary)}
 .skconf{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;margin-left:4px}
 .skconf-hi{background:#eaf7ef;color:#207544}
 .skconf-mid{background:var(--soft);color:var(--muted)}
@@ -5389,6 +5426,22 @@ details.pwfold .pwfold-body{margin-top:10px;padding-top:10px;border-top:1px soli
 .pwbadge{display:inline-block;padding:0 6px;border-radius:4px;font-size:10.5px;line-height:17px;
   font-weight:600;border:1px solid transparent;white-space:nowrap}
 .pb-seckill{background:#fdeaea;color:#c0272d;border-color:#f6c9c9}
+.pb-coupon{background:#fff4e5;color:#b85a00;border-color:#f4d3a1}
+.un-steps{background:var(--soft);border:1px solid var(--hair);border-radius:10px;
+  padding:12px 14px;font-size:12.5px;line-height:1.75;color:var(--body);margin:10px 0}
+.un-steps a{color:var(--primary);font-weight:600}
+.un-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
+@media(max-width:720px){.un-grid{grid-template-columns:1fr}}
+.un-fld label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.un-fld input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;
+  border:1px solid var(--line);background:var(--canvas);font-family:var(--mono);font-size:12.5px}
+.un-msg{margin-top:10px;padding:9px 12px;border-radius:8px;background:var(--soft);
+  border:1px solid var(--hair);font-size:12px;line-height:1.6;white-space:pre-wrap;display:none}
+.un-msg.ok{background:#eefaf2;border-color:#bfe6cc;color:#1e6b3a;display:block}
+.un-msg.bad{background:#fdeaea;border-color:#f6c9c9;color:#b42318;display:block}
+.un-msg.info{display:block;color:var(--body)}
+.un-subtabs{display:flex;gap:8px;margin:12px 0 4px}
+.un-pane{display:none}.un-pane.on{display:block}
 .pwreason{font-size:11.5px;line-height:1.5;color:var(--body);white-space:normal;max-width:260px}
 .pwreason .bad{color:var(--redink)}
 """
@@ -5400,6 +5453,9 @@ var API = INIT.api || '/api/price';
 var DAYS = [], ROWS = [], TOT = {}, SEL = null, LAST = null, CH = null, MCH = null;
 var RT = null, SNAP = null, PROBE_BUSY = false;
 var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '';
+var WATCH_LIST = (INIT.watchlist || []).slice(), WATCH_SET = {};
+WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
 var CUR_TAB = INIT.tab || 'live';
 var PENDING = [], PENDING_FORCE = false;
 var SORT = {k:'amt', d:-1};
@@ -5500,6 +5556,15 @@ function copyBtn(sku, name, price){
     + ' title="复制商品信息（拥服 ' + esc(rate) + '）"'
     + ' onclick="PW.copy(this,event)">@</button>';
 }
+/* 观察池星标按钮：一键加入/移出观察池（仅对观察池商品逐个去京东联盟查含券到手价） */
+function watchBtn(sku){
+  var s = String(sku == null ? '' : sku);
+  var on = !!WATCH_SET[s];
+  return '<button type="button" class="pwwatch' + (on ? ' on' : '') + '"'
+    + ' data-wsku="' + esc(s) + '"'
+    + ' title="' + (on ? '已在观察池（点击移出）' : '加入观察池（去京东联盟查含券到手价）') + '"'
+    + ' onclick="PW.toggleWatch(this,event)">' + (on ? '★' : '☆') + '</button>';
+}
 function fallbackCopy(txt){
   try {
     var ta = document.createElement('textarea');
@@ -5525,7 +5590,7 @@ function copyText(txt, done){
     done(fallbackCopy(txt));
   }
 }
-/* 活动图标：只展示秒杀 */
+/* 活动图标：秒杀 + 券后到手价/满减券 */
 var PB_LBL = {seckill:'秒杀'};
 function badges(list, ms){
   list = (list || []).filter(function(b){ return b && b.key === 'seckill'; });
@@ -5538,6 +5603,39 @@ function badges(list, ms){
       + esc(b.label || PB_LBL[b.key] || b.key)
       + (sp !== null ? ' ¥' + fx(sp,2) : '') + '</span>';
   }).join('') + '</span>';
+}
+function realPriceOf(r){
+  var up = num(r.unionPrice);
+  if(up !== null) return up;
+  var pp = num(r.probePrice);
+  if(pp !== null) return pp;
+  var lp = num(r.priceLatest);
+  if(lp !== null) return lp;
+  return num(r.price);
+}
+function priceTags(r){
+  var out = [];
+  var usk = r.unionSeckill || {};
+  var psk = r.probeSeckill || {};
+  var hasSk = !!(usk.on || psk.on || (r.probeBadges || []).some(function(b){ return b && b.key === 'seckill'; }));
+  if(hasSk){
+    var skp = num(usk.price) !== null ? num(usk.price) : num(psk.price);
+    out.push('<span class="pwbadge pb-seckill">秒杀' + (skp !== null ? (' ¥'+fx(skp,2)) : '') + '</span>');
+  }
+  var cpn = r.unionCoupon || r.probeCoupon || '';
+  if(cpn){
+    var tip = r.unionSource === 'cart' ? '购物车同步真实到手价'
+      : (r.unionSource === 'browser' ? '油猴商品页同步真实到手价'
+      : (r.unionSource === 'union_web' ? '京东联盟推广页搜索实时到手价'
+      : (r.unionSource === 'item_page' ? '京东商品页兜底实时到手价' : '京东联盟含券到手价')));
+    out.push('<span class="pwbadge pb-coupon" title="'+esc(tip)+'">'+esc(cpn)+'</span>');
+  } else if(num(r.unionPrice) !== null){
+    var refP = num(r.priceLatest) !== null ? num(r.priceLatest) : num(r.price);
+    if(refP !== null && num(r.unionPrice) < refP - 0.2){
+      out.push('<span class="pwbadge pb-coupon" title="联盟/商品页实时含券到手价">到手价</span>');
+    }
+  }
+  return out.length ? ('<span class="pwbadges">' + out.join('') + '</span>') : '';
 }
 /* 探寻原因：秒杀标识 + 商品页价与昨日同刻的价差 */
 function probeReason(r){
@@ -5631,18 +5729,21 @@ function rowHtml(r){
   var dodSub = r.prevSameTime ? 'vs 昨天同刻'
              : (dod !== null ? 'vs ' + String(r.prevDay||'').slice(5)
                              : (r.prevDay ? '上次有价 ' + String(r.prevDay).slice(5) : '仅 1 天有价'));
-  // 有商品页价就用商品页价，不再展示商智最新价
-  var pp = num(r.probePrice);
-  var showPrice = pp !== null ? pp : r.priceLatest;
+  // 价格优先级：联盟/浏览器真实含券到手价 > 商品页探寻价 > 商智成交均价
+  var up = num(r.unionPrice), pp = num(r.probePrice);
+  var showPrice = realPriceOf(r);
+  var tagHtml = priceTags(r);
+  var szDiff = (up !== null && num(r.priceLatest) !== null && Math.abs(up - num(r.priceLatest)) > 0.15)
+    ? (' · 商智 ' + money(r.priceLatest)) : '';
   return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)">'
-    + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+img
+    + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+watchBtn(r.skuId)+img
       + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(shortName(r.itemName)||r.itemName||'—')+'</div>'
       + '<div class="id">'+skuLink(r.skuId)+'</div></div></div></td>'
     + '<td><span class="pwcur">'+money(showPrice)+'</span>'
-      + (pp !== null ? ' '+badges(r.probeBadges, r.probeSeckill) : '')
+      + (tagHtml ? ' '+tagHtml : '')
       + '<div class="pwsub">'+esc(String(r.latestDay||'').slice(5))
       + (r.realtime ? ' <span class="pwrt">实时</span>' : '')
-      + ' · '+cnt(r.priceDays)+'天有价</div></td>'
+      + szDiff + ' · '+cnt(r.priceDays)+'天</div></td>'
     + '<td>'+money(r.supplyGross)+'</td>'
     + '<td>'+pctCell(r.changeDodPct, dodExtra)
       + '<div class="pwsub">'+esc(dodSub)+'</div></td>'
@@ -5683,6 +5784,7 @@ function _matchQ(text, q){
 function render(){
   var kw = ($('pwFilter') ? $('pwFilter').value : '').trim();
   var list = ROWS.filter(function(r){
+    if(WATCH_ONLY && !WATCH_SET[String(r.skuId)]) return false;
     if(!kw) return true;
     return _matchQ(String(r.skuId||'') + ' ' + String(r.itemName||''), kw);
   });
@@ -5697,9 +5799,10 @@ function render(){
   });
   $('pwHead').innerHTML = head();
   $('pwBody').innerHTML = list.map(rowHtml).join('')
-    || '<tr><td colspan="'+COLS.length+'" class="l pwempty">没有匹配的商品</td></tr>';
+    || '<tr><td colspan="'+COLS.length+'" class="l pwempty">'
+       + (WATCH_ONLY ? '观察池里暂无匹配商品（点商品行左侧 ☆ 可加入观察池）' : '没有匹配的商品') + '</td></tr>';
   $('pwCount').textContent = '共 ' + ROWS.length + ' 个有成交的 SKU'
-    + (list.length !== ROWS.length ? ('，筛选后 ' + list.length + ' 行') : '');
+    + (list.length !== ROWS.length ? ('，当前显示 ' + list.length + ' 行') : '');
 }
 
 function kpiBox(label, val, sub){
@@ -5765,16 +5868,19 @@ function cover(){
 
 function skBannerHtml(sk){
   if(!sk) return '';
-  var stTxt = sk.status === 'active' ? '今日秒杀进行中'
+  var stTxt = sk.status === 'active' ? (sk.probeSeckill ? '实测秒杀中' : '今日已降价（命中周期）')
     : (sk.status === 'today' ? '预计今日秒杀'
+    : (sk.status === 'pending' ? '今日暂常规价（晚场或轮空）'
+    : (sk.status === 'missed' ? '今日实测未开秒杀'
     : (sk.status === 'tomorrow' ? '预计明日秒杀 ('+sk.targetDate.slice(5)+')'
-    : ('预计 '+sk.eta+' 天后秒杀 ('+sk.targetDate.slice(5)+')')));
+    : ('预计 '+sk.eta+' 天后秒杀 ('+sk.targetDate.slice(5)+')')))));
   return '<div class="skbanner">'
     + '<span class="skst skst-'+sk.status+'">'+stTxt+'</span>'
-    + '<span>周期 <b>每 '+sk.period+' 天</b>（近 '+sk.totalGaps+' 次命中 '+sk.exactHits+' 次 · '+sk.confidence+'置信度）</span>'
+    + '<span>周期 <b>每 '+sk.period+' 天</b>（近 '+sk.totalGaps+' 次命中 '+sk.exactHits+' 次 · '+sk.confidence+'置信度'
+    + (sk.qtyRatio >= 1.2 ? (' · 销量 '+fx(sk.qtyRatio,1)+'×') : '') + '）</span>'
     + (sk.probeVerified ? '<span class="skver">商品页秒杀已验证</span>' : '')
     + '<span>常规价 <b>'+money(sk.normalPrice)+'</b> → 预计秒杀价 <b class="down">'+money(sk.estSeckillPrice)+'</b>（'+fx(sk.dropPct,1)+'%）</span>'
-    + (sk.status === 'active' ? ('<span>下次周期 <b>'+sk.nextDate.slice(5)+'</b></span>') : '')
+    + (sk.status === 'active' || sk.status === 'missed' ? ('<span>下次周期 <b>'+sk.nextDate.slice(5)+'</b></span>') : '')
     + '</div>';
 }
 
@@ -5782,18 +5888,25 @@ function detail(r){
   $('pwDetail').style.display = '';
   $('pwDTitle').textContent = shortName(r.itemName) || r.itemName || r.skuId;
   $('pwDTitle').title = r.itemName || '';
-  var pp = num(r.probePrice);
+  var dpBtn = $('pwDetailProbe');
+  if(dpBtn) dpBtn.setAttribute('data-sku', String(r.skuId));
+  var up = num(r.unionPrice), pp = num(r.probePrice);
+  var showP = realPriceOf(r);
   var sk = SK_MAP[String(r.skuId)] || null;
+  var srcLbl = up !== null ? (r.unionSource === 'cart' ? '购物车到手价 · ' : (r.unionSource === 'browser' ? '商品页到手价 · ' : '联盟到手价 · '))
+             : (pp !== null ? '商品页 · ' : '');
   $('pwDSub').innerHTML = 'SKU '+skuLink(r.skuId)
-    + '　最新 <b>'+money(pp!==null?pp:r.priceLatest)+'</b>'
-    + '（'+(pp!==null?'商品页 · ':'')+esc(r.latestDay||'—')
+    + '　最新 <b>'+money(showP)+'</b>'
+    + '（'+srcLbl+esc(r.latestDay||'—')
     + (r.realtime ? ' 实时' : '') + '）'
+    + (priceTags(r) ? ('　'+priceTags(r)) : '')
+    + (up !== null && num(r.priceLatest) !== null ? ('　商智均价 '+money(r.priceLatest)) : '')
     + '　区间均价 <b>'+money(r.priceAvg)+'</b>'
     + '　区间价带 '+money(r.priceMin)+' ~ '+money(r.priceMax)
     + '　成交 '+cnt(r.qty)+' 件 / '+money(r.amt)
     + '　访客 '+cnt(r.uv)
-    + (pp!==null
-        ? ('　'+badges(r.probeBadges, r.probeSeckill)+'　<span class="pwsub">'+probeReason(r)+'</span>')
+    + (pp!==null && up===null
+        ? ('　<span class="pwsub">'+probeReason(r)+'</span>')
         : (r.probeError ? ('　商品页：<span class="down">'+esc(r.probeError)+'</span>') : ''))
     + skBannerHtml(sk);
   drawChartOn($('pwChart'), false, DAYS, r.spark, r.sparkQty, r.priceAvg, sk);
@@ -5922,12 +6035,13 @@ function openChartModal(sid){
   var modal = $('pwChartModal');
   if(!modal) return;
   var name = (r && r.itemName) || (sk && sk.itemName) || sid;
-  var showP = r ? (num(r.probePrice) !== null ? num(r.probePrice) : r.priceLatest)
-                : (sk ? sk.latestPrice : null);
+  var showP = r ? realPriceOf(r) : (sk ? sk.latestPrice : null);
   $('pwModalTitle').textContent = shortName(name) || name;
   $('pwModalTitle').title = name;
   $('pwModalCopy').innerHTML = copyBtn(sid, name, showP);
   $('pwModalJump').setAttribute('data-sku', sid);
+  var mpBtn = $('pwModalProbe');
+  if(mpBtn) mpBtn.setAttribute('data-sku', sid);
   var subBits = ['SKU ' + skuLink(sid)];
   if(r){
     subBits.push('最新 <b>' + money(showP) + '</b>（' + esc(r.latestDay || '—') + '）');
@@ -5993,7 +6107,13 @@ function load(acc, s, e, isCustom){
       } else {
         msg('已读取本地商智明细（未请求京东）。点任意商品看逐日曲线与秒杀规律。');
       }
+      if(j.watchlist){
+        WATCH_LIST = j.watchlist.slice();
+        WATCH_SET = {};
+        WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      }
       render(); kpis(); cover();
+      renderWatch();
       loadRt(acc);
       loadSnap(acc);
       loadForecast(acc);
@@ -6014,8 +6134,9 @@ function loadForecast(acc){
       SK = j; SK_MAP = {};
       (j.rows || []).forEach(function(x){ SK_MAP[String(x.skuId)] = x; });
       var sm = j.summary || {};
-      m.innerHTML = '基于近 <b>' + cnt(j.lookback) + '</b> 天逐日前台价，识别出 <b>' + cnt(sm.total) + '</b> 个周期秒杀 SKU'
-        + '（高置信度 <b>' + cnt(sm.high) + '</b> 个 · 商品页已验证 <b>' + cnt(sm.verified) + '</b> 个）'
+      m.innerHTML = '基于近 <b>' + cnt(j.lookback) + '</b> 天局部 V 型降价 + 销量放量识别，筛出 <b>' + cnt(sm.total) + '</b> 个真周期秒杀 SKU'
+        + '（高置信 <b>' + cnt(sm.high) + '</b> 个 · 商品页已验证 <b>' + cnt(sm.verified) + '</b> 个'
+        + (sm.paused ? (' · 已剔除近期改价 <b>' + cnt(sm.paused) + '</b> 个') : '') + '）'
         + '　今日 <b class="down">' + cnt(sm.today) + '</b> 个（进行中 ' + cnt(sm.active) + '）'
         + ' · 明日 <b>' + cnt(sm.tomorrow) + '</b> 个';
       var tb = $('tabBadgeSk');
@@ -6064,24 +6185,50 @@ function renderForecast(){
   box.innerHTML = '<div class="tblwrap long" style="margin-top:10px"><table><thead><tr>'
     + '<th class="l noSort">商品</th>'
     + '<th class="l noSort">预测状态</th>'
-    + '<th class="l noSort">周期规律</th>'
-    + '<th class="n noSort">常规价</th>'
-    + '<th class="n noSort">预计秒杀价</th>'
+    + '<th class="l noSort">周期规律与依据</th>'
+    + '<th class="n noSort">常规价 / 预计秒杀价</th>'
+    + '<th class="l noSort">今日前台实测</th>'
     + '<th class="l noSort">近期历史秒杀日</th>'
     + '<th class="n noSort">下次周期</th>'
     + '</tr></thead><tbody>'
     + list.map(function(x){
         var img = x.img ? '<img src="'+esc(x.img)+'" alt="" loading="lazy">' : '<span class="pwph"></span>';
-        var stLbl = x.status === 'active' ? '今日进行中'
+        var stLbl = x.status === 'active' ? (x.probeSeckill ? '实测秒杀中' : '今日已降价')
           : (x.status === 'today' ? '预计今日'
+          : (x.status === 'pending' ? '今日暂常规价'
+          : (x.status === 'missed' ? '今日实测未开'
           : (x.status === 'tomorrow' ? ('明日 ' + x.targetDate.slice(5))
-          : (x.eta + '天后 ' + x.targetDate.slice(5))));
+          : (x.eta + '天后 ' + x.targetDate.slice(5))))));
         var chips = (x.historyDips || []).map(function(h){
           var isTd = (h.day === SK.today);
           return '<span class="skchip'+(isTd?' today':'')+'" title="'+esc(h.day)+' 前台价 '+money(h.price)+'（'+fx(h.dropPct,1)+'%）">'
             + esc(h.day.slice(5)) + '</span>';
         }).join('');
-        var showP = num(x.latestPrice) !== null ? x.latestPrice : x.normalPrice;
+        var showP = num(x.probePrice) !== null ? x.probePrice
+                  : (num(x.todayPrice) !== null ? x.todayPrice
+                  : (num(x.latestPrice) !== null ? x.latestPrice : x.normalPrice));
+        var liveHtml = '';
+        if(x.probeSeckill){
+          var skp = num(x.probeSeckill.price) !== null ? x.probeSeckill.price : x.probePrice;
+          var rem = x.probeSeckill.remainSeconds ? (' · 剩' + fx(x.probeSeckill.remainSeconds / 3600, 1) + 'h') : '';
+          liveHtml = '<span class="pwbadge pb-seckill">秒杀 ' + money(skp) + '</span>'
+            + '<div class="pwsub">商品页已实测' + rem + '</div>';
+        } else if(num(x.probePrice) !== null){
+          liveHtml = '<span class="pwcur">' + money(x.probePrice) + '</span>'
+            + '<div class="pwsub">商品页实测（无秒杀）</div>';
+        } else if(num(x.todayPrice) !== null){
+          var dropToday = x.normalPrice ? ((x.todayPrice - x.normalPrice) / x.normalPrice * 100) : 0;
+          liveHtml = '<span class="pwcur'+(dropToday <= -3.5 ? ' down' : '')+'">' + money(x.todayPrice) + '</span>'
+            + (x.eta === 0 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验是否开秒杀">核验</button>' : '')
+            + '<div class="pwsub">商智实时 · ' + cnt(x.todayQty) + '件'
+            + (dropToday <= -3.5 ? (' (' + fx(dropToday, 1) + '%)') : ' (常规价)') + '</div>';
+        } else {
+          liveHtml = '<span class="flat">今日暂无成交</span>'
+            + (x.eta === 0 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验是否开秒杀">核验</button>' : '');
+        }
+        var evSub = [];
+        if(x.qtyRatio >= 1.2) evSub.push('销量 ' + fx(x.qtyRatio, 1) + '×');
+        if(x.dipSpreadPct !== null && x.dipSpreadPct !== undefined) evSub.push('低价波动 ±' + fx(x.dipSpreadPct, 1) + '%');
         return '<tr class="pwrow" data-sku="'+esc(x.skuId)+'" onclick="PW.openModal(\''+esc(x.skuId)+'\')">'
           + '<td class="l"><div class="pwsku">'+copyBtn(x.skuId, x.itemName, showP)+img
             + '<div><div class="nm" title="'+esc(x.itemName)+'">'+esc(shortName(x.itemName)||x.skuId)+'</div>'
@@ -6089,16 +6236,30 @@ function renderForecast(){
           + '<td class="l"><span class="skst skst-'+x.status+'">'+stLbl+'</span></td>'
           + '<td class="l"><b>每 '+x.period+' 天</b>'
             + '<span class="skconf '+(x.confidence==='高'?'skconf-hi':'skconf-mid')+'">'+x.confidence+' ('+x.exactHits+'/'+x.totalGaps+')</span>'
-            + (x.probeVerified ? '<span class="skver" title="商品页已验证京东秒杀：'+esc((x.probeDates||[]).join('、'))+'">已验证</span>' : '')
+            + (x.probeVerified ? '<span class="skver" title="历史商品页已验证京东秒杀：'+esc((x.probeDates||[]).join('、'))+'">已验证</span>' : '')
+            + (evSub.length ? '<div class="pwsub">'+evSub.join(' · ')+'</div>' : '')
             + '</td>'
-          + '<td>'+money(x.normalPrice)+'</td>'
-          + '<td><span class="pwcur down">'+money(x.estSeckillPrice)+'</span>'
+          + '<td><span>'+money(x.normalPrice)+'</span> → <span class="pwcur down">'+money(x.estSeckillPrice)+'</span>'
             + '<div class="pwsub">'+fx(x.dropPct,1)+'% · -'+fx(x.dropYuan,2)+'元</div></td>'
+          + '<td class="l">'+liveHtml+'</td>'
           + '<td class="l"><div class="skchips">'+chips+'</div></td>'
           + '<td><b>'+esc(x.nextDate.slice(5))+'</b></td>'
           + '</tr>';
       }).join('')
     + '</tbody></table></div>';
+  // 近期已改常规价而自动剔除的 SKU 透明展示（折叠条）
+  var paused = SK.paused || [];
+  if(paused.length){
+    box.innerHTML += '<details class="skpaused"><summary>已自动移出 ' + paused.length
+      + ' 个「近期改常规价 / 原周期暂停」的商品（点击查看）</summary>'
+      + '<div class="skpaused-list">'
+      + paused.map(function(p){
+          return '<span class="skpaused-item" onclick="PW.openModal(\''+esc(p.skuId)+'\')" title="'+esc(p.itemName)+'｜'+esc(p.reason)+'">'
+            + '<b>'+esc(shortName(p.itemName)||p.skuId)+'</b>'
+            + '<span class="pwsub">原每'+p.period+'天 · '+money(p.oldBase)+' → 常态 '+money(p.newBase)+'</span></span>';
+        }).join('')
+      + '</div></details>';
+  }
 }
 
 /* 今日实时：商智 realtime 口径（今天 00:00 到此刻，对比昨天同一时刻）
@@ -6141,6 +6302,8 @@ function loadRt(acc){
         return p !== null && c !== null && Math.abs(p - c) > 1;
       });
       function frontOf(r){
+        var up = num(r.unionPrice);
+        if(up !== null) return up;
         var pp = num(r.probePrice);
         return pp !== null ? pp : num(r.price);
       }
@@ -6175,16 +6338,16 @@ function loadRt(acc){
           + '<th class="n noSort">今日件数</th>'
           + '</tr></thead><tbody>'
           + items.map(function(r){
-              var pp = num(r.probePrice), sp = num(r.price);
-              var front = (pp !== null ? pp : sp);
+              var front = frontOf(r);
               var cmp = num(r.cmpPrice);
               var d = (front !== null && cmp !== null) ? front - cmp : null;
               var extra = d === null ? '' : ((d > 0 ? '+' : '') + fx(d, 2) + ' 元');
               var pct = (d !== null && cmp) ? (d / cmp * 100) : r.changePct;
+              var tag = priceTags(r) || badges(r.probeBadges, r.probeSeckill);
               return '<tr class="pwrow" data-sku="' + esc(r.skuId)
                 + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
                 + '<td class="l"><div class="pwitemcell">'
-                + copyBtn(r.skuId, r.itemName, front)
+                + copyBtn(r.skuId, r.itemName, front) + watchBtn(r.skuId)
                 + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">'
                 + esc(shortName(r.itemName) || r.skuId) + '</div>'
                 + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
@@ -6193,7 +6356,7 @@ function loadRt(acc){
                 + '</td>'
                 + '<td>' + money(r.cmpPrice) + '</td>'
                 + '<td>' + pctCell(pct, extra) + '</td>'
-                + '<td class="l">' + badges(r.probeBadges, r.probeSeckill) + '</td>'
+                + '<td class="l">' + tag + '</td>'
                 + '<td>' + cnt(r.qty) + '</td></tr>';
             }).join('')
           + '</tbody></table></div></div>';
@@ -6268,18 +6431,15 @@ function qtyRank(j){
       + '<th class="n noSort">今日前台价</th></tr></thead><tbody>'
       + items.map(function(x){
           var r = x.r;
-          var pp = num(r.probePrice), sp = num(r.price);
+          var front = realPriceOf(r);
           var dcls = x.d > 0 ? 'up' : (x.d < 0 ? 'down' : 'flat');
           var dtxt = (x.d > 0 ? '+' : '') + cnt(x.d);
           var pct = x.pct !== null ? pctCell(x.pct, '') : '<span class="flat">新增</span>';
-          var hasBadge = (r.probeBadges && r.probeBadges.length)
-            || (r.probeSeckill && num(r.probeSeckill.price) !== null);
-          var priceCell = pp !== null
-            ? (money(pp) + (hasBadge ? ' ' + badges(r.probeBadges, r.probeSeckill) : ''))
-            : money(sp);
+          var tag = priceTags(r);
+          var priceCell = money(front) + (tag ? (' ' + tag) : '');
           return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
             + '<td class="l"><div class="pwitemcell">'
-            + copyBtn(r.skuId, r.itemName, pp !== null ? pp : sp)
+            + copyBtn(r.skuId, r.itemName, front) + watchBtn(r.skuId)
             + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.skuId) + '</div>'
             + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
             + '<td>' + cnt(x.q) + '</td><td>' + cnt(x.c) + '</td>'
@@ -6351,17 +6511,20 @@ function afterProbe(){
   }
   loadRt($('pwAcc').value);
   loadSnap($('pwAcc').value);
+  loadForecast($('pwAcc').value);
 }
 
 function pollProbe(){
-  var m = $('pwRtMsg');
+  var m = $('pwRtMsg'), sm = $('pwSkMsg');
   fetch('/api/price/probe/status', {cache:'no-store'})
     .then(function(r){ return r.json(); })
     .then(function(s){
       if(s.active){
-        if(m) m.textContent = '探寻中 ' + cnt(s.done) + '/' + cnt(s.total)
+        var txt = '商品页核验中 ' + cnt(s.done) + '/' + cnt(s.total)
           + '（成功 ' + cnt(s.okCount) + ' / 失败 ' + cnt(s.failCount) + '）'
           + (s.current ? (' · ' + s.current) : '') + '…';
+        if(m) m.textContent = txt;
+        if(sm && CUR_TAB === 'seckill') sm.textContent = txt;
         setTimeout(pollProbe, 2500);
         return;
       }
@@ -6473,7 +6636,7 @@ function loadSnap(acc){
 }
 
 function setTab(name){
-  if(['live', 'seckill', 'table'].indexOf(name) < 0) name = 'live';
+  if(['live', 'watch', 'seckill', 'table'].indexOf(name) < 0) name = 'live';
   CUR_TAB = name;
   var tabs = document.querySelectorAll('.pwTab');
   for(var i = 0; i < tabs.length; i++){
@@ -6485,7 +6648,162 @@ function setTab(name){
   }
   try { sessionStorage.setItem('pwTab', name); } catch(e) {}
   if(name === 'table' && CH){ setTimeout(function(){ CH.resize(); }, 20); }
+  if(name === 'watch'){ renderWatch(); loadWatchStatus(); }
   if(LAST) syncUrl($('pwAcc').value, $('pwStart').value, $('pwEnd').value, !!INIT.custom);
+}
+
+/* ---------------------------------------------------------------- 观察池（京东联盟逐个查含券到手价） */
+function syncWatchBadges(){
+  var n = WATCH_LIST.length;
+  var tb = $('tabBadgeWatch');
+  if(tb){ tb.textContent = String(n); tb.className = 'pill' + (n ? ' hot' : ''); }
+  var fc = $('pwWatchFilterChip');
+  if(fc){ fc.textContent = '★ 只看观察池 (' + n + ')'; fc.classList.toggle('on', WATCH_ONLY); }
+  var topBtn = $('pwWatchTopBtn');
+  if(topBtn){ topBtn.textContent = '查观察池到手价 (' + n + ')'; }
+  var stars = document.querySelectorAll('button.pwwatch[data-wsku]');
+  for(var i = 0; i < stars.length; i++){
+    var sid = stars[i].getAttribute('data-wsku');
+    var on = !!WATCH_SET[sid];
+    stars[i].classList.toggle('on', on);
+    stars[i].textContent = on ? '★' : '☆';
+    stars[i].title = on ? '已在观察池（点击移出）' : '加入观察池（去京东联盟查含券到手价）';
+  }
+}
+
+function renderWatch(){
+  syncWatchBadges();
+  var box = $('pwWatchBody'), accEl = $('pwWatchAcc');
+  if(accEl) accEl.textContent = '账号：' + WATCH_ACC_LABEL;
+  if(!box) return;
+  if(!WATCH_LIST.length){
+    box.innerHTML = '<div class="pwempty">观察池还是空的。可在上方输入商品名/SKU 添加，或在「价格变化 / 今日盯盘」任意行点击左侧 ☆ 加入。</div>';
+    return;
+  }
+  var rowMap = {};
+  ROWS.forEach(function(r){ rowMap[String(r.skuId)] = r; });
+  var html = '<div class="tblwrap"><table><thead><tr>'
+    + '<th class="l noSort">观察商品</th>'
+    + '<th class="n noSort">联盟真实到手价</th>'
+    + '<th class="n noSort">原价 / 标价</th>'
+    + '<th class="n noSort">商智成交均价</th>'
+    + '<th class="n noSort">券差价</th>'
+    + '<th class="n noSort">采购价</th>'
+    + '<th class="n noSort">区间件数</th>'
+    + '<th class="n noSort">操作</th>'
+    + '</tr></thead><tbody>';
+  WATCH_LIST.forEach(function(sid){
+    var s = String(sid);
+    var r = rowMap[s] || {};
+    var td = WATCH_TODAY[s] || null;
+    var name = r.itemName || (td && td.name) || ('SKU ' + s);
+    var img = r.img ? '<img src="'+esc(r.img)+'" alt="" loading="lazy">' : '<span class="pwph"></span>';
+    var up = td ? num(td.finalPrice) : num(r.unionPrice);
+    var lp = td ? num(td.listPrice) : num(r.unionListPrice);
+    var cpn = (td && td.couponLabel) || r.unionCoupon || r.probeCoupon || '';
+    var src = (td && td.source) || r.unionSource || '';
+    var uat = (td && td.at) || r.unionAt || '';
+    var sz = num(r.priceLatest);
+    var front = up !== null ? up : (num(r.probePrice) !== null ? num(r.probePrice) : sz);
+    var diff = (up !== null && sz !== null) ? (up - sz) : null;
+    var diffHtml = '<span class="flat">—</span>';
+    if(diff !== null){
+      if(diff < -0.05) diffHtml = '<span class="wl-diff save">' + fx(diff, 2) + ' 元</span>';
+      else if(diff > 0.05) diffHtml = '<span class="wl-diff high">+' + fx(diff, 2) + ' 元</span>';
+      else diffHtml = '<span class="flat">持平</span>';
+    }
+    var srcTag = '';
+    if(src === 'union_web') srcTag = '<span class="wl-src u">联盟页</span>';
+    else if(src === 'item_page') srcTag = '<span class="wl-src">商品页</span>';
+    else if(src === 'cart') srcTag = '<span class="wl-src u">购物车</span>';
+    else if(src === 'browser') srcTag = '<span class="wl-src u">油猴</span>';
+    var priceHtml = up !== null
+      ? ('<span class="pwcur">' + money(up) + '</span>'
+         + (cpn ? (' <span class="pwbadge pb-coupon">' + esc(cpn) + '</span>') : '')
+         + '<div class="pwsub">' + srcTag + (uat ? (' ' + esc(String(uat).slice(11, 16))) : '') + '</div>')
+      : '<span class="flat">今日未查</span><div class="pwsub">点右侧「查价」</div>';
+    html += '<tr class="pwrow" data-sku="' + esc(s) + '" onclick="PW.openModal(\'' + esc(s) + '\')">'
+      + '<td class="l"><div class="pwsku">' + copyBtn(s, name, front) + watchBtn(s) + img
+      + '<div><div class="nm" title="' + esc(name) + '">' + esc(shortName(name) || name) + '</div>'
+      + '<div class="id">' + skuLink(s) + '</div></div></div></td>'
+      + '<td>' + priceHtml + '</td>'
+      + '<td>' + (lp !== null ? money(lp) : '<span class="flat">—</span>') + '</td>'
+      + '<td>' + (sz !== null ? money(sz) : '<span class="flat">—</span>')
+        + (r.latestDay ? ('<div class="pwsub">' + esc(String(r.latestDay).slice(5)) + '</div>') : '') + '</td>'
+      + '<td>' + diffHtml + '</td>'
+      + '<td>' + money(r.supplyGross) + '</td>'
+      + '<td>' + cnt(r.qty) + '</td>'
+      + '<td onclick="event.stopPropagation()">'
+        + '<button type="button" class="btn sec mini" onclick="PW.syncWatch(\'' + esc(s) + '\')">查价</button> '
+        + '<button type="button" class="btn ghost mini" onclick="PW.removeWatch(\'' + esc(s) + '\')">移出</button>'
+      + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  box.innerHTML = html;
+}
+
+function loadWatchStatus(){
+  fetch('/api/price/watchlist/status', {cache:'no-store'})
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if(!j) return;
+      if(Array.isArray(j.watchlist)){
+        WATCH_LIST = j.watchlist.slice();
+        WATCH_SET = {};
+        WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      }
+      if(j.todayRows) WATCH_TODAY = j.todayRows;
+      if(j.accountLabel) WATCH_ACC_LABEL = j.accountLabel;
+      var wm = $('pwWatchMsg');
+      if(wm){
+        if(j.active){
+          wm.textContent = j.message || ('正在查询 ' + cnt(j.done) + '/' + cnt(j.total) + '…');
+          wm.style.color = 'var(--primary)';
+        } else if(j.error){
+          wm.textContent = '上次查询出错：' + j.error;
+          wm.style.color = 'var(--redink)';
+        } else if(j.message){
+          wm.textContent = j.message + (j.finishedAt ? ('（' + String(j.finishedAt).slice(11, 16) + '）') : '');
+          wm.style.color = 'var(--muted)';
+        } else {
+          wm.textContent = '共 ' + WATCH_LIST.length + ' 个观察商品，今日已查 ' + cnt(j.todayMatched) + ' 个。点「去京东联盟查全部」逐个查询真实含券到手价（每个间隔约 4 秒，低频防风控）。';
+          wm.style.color = 'var(--muted)';
+        }
+      }
+      renderWatch();
+      if(j.active && !WATCH_POLLING){
+        WATCH_POLLING = true;
+        pollWatch();
+      }
+    }).catch(function(){});
+}
+
+function pollWatch(){
+  setTimeout(function(){
+    fetch('/api/price/watchlist/status', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(j.todayRows) WATCH_TODAY = j.todayRows;
+        var wm = $('pwWatchMsg');
+        if(j.active){
+          if(wm){ wm.textContent = j.message || ('查询中 ' + cnt(j.done) + '/' + cnt(j.total) + '…'); wm.style.color = 'var(--primary)'; }
+          msg(j.message || '正在去京东联盟查询观察池商品…');
+          renderWatch();
+          pollWatch();
+          return;
+        }
+        WATCH_POLLING = false;
+        if(wm){
+          wm.textContent = j.error ? ('查询失败：' + j.error) : (j.message || '观察池查询完成');
+          wm.style.color = j.error ? 'var(--redink)' : '#1e6b3a';
+        }
+        msg(j.error ? ('观察池查价失败：' + j.error) : (j.message || '观察池到手价已更新'), !!j.error);
+        refreshUnionBtn();
+        // 刷新主数据让「价格变化」「今日盯盘」「观察池」全部带上最新券后价
+        window.PW.run(!!INIT.custom);
+      })
+      .catch(function(){ WATCH_POLLING = false; });
+  }, 2200);
 }
 
 window.PW = {
@@ -6547,6 +6865,129 @@ window.PW = {
   },
   renderForecast: renderForecast,
   render: render,
+  toggleWatch: function(btn, ev){
+    if(ev) ev.stopPropagation();
+    var sid = btn.getAttribute('data-wsku') || '';
+    if(!sid) return;
+    fetch('/api/price/watchlist/toggle', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({skuId: sid})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ msg(j.error || '操作失败', true); return; }
+      WATCH_LIST = (j.skus || []).slice();
+      WATCH_SET = {};
+      WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      syncWatchBadges();
+      renderWatch();
+      if(WATCH_ONLY) render();
+      msg(j.inPool ? ('已加入观察池：SKU ' + sid) : ('已移出观察池：SKU ' + sid));
+    }).catch(function(e){ msg('观察池更新失败：' + e, true); });
+  },
+  addWatch: function(sku){
+    var inp = $('pwWatchAdd'), drop = $('pwWatchDrop');
+    var raw = sku || (inp ? inp.value.trim() : '');
+    if(!raw){ msg('请输入 SKU 编号或从下拉列表选择商品', true); return; }
+    var sid = raw;
+    if(!/^\d+$/.test(sid)){
+      // 按关键词匹配第一条本店 SKU
+      var hit = null;
+      for(var i = 0; i < ROWS.length; i++){
+        if(_matchQ(String(ROWS[i].skuId) + ' ' + String(ROWS[i].itemName || ''), raw)){
+          hit = ROWS[i]; break;
+        }
+      }
+      if(!hit){ msg('未找到匹配的商品：' + raw, true); return; }
+      sid = String(hit.skuId);
+    }
+    fetch('/api/price/watchlist/add', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({skuId: sid})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ msg(j.error || '加入失败', true); return; }
+      WATCH_LIST = (j.skus || []).slice();
+      WATCH_SET = {};
+      WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      if(inp) inp.value = '';
+      if(drop) drop.classList.remove('on');
+      renderWatch();
+      msg('已加入观察池：SKU ' + sid);
+    }).catch(function(e){ msg('加入观察池失败：' + e, true); });
+  },
+  removeWatch: function(sku){
+    fetch('/api/price/watchlist/remove', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({skuId: String(sku || '')})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ msg(j.error || '移出失败', true); return; }
+      WATCH_LIST = (j.skus || []).slice();
+      WATCH_SET = {};
+      WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      renderWatch();
+      if(WATCH_ONLY) render();
+      msg('已从观察池移出：SKU ' + sku);
+    }).catch(function(e){ msg('移出失败：' + e, true); });
+  },
+  watchSuggest: function(){
+    var inp = $('pwWatchAdd'), drop = $('pwWatchDrop');
+    if(!inp || !drop) return;
+    var q = inp.value.trim();
+    if(!q){ drop.classList.remove('on'); drop.innerHTML = ''; return; }
+    var hits = ROWS.filter(function(r){
+      return _matchQ(String(r.skuId || '') + ' ' + String(r.itemName || ''), q);
+    }).slice(0, 10);
+    if(!hits.length){
+      if(/^\d{5,}$/.test(q)){
+        drop.innerHTML = '<div class="wl-opt" onclick="PW.addWatch(\'' + esc(q) + '\')">'
+          + '<span class="wlo-nm">直接加入 SKU ' + esc(q) + '</span>'
+          + '<span class="wlo-tag">+ 加入</span></div>';
+        drop.classList.add('on');
+      } else {
+        drop.classList.remove('on');
+      }
+      return;
+    }
+    drop.innerHTML = hits.map(function(r){
+      var s = String(r.skuId);
+      var on = !!WATCH_SET[s];
+      return '<div class="wl-opt" onclick="PW.addWatch(\'' + esc(s) + '\')">'
+        + '<span class="wlo-nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.itemName) + '</span>'
+        + '<span class="wlo-id">' + esc(s) + '</span>'
+        + '<span class="wlo-tag">' + (on ? '已在池中' : '+ 加入') + '</span></div>';
+    }).join('');
+    drop.classList.add('on');
+  },
+  toggleWatchFilter: function(){
+    WATCH_ONLY = !WATCH_ONLY;
+    syncWatchBadges();
+    render();
+  },
+  syncWatch: function(singleSku){
+    var payload = singleSku ? {skus: [String(singleSku)]} : {};
+    var wm = $('pwWatchMsg');
+    if(wm){
+      wm.textContent = singleSku
+        ? ('正在启动京东联盟查价：SKU ' + singleSku + '…')
+        : ('正在启动京东联盟逐个查价（共 ' + WATCH_LIST.length + ' 个观察池商品）…');
+      wm.style.color = 'var(--primary)';
+    }
+    msg('正在启动京东联盟观察池查价…');
+    fetch('/api/price/watchlist/sync', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){
+        if(wm){ wm.textContent = j.error || '启动失败'; wm.style.color = 'var(--redink)'; }
+        msg('观察池查价未启动：' + (j.error || ''), true);
+        return;
+      }
+      if(wm){ wm.textContent = '已启动：正在用「' + (j.accountLabel || WATCH_ACC_LABEL) + '」逐个查询 ' + j.total + ' 个观察商品…'; }
+      WATCH_POLLING = true;
+      pollWatch();
+    }).catch(function(e){
+      if(wm){ wm.textContent = '启动失败：' + e; wm.style.color = 'var(--redink)'; }
+      msg('观察池查价启动失败：' + e, true);
+    });
+  },
   copy: function(btn, ev){
     if(ev) ev.stopPropagation();
     var sku = btn.getAttribute('data-sku') || '';
@@ -6617,6 +7058,130 @@ window.PW = {
       })
       .catch(function(err){ if(m) m.textContent = '重算失败：' + err; });
   },
+  /* 手动探寻单个 SKU 的商品页真实到手价 */
+  probeOne: function(btn){
+    var sid = btn.getAttribute('data-sku') || '';
+    if(!sid) return;
+    startProbe(sid, true);
+    var sm = $('pwSkMsg');
+    if(sm && CUR_TAB === 'seckill') sm.textContent = '正在打开京东商品页核验 SKU ' + sid + '（约 5 秒）…';
+    msg('正在探寻 SKU ' + sid + ' 的商品页真实到手价（约 5 秒）…');
+  },
+  /* 一键核验今日预测的所有秒杀 SKU（走商品页实测，验证是否真的开启秒杀） */
+  probeSeckill: function(){
+    var list = ((SK && SK.rows) || []).filter(function(x){ return x.eta === 0; });
+    if(!list.length){
+      var sm = $('pwSkMsg');
+      if(sm) sm.textContent = '今日没有待核验的预测秒杀 SKU';
+      return;
+    }
+    var ids = list.map(function(x){ return x.skuId; }).join(',');
+    var sm = $('pwSkMsg');
+    if(sm) sm.textContent = '正在核验今日 ' + list.length + ' 个预测 SKU 的商品页实时价格与秒杀标识…';
+    startProbe(ids, true);
+  },
+  /* 联盟券后价配置与同步弹窗 */
+  openUnion: function(tab){
+    var m = $('pwUnionModal');
+    if(!m) return;
+    m.classList.add('on');
+    window.PW.unionTab(tab || 'openapi');
+    fetch('/api/price/union/config', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j.ok) return;
+        $('unAppKey').value = j.appKey || '';
+        $('unAppSecret').value = '';
+        $('unAppSecret').placeholder = j.hasSecret ? ('已保存：' + j.appSecretMasked + '（留空保持不变）') : '填入开放平台应用的 AppSecret';
+        var st = $('unStatusLine');
+        if(st){
+          st.innerHTML = (j.configured ? '<b class="up">OpenAPI 已配置</b>' : '<b class="down">OpenAPI 未配置</b>')
+            + ' · 今日已缓存真实到手价 <b>' + cnt(j.todayCount) + '</b> 个 SKU'
+            + (j.todayUpdatedAt ? ('（更新于 ' + esc(String(j.todayUpdatedAt).slice(11,16)) + '）') : '');
+        }
+      }).catch(function(){});
+  },
+  closeUnion: function(){
+    var m = $('pwUnionModal');
+    if(m) m.classList.remove('on');
+  },
+  unionTab: function(t){
+    var btns = document.querySelectorAll('#pwUnionModal .un-subtabs .chip');
+    for(var i = 0; i < btns.length; i++) btns[i].classList.toggle('on', btns[i].getAttribute('data-ut') === t);
+    var panes = document.querySelectorAll('#pwUnionModal .un-pane');
+    for(var j = 0; j < panes.length; j++) panes[j].classList.toggle('on', panes[j].getAttribute('data-up') === t);
+  },
+  saveUnion: function(andTest){
+    var ak = ($('unAppKey').value || '').trim();
+    var sec = ($('unAppSecret').value || '').trim();
+    var box = $('unMsg');
+    if(!ak){ box.className='un-msg bad'; box.textContent='请先填写 AppKey'; return; }
+    box.className='un-msg info'; box.textContent='正在保存配置…';
+    fetch('/api/price/union/config', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({appKey: ak, appSecret: sec, account: '', enabled: true})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ box.className='un-msg bad'; box.textContent='保存失败：'+(j.error||''); return; }
+      refreshUnionBtn();
+      if(andTest){ window.PW.testUnion(); }
+      else { box.className='un-msg ok'; box.textContent='已保存配置！可以点击「测试连接」或「立即全店同步」。'; }
+    }).catch(function(e){ box.className='un-msg bad'; box.textContent='保存失败：'+e; });
+  },
+  testUnion: function(){
+    var box = $('unMsg');
+    box.className='un-msg info'; box.textContent='正在用样本 SKU 100153951475（西兰苔 2.5斤）测试联盟 OpenAPI…';
+    fetch('/api/price/union/test', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({appKey: ($('unAppKey').value||'').trim(), appSecret: ($('unAppSecret').value||'').trim()})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){
+        box.className='un-msg bad';
+        box.textContent='测试失败：' + (j.error || '')
+          + (j.authOk ? '' : '\n提示：请确认填写的是京东联盟「导购媒体 / 开放平台应用」的 AppKey 与 AppSecret。');
+        return;
+      }
+      var s = j.sample || {};
+      box.className='un-msg ok';
+      box.textContent = '连接成功（' + j.elapsed + 's）· ' + (j.note || '')
+        + (s.finalPrice ? ('\n样本 西兰苔(100153951475)：到手价 ¥' + s.finalPrice
+            + ' / 标价 ¥' + s.listPrice + (s.couponLabel ? (' / 券 ' + s.couponLabel) : '')) : '');
+    }).catch(function(e){ box.className='un-msg bad'; box.textContent='测试失败：'+e; });
+  },
+  syncUnion: function(){
+    var box = $('unMsg');
+    if(box){ box.className='un-msg info'; box.textContent='正在通过京东联盟 OpenAPI 批量同步全店 SKU 含券到手价（约 2~3 秒）…'; }
+    msg('正在同步京东联盟含券到手价…');
+    fetch('/api/price/union/sync?account=' + encodeURIComponent($('pwAcc').value), {method:'POST'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j.ok){
+          if(box){ box.className='un-msg bad'; box.textContent = j.error || '同步失败'; }
+          msg('联盟同步失败：' + (j.error || ''), true);
+          return;
+        }
+        if(box){ box.className='un-msg ok'; box.textContent = j.message || ('同步完成：' + j.saved + ' 个 SKU'); }
+        msg(j.message || '联盟含券到手价已同步');
+        refreshUnionBtn();
+        window.PW.run(!!INIT.custom);
+      })
+      .catch(function(e){
+        if(box){ box.className='un-msg bad'; box.textContent = '同步失败：' + e; }
+        msg('联盟同步失败：' + e, true);
+      });
+  },
+  copyUserscript: function(btn){
+    fetch('/api/price/userscript.user.js', {cache:'no-store'})
+      .then(function(r){ return r.text(); })
+      .then(function(code){
+        copyText(code, function(ok){
+          if(ok){
+            var old = btn.textContent;
+            btn.textContent = '✓ 已复制油猴脚本';
+            setTimeout(function(){ btn.textContent = old; }, 1600);
+          }
+        });
+      });
+  },
   /* 手动探寻：把当前「今日实时」里所有降价的 SKU 重新去商品页看一遍 */
   probeDrops: function(){
     var drops = ((RT && RT.rows) || []).filter(function(r){
@@ -6685,7 +7250,24 @@ window.addEventListener('resize', function(){
   if(MCH) MCH.resize();
 });
 document.addEventListener('keydown', function(e){
-  if(e.key === 'Escape') closeChartModal();
+  if(e.key === 'Escape'){ closeChartModal(); window.PW.closeUnion(); }
+});
+function refreshUnionBtn(){
+  var btn = $('pwUnionBtn');
+  syncWatchBadges();
+  if(!btn) return;
+  fetch('/api/price/union/config', {cache:'no-store'})
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if(!j.ok) return;
+      btn.textContent = j.todayCount ? ('油猴/API · 已缓存 ' + j.todayCount) : '油猴 / API';
+    }).catch(function(){});
+}
+refreshUnionBtn();
+loadWatchStatus();
+document.addEventListener('click', function(e){
+  var drop = $('pwWatchDrop'), wrap = $('pwWatchAddWrap');
+  if(drop && wrap && !wrap.contains(e.target)) drop.classList.remove('on');
 });
 try {
   var savedTab = INIT.tab || sessionStorage.getItem('pwTab') || 'live';
@@ -7037,15 +7619,18 @@ def price_page(request: Request):
         except ValueError:
             pass
     tab = q.get("tab") or ""
-    if tab not in ("live", "seckill", "table"):
+    if tab not in ("live", "watch", "seckill", "table"):
         tab = ""
     opts = ('<option value="all"%s>全部账号（总览）</option>'
             % (" selected" if acc == "all" else "")) + "".join(
         f'<option value="{_e(a["key"])}"{" selected" if a["key"] == acc else ""}>'
         f'{_e(a.get("label"))}</option>' for a in settings.ad_accounts())
+    wl_info = unionprice.load_watchlist()
     init = {"api": "/api/price", "account": acc, "today": _today().isoformat(),
             "start": start.isoformat(), "end": end.isoformat(),
             "custom": is_custom, "tab": tab,
+            "watchlist": wl_info.get("skus") or [],
+            "watchAccountLabel": wl_info.get("accountLabel") or "ZJD京东联盟",
             "rates": _latest_cp_rates(keys)}
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -7082,6 +7667,12 @@ def price_page(request: Request):
       <button type="button" class="chip" onclick="PWQUICK('month')">本月</button>
       <button type="button" class="chip" onclick="PWQUICK('lastmonth')">上月</button>
     </span>
+    <span style="margin-left:auto;display:inline-flex;gap:6px;align-items:center">
+      <button type="button" class="btn mini" id="pwWatchTopBtn"
+              onclick="PW.tab('watch');PW.syncWatch()" title="逐个在京东联盟搜索观察池里的商品，获取真实含券到手价（低频防风控）">查观察池到手价</button>
+      <button type="button" class="btn ghost mini" id="pwUnionBtn"
+              onclick="PW.openUnion('script')" title="油猴脚本或企业 OpenAPI 配置">油猴 / API</button>
+    </span>
   </div>
   <div class="hint" id="pwMsg" style="min-height:18px;margin-bottom:2px">读取本地商智商品明细…</div>
   <div class="pwcover" id="pwCover"></div>
@@ -7091,6 +7682,9 @@ def price_page(request: Request):
 <div class="pwTabs" role="tablist">
   <button type="button" class="pwTab on" data-tab="live" onclick="PW.tab('live')">
     今日盯盘 <span class="pill" id="tabBadgeLive">—</span>
+  </button>
+  <button type="button" class="pwTab" data-tab="watch" onclick="PW.tab('watch')">
+    ★ 观察池 <span class="pill" id="tabBadgeWatch">0</span>
   </button>
   <button type="button" class="pwTab" data-tab="seckill" onclick="PW.tab('seckill')">
     秒杀预测 <span class="pill" id="tabBadgeSk">—</span>
@@ -7137,10 +7731,34 @@ def price_page(request: Request):
   </details>
 </div>
 
+<!-- 页签 1.5：观察池（仅对加入观察池的 SKU 逐个去京东联盟页面查真实含券到手价） -->
+<div class="pwPane" data-pane="watch">
+  <div class="card" id="pwWatchCard">
+    <h2>★ 观察池 · 京东联盟逐个查到手价
+      <span class="tagline">只查加入观察池的商品 · 逐个间隔 4 秒防风控 · 联盟限流时自动切商品页兜底</span>
+      <span class="wl-src" id="pwWatchAcc" style="margin-left:auto">账号：ZJD京东联盟</span>
+      <button type="button" class="btn mini" style="margin-left:8px" onclick="PW.syncWatch()"
+              title="使用 ZJD京东联盟 登录态逐个搜索观察池里的 SKU，带回真实含券到手价和满减券">去京东联盟查全部</button></h2>
+    <div class="hint" id="pwWatchMsg" style="margin-bottom:10px">读取观察池状态…</div>
+    <div class="toolbar" style="margin-bottom:10px">
+      <div class="wl-addwrap" id="pwWatchAddWrap">
+        <input id="pwWatchAdd" placeholder="输入商品名（如 黑牛肝 / 西兰苔）或 SKU 编号加入观察池…"
+               oninput="PW.watchSuggest()" onkeydown="if(event.key==='Enter'){{PW.addWatch();}}">
+        <div class="wl-drop" id="pwWatchDrop"></div>
+      </div>
+      <button type="button" class="btn sec mini" onclick="PW.addWatch()">+ 加入观察池</button>
+      <span class="hint" style="margin:0 0 0 6px">也可在「价格变化 / 今日盯盘」任意商品行左侧点 <b>☆</b> 一键加入</span>
+    </div>
+    <div id="pwWatchBody"></div>
+  </div>
+</div>
+
 <!-- 页签 2：秒杀预测 -->
 <div class="pwPane" data-pane="seckill">
   <div class="card" id="pwSkCard">
-    <h2>秒杀周期预测 <span class="tagline">基于近 60 天逐日前台价自动发现周期降价规律 · 点任意行看走势与预测标线</span></h2>
+    <h2>秒杀周期预测 <span class="tagline">局部 V 型降价 + 销量放量 + 调价拦截 · 点任意行看走势与预测标线</span>
+      <button type="button" class="btn sec mini" style="margin-left:auto" onclick="PW.probeSeckill()"
+              title="打开今日预测秒杀 SKU 的京东商品页，实时核验是否真的开启了京东秒杀">核验今日秒杀</button></h2>
     <div class="hint" id="pwSkMsg" style="margin-bottom:0">分析近 60 天价格周期中…</div>
     <div class="skcal" id="pwSkCal"></div>
     <div class="toolbar" id="pwSkFilters" style="margin-top:12px">
@@ -7163,7 +7781,9 @@ def price_page(request: Request):
   <div class="card" id="pwDetail" style="display:none;margin-bottom:14px">
     <h2><span id="pwDTitle">—</span>
       <span class="tagline">逐日前台件单价（橙色虚线为秒杀预测日）</span>
-      <button type="button" class="btn ghost mini" style="margin-left:auto" onclick="PW.closeDetail()">× 收起曲线</button></h2>
+      <button type="button" class="btn sec mini" id="pwDetailProbe" data-sku="" style="margin-left:auto"
+              onclick="PW.probeOne(this)" title="只打开这 1 个商品页核验当前含券到手价">查当前前台价</button>
+      <button type="button" class="btn ghost mini" style="margin-left:6px" onclick="PW.closeDetail()">× 收起曲线</button></h2>
     <div class="hint" id="pwDSub"></div>
     <div id="pwChart"></div>
   </div>
@@ -7176,6 +7796,8 @@ def price_page(request: Request):
     <div class="toolbar">
       <input id="pwFilter" placeholder="筛选 SKU / 商品名…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.render()"
              style="min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line)">
+      <button type="button" class="chip" id="pwWatchFilterChip" onclick="PW.toggleWatchFilter()"
+              title="只显示已加入观察池的商品">★ 只看观察池 (0)</button>
       <span class="hint" id="pwCount" style="margin:0"></span>
     </div>
     <div class="tblwrap long">
@@ -7212,11 +7834,58 @@ def price_page(request: Request):
     <div class="pwmodal-head">
       <span id="pwModalCopy"></span>
       <h3 id="pwModalTitle">—</h3>
+      <button type="button" class="btn sec mini" id="pwModalProbe" data-sku="" onclick="PW.probeOne(this)"
+              title="只打开这 1 个商品页核验当前真实到手价">查当前前台价</button>
       <button type="button" class="btn sec mini" id="pwModalJump" data-sku="" onclick="PW.jumpToTable(this)">在价格表 / 竞品面板中查看 →</button>
       <button type="button" class="btn ghost mini" onclick="PW.closeModal()">× 关闭</button>
     </div>
     <div class="hint" id="pwModalSub" style="margin-top:6px"></div>
     <div id="pwModalChart"></div>
+  </div>
+</div>
+
+<!-- 联盟券后价配置 & 油猴同步弹窗 -->
+<div class="pwmodal" id="pwUnionModal" onclick="if(event.target===this)PW.closeUnion()">
+  <div class="pwmodal-card" style="max-width:720px">
+    <div class="pwmodal-head">
+      <h3>真实含券到手价同步（京东联盟 OpenAPI + 油猴脚本）</h3>
+      <button type="button" class="btn ghost mini" onclick="PW.closeUnion()">× 关闭</button>
+    </div>
+    <div class="hint" id="unStatusLine" style="margin:6px 0 0">读取状态中…</div>
+    <div class="un-subtabs">
+      <button type="button" class="chip on" data-ut="openapi" onclick="PW.unionTab('openapi')">① 京东联盟 OpenAPI（推荐 · 2秒全店）</button>
+      <button type="button" class="chip" data-ut="script" onclick="PW.unionTab('script')">② 浏览器油猴同步（审核期立即可用）</button>
+    </div>
+    <div class="un-pane on" data-up="openapi">
+      <div class="un-steps">
+        <b>使用任意已实名认证的京东联盟账号（如 <code>ZJD</code> 联盟账号，无需绑定本系统店铺）获取 AppKey：</b><br>
+        1. 登录 <a href="https://union.jd.com/openplatform" target="_blank" rel="noopener">京东联盟开放平台 ↗</a>，完成协议签署与实名认证；<br>
+        2. 填好 <code>AppKey</code> 与 <code>AppSecret</code> 后点击「保存并测试」；注：按 SKU 查券后价依赖 <code>jd.union.open.goods.query</code>（京东联盟【需申请权限】接口，仅企业账号可向联盟商务/<code>cps@jd.com</code>申请开通）；<br>
+        3. 若账号已开通该接口权限，点「立即全店同步」即可 3 秒同步全店含券到手价（如 <code>¥18.8 · 满16减5</code>）；若暂未开通，请切到「② 浏览器油猴同步」。
+      </div>
+      <div class="un-grid">
+        <div class="un-fld"><label>AppKey</label><input id="unAppKey" placeholder="粘贴京东联盟开放平台 AppKey"></div>
+        <div class="un-fld"><label>AppSecret</label><input id="unAppSecret" type="password" placeholder="粘贴 AppSecret"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+        <button type="button" class="btn" onclick="PW.saveUnion(true)">保存并测试</button>
+        <button type="button" class="btn sec" onclick="PW.testUnion()">仅测试连接</button>
+        <button type="button" class="btn sec" onclick="PW.syncUnion()">立即全店同步</button>
+      </div>
+      <div class="un-msg" id="unMsg"></div>
+    </div>
+    <div class="un-pane" data-up="script">
+      <div class="un-steps">
+        <b>在开放平台审核期间，用日常 Chrome + Tampermonkey 油猴插件零风控同步真实到手价：</b><br>
+        1. 浏览器安装 <b>Tampermonkey（篡改猴）</b> 扩展后，点下方按钮安装脚本；<br>
+        2. <b>商品页模式</b>：以后你在 Chrome 点开任何京东商品页，脚本自动把真实 <code>到手价 + 满减券</code> 静默同步到本看板；<br>
+        3. <b>购物车批量模式（最强）</b>：把核心 30~50 个主力 SKU 加进购物车（不下单），每次点开 1 次购物车页，脚本 1 秒把这 50 个商品的真实含券到手价全量同步回来！
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <a class="btn" href="/api/price/userscript.user.js" target="_blank">安装油猴脚本 (.user.js)</a>
+        <button type="button" class="btn sec" onclick="PW.copyUserscript(this)">复制脚本源码</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -7251,6 +7920,153 @@ def api_price_seckill(account: str | None = None, lookback: int = 60):
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/price/watchlist")
+def api_price_watchlist():
+    """读取观察池 SKU 列表与今日已查结果。"""
+    return JSONResponse({"ok": True, **unionprice.watchlist_status()},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/price/watchlist/status")
+def api_price_watchlist_status():
+    """轮询观察池查价任务进度与今日缓存结果。"""
+    return JSONResponse({"ok": True, **unionprice.watchlist_status()},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/watchlist/toggle")
+async def api_price_watchlist_toggle(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    sid = str((body or {}).get("skuId") or "").strip()
+    return JSONResponse(unionprice.toggle_watchlist(sid),
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/watchlist/add")
+async def api_price_watchlist_add(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    skus = (body or {}).get("skus")
+    if skus is None:
+        skus = [(body or {}).get("skuId") or ""]
+    return JSONResponse(unionprice.add_watchlist(skus),
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/watchlist/remove")
+async def api_price_watchlist_remove(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    sid = str((body or {}).get("skuId") or "").strip()
+    return JSONResponse(unionprice.remove_watchlist(sid),
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/watchlist/sync")
+async def api_price_watchlist_sync(request: Request):
+    """启动后台任务：逐个去京东联盟页面搜索观察池里的 SKU 获取真实含券到手价。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    skus = (body or {}).get("skus") if isinstance(body, dict) else None
+    acc = str((body or {}).get("account") or "").strip() or None
+    res = unionprice.start_watchlist_sync(skus=skus, account=acc, log=_log_progress)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/price/union/config")
+def api_price_union_config():
+    """读取京东联盟 OpenAPI 配置（脱敏）与今日同步状态。"""
+    cfg = unionprice.public_config()
+    st = unionprice.sync_status()
+    return JSONResponse({"ok": True, **cfg, **st}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/union/config")
+async def api_price_union_config_save(request: Request):
+    """保存京东联盟 OpenAPI AppKey / AppSecret 到 config/union.json。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    ak = str((body or {}).get("appKey") or "").strip()
+    sec = str((body or {}).get("appSecret") or "").strip()
+    acc = str((body or {}).get("account") or "").strip()
+    enabled = bool((body or {}).get("enabled", True))
+    if not ak:
+        return JSONResponse({"ok": False, "error": "AppKey 不能为空"}, status_code=400)
+    saved = unionprice.save_config(ak, sec, account=acc, enabled=enabled)
+    return JSONResponse({"ok": True, **saved}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/union/test")
+async def api_price_union_test(request: Request):
+    """用样本 SKU 测试京东联盟 OpenAPI 连通性。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    ak = str((body or {}).get("appKey") or "").strip() or None
+    sec = str((body or {}).get("appSecret") or "").strip() or None
+    if sec and "****" in sec:
+        sec = None
+    sku = str((body or {}).get("skuId") or "100153951475").strip()
+    res = unionprice.test_openapi(app_key=ak, app_secret=sec, sample_sku=sku)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/union/sync")
+def api_price_union_sync(account: str | None = None):
+    """通过京东联盟 OpenAPI 批量同步全店 SKU 含券到手价（~2秒完成）。"""
+    res = unionprice.sync_all_skus(account=account or "all", log=_log_progress)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.options("/api/price/ingest")
+def api_price_ingest_opts():
+    return Response(status_code=204, headers={
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+    })
+
+
+@app.post("/api/price/ingest")
+async def api_price_ingest(request: Request):
+    """接收油猴脚本（京东商品页 / 购物车页）回传的真实含券到手价。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400,
+                            headers={"Access-Control-Allow-Origin": "*"})
+    items = body.get("items") if isinstance(body, dict) else (body if isinstance(body, list) else [])
+    res = unionprice.ingest_browser(items)
+    return JSONResponse(res, headers={
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+    })
+
+
+@app.get("/api/price/userscript.user.js")
+def api_price_userscript(request: Request):
+    """输出 Tampermonkey 油猴脚本（支持一键安装）。"""
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    prefix = (request.headers.get("x-forwarded-prefix") or URL_PREFIX or "").rstrip("/")
+    origin = f"{proto}://{host}{prefix}"
+    code = unionprice.render_userscript(origin)
+    return Response(code, media_type="application/javascript; charset=utf-8",
+                    headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/price")
 def api_price(account: str | None = None, start: str = "", end: str = ""):
     """某个账号某个区间内，每个 SKU 的逐日前台价与区间汇总（纯本地读）。"""
@@ -7277,6 +8093,12 @@ def api_price(account: str | None = None, start: str = "", end: str = ""):
     except Exception as exc:  # noqa: BLE001
         data["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
+    # 京东联盟 / 浏览器真实含券到手价（优先级最高）
+    try:
+        data["union"] = unionprice.attach(data.get("rows") or [], ds.today().isoformat())
+        data["watchlist"] = unionprice.load_watchlist().get("skus") or []
+    except Exception as exc:  # noqa: BLE001
+        data["union"] = {"available": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
     # 补充 OpenAPI 采购价（supplyGross，扣点前供货价）
     try:
         cost_skus = (settings.load_costs(span[0], span[-1]) or {}).get("skus") or {}
@@ -7445,12 +8267,15 @@ def api_price_realtime(account: str | None = None):
                       f"{max(settings.SZ_RT_INTERVAL // 60, 1)} 分钟自动刷新一次，"
                       "也可点右上角「刷新今日实时」"},
             headers={"Cache-Control": "no-store"})
-    # 商品页探寻：把商品页展示价 / 活动标识补进每一行，并用它更新「今日前台价」
+    # 商品页探寻 + 京东联盟/浏览器含券到手价
     try:
         snap["probe"] = itemprobe.attach(snap.get("rows") or [], snap.get("day"))
+        snap["union"] = unionprice.attach(snap.get("rows") or [], snap.get("day"))
         for r in snap.get("rows") or []:
-            r["priceFront"] = (r.get("probePrice")
-                               if r.get("probePrice") is not None else r.get("price"))
+            r["priceFront"] = (r.get("unionPrice")
+                               if r.get("unionPrice") is not None
+                               else (r.get("probePrice")
+                                     if r.get("probePrice") is not None else r.get("price")))
     except Exception as exc:  # noqa: BLE001
         snap["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
@@ -9156,6 +9981,7 @@ class LoginSession:
         self._thread = None
         self.state = "idle"
         self.account = None
+        self.login_type = "jzt"
         self.error = None
         self.qr_png = None
         self.qr_at = 0.0
@@ -9183,7 +10009,8 @@ class LoginSession:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"state": self.state, "account": self.account, "error": self.error,
+            return {"state": self.state, "account": self.account,
+                    "loginType": self.login_type, "error": self.error,
                     "hasQr": self.qr_png is not None, "qrAt": self.qr_at,
                     "message": self.message, "updatedAt": self.updated_at,
                     "qrUrl": "/api/login/qr"}
@@ -9222,7 +10049,8 @@ class LoginSession:
 
     def _loop_check(self, keys: list) -> None:
         from . import config
-        from .browser import has_login, launch_persistent, session_ok
+        from .browser import (has_login, jd_cookie_pin, launch_persistent,
+                              pop_session_ok, session_ok, union_session_ok)
         n_ok = 0
         try:
             for key in keys:
@@ -9245,13 +10073,27 @@ class LoginSession:
                     if not has_login(ctx):
                         self._set_account_state(key, "logged_out", "未登录：Profile 里没有登录票据")
                         continue
+                    acc = settings.get_account(key)
+                    ltype = settings.account_login_type(acc)
+                    # 普通京东 / 京东联盟账号：不查京准通，打开京东联盟总览页判定会话
+                    if ltype == "union":
+                        page.goto(config.UNION_HOME, wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(3500)
+                        if union_session_ok(ctx, page):
+                            who = jd_cookie_pin(ctx)
+                            self._set_account_state(
+                                key, "logged_in",
+                                f"已登录（京东联盟{(' · ' + who) if who else ''}）")
+                            n_ok += 1
+                        else:
+                            self._set_account_state(key, "logged_out", "京东联盟登录态已失效，需要重新登录")
+                        continue
                     # 只看订单的 POP 店没有京准通账户，用商家后台订单页判断会话
-                    if settings.is_order_account(settings.get_account(key)):
+                    if ltype == "pop" or settings.is_order_account(acc):
                         page.goto(pop_orders.ORDER_PAGE_URL, wait_until="domcontentloaded",
                                   timeout=60000)
                         page.wait_for_timeout(3000)
-                        if ("passport.jd.com" not in page.url
-                                and "login" not in page.url.lower()):
+                        if pop_session_ok(ctx, page):
                             self._set_account_state(key, "logged_in", "已登录（商家后台订单）")
                             n_ok += 1
                         else:
@@ -9364,7 +10206,8 @@ class LoginSession:
         便于在控制台确认模仿是否生效。
         """
         from . import config
-        from .browser import has_login, launch_persistent, session_ok
+        from .browser import (has_login, launch_persistent, pop_session_ok,
+                              session_ok, union_session_ok)
         pages = self._keepalive_pages()
         dwell = max(int(settings.KEEPALIVE_DWELL_MS), 1500)
         n_ok = 0
@@ -9373,10 +10216,16 @@ class LoginSession:
             if self._keep_stop.is_set():
                 break
             acc = settings.get_account(key)
-            is_order = settings.is_order_account(acc)
-            # POP 店只看商家后台订单：续期要打开它真正会用的页面，
-            # 打开京准通既没有广告账户，也无法用它判断 POP 会话是否有效。
-            acc_pages = ([pop_orders.ORDER_PAGE_URL] if is_order else pages)
+            ltype = settings.account_login_type(acc)
+            is_union = (ltype == "union")
+            is_order = (ltype == "pop") or (not is_union and settings.is_order_account(acc))
+            # 按账号类型打开真正会用的业务页续期
+            if is_union:
+                acc_pages = [config.UNION_HOME]
+            elif is_order:
+                acc_pages = [pop_orders.ORDER_PAGE_URL]
+            else:
+                acc_pages = pages
             # 有别的登录流程在跑（扫码/密码）就别抢同一个 Profile
             with self._lock:
                 busy = self.state in ("starting", "waiting")
@@ -9417,9 +10266,10 @@ class LoginSession:
                         page.wait_for_timeout(dwell)
                     except Exception:  # noqa: BLE001  单页失败不影响整体
                         pass
-                if is_order:
-                    ok = (has_login(ctx) and "passport.jd.com" not in page.url
-                          and "login" not in page.url.lower())
+                if is_union:
+                    ok = union_session_ok(ctx, page)
+                elif is_order:
+                    ok = pop_session_ok(ctx, page)
                 else:
                     ok = session_ok(page)
                 with self._lock:
@@ -9529,44 +10379,60 @@ class LoginSession:
         self._profile_lock.acquire(timeout=180)
         self._profile_lock.release()
 
-    def start(self, account: str | None = None, replace: bool = False) -> bool:
+    @staticmethod
+    def _resolve_login_type(account: str, login_type: str | None = None) -> str:
+        raw = str(login_type or "").strip().lower()
+        if raw in settings.LOGIN_TYPES:
+            return raw
+        return settings.account_login_type(settings.get_account(account))
+
+    def start(self, account: str | None = None, replace: bool = False,
+              login_type: str | None = None) -> bool:
         with self._lock:
             if self.state in ("starting", "waiting") and not replace:
                 return False
         if replace:
             self._join_previous()
+        acc_key = account or settings.MAIN_ACCOUNT
+        mode = self._resolve_login_type(acc_key, login_type)
         with self._lock:
             self.state = "starting"
             self.error = None
             self.qr_png = None
-            self.message = "正在打开登录页…"
-            self.account = account or settings.MAIN_ACCOUNT
+            self.login_type = mode
+            self.message = (f"正在打开{settings.LOGIN_TYPE_LABELS.get(mode, '京东')}登录页…")
+            self.account = acc_key
             self.updated_at = time.time()
         self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, args=(self.account,),
+        self._thread = threading.Thread(target=self._loop, args=(self.account, mode),
                                         name="login", daemon=True)
         self._thread.start()
         return True
 
     def start_password(self, account: str | None, username: str, password: str,
-                       show_window: bool = True, replace: bool = False) -> bool:
+                       show_window: bool = True, replace: bool = False,
+                       login_type: str | None = None) -> bool:
         """账号密码登录：凭据只在内存里传给后台线程，不落盘、不写日志。"""
         with self._lock:
             if self.state in ("starting", "waiting") and not replace:
                 return False
         if replace:
             self._join_previous()
+        acc_key = account or settings.MAIN_ACCOUNT
+        mode = self._resolve_login_type(acc_key, login_type)
         with self._lock:
             self.state = "starting"
             self.error = None
             self.qr_png = None
-            self.message = "正在用账号密码登录…"
-            self.account = account or settings.MAIN_ACCOUNT
+            self.login_type = mode
+            self.message = (f"正在用账号密码登录（{settings.LOGIN_TYPE_LABELS.get(mode, '京东')}）…")
+            self.account = acc_key
             self.updated_at = time.time()
         self._stop.clear()
-        self._thread = threading.Thread(target=self._loop_password,
-                                        args=(self.account, username, password, bool(show_window)),
-                                        name="login-pwd", daemon=True)
+        self._thread = threading.Thread(
+            target=self._loop_password,
+            args=(self.account, username, password, bool(show_window), mode),
+            name="login-pwd", daemon=True)
         self._thread.start()
         return True
 
@@ -9574,15 +10440,36 @@ class LoginSession:
         self._stop.set()
         self._set(state="idle", message="已取消")
 
-    # 京麦/京东商家登录页：右上角 .scan-login 图标切到扫码模式，二维码多在 .qrcode 里
+    # 京麦/京东商家登录页：右上角 .scan-login 图标切到扫码模式，二维码多在 .qrcode 里；
+    # 京东个人通用登录页（passport.jd.com/new/login.aspx）：首屏直接展示 #passport-main-qrcode-img
     _QR_TOGGLES = (".scan-login", ".login-tab-qrcode", "[class*='scan-login']",
                    "[class*='qrcode-login']", "img[src*='qrcode']")
-    _QR_SELECTORS = (".qrcode img", "#qrcode img", ".qrcode-img img", "img[src*='qr']",
-                     ".qrcode", "#qrcode", ".login-qrcode", "[class*='qrcode']",
+    _QR_SELECTORS = ("#passport-main-qrcode-img", ".qrcode-img img",
+                     ".qrcode img", "#qrcode img", "img[src*='qr.m.jd.com']", "img[src*='qr']",
+                     ".qrcode-img", ".qrcode", "#qrcode", ".login-qrcode", "[class*='qrcode']",
                      "[class*='qr-code']", "canvas")
+    _QR_REFRESH_SELECTORS = (".refresh-btn", "#J-qrcoderror a", ".qrcode-error02 a",
+                             ".qrcode-error a", "[class*='refresh']")
+
+    def _has_visible_qr(self, page) -> bool:
+        """检查页面上是否已经直接展示二维码图片（避免对默认扫码页误点击切换）。"""
+        for sel in self._QR_SELECTORS[:6]:
+            try:
+                el = page.query_selector(sel)
+                if not el or not el.is_visible():
+                    continue
+                box = el.bounding_box()
+                if box and 80 <= box["width"] <= 500 and 80 <= box["height"] <= 500:
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
     def _enter_qr_mode(self, page) -> bool:
         """点击「扫码登录」图标切到二维码模式。"""
+        if self._has_visible_qr(page):
+            self._set(message="二维码已就绪，请用手机京东 App 扫描")
+            return True
         for sel in self._QR_TOGGLES:
             try:
                 el = page.query_selector(sel)
@@ -9605,7 +10492,7 @@ class LoginSession:
         for sel in self._QR_SELECTORS:
             try:
                 el = page.query_selector(sel)
-                if not el:
+                if not el or not el.is_visible():
                     continue
                 box = el.bounding_box()
                 if not box or box["width"] < 60 or box["height"] < 60:
@@ -9626,20 +10513,32 @@ class LoginSession:
 
     def _refresh_qr(self, page):
         """二维码失效时点一下让它刷新，再重新截图。"""
-        try:
-            body = page.inner_text("body")
-        except Exception:  # noqa: BLE001
-            body = ""
-        if "失效" in body or "刷新" in body or "已过期" in body:
-            for sel in self._QR_SELECTORS[:6] + self._QR_TOGGLES:
-                try:
-                    el = page.query_selector(sel)
-                    if el and el.is_visible():
-                        el.click(timeout=2000)
-                        page.wait_for_timeout(2000)
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
+        clicked = False
+        for sel in self._QR_REFRESH_SELECTORS:
+            try:
+                el = page.query_selector(sel)
+                if el and el.is_visible():
+                    el.click(timeout=2000)
+                    page.wait_for_timeout(2000)
+                    clicked = True
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if not clicked:
+            try:
+                body = page.inner_text("body")
+            except Exception:  # noqa: BLE001
+                body = ""
+            if "失效" in body or "已过期" in body or "刷新二维码" in body:
+                for sel in self._QR_SELECTORS[:6] + self._QR_TOGGLES:
+                    try:
+                        el = page.query_selector(sel)
+                        if el and el.is_visible():
+                            el.click(timeout=2000)
+                            page.wait_for_timeout(2000)
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
         self._shot(page)
 
     # ---- 账号密码登录：京东 passport 的表单 id 随版本/域名略有差异，按顺序探测 ----
@@ -9740,10 +10639,65 @@ class LoginSession:
             return False
         return any(w in body for w in ("滑块", "拖动", "短信验证", "验证码", "安全验证"))
 
-    def _loop_password(self, account: str, username: str, password: str,
-                       show_window: bool) -> None:
+    def _open_login_portal(self, ctx, page, mode: str) -> bool:
+        """按登录通道打开入口页；若当前登录态已有效直接返回 True。"""
         from . import config
-        from .browser import has_login, launch_persistent, session_ok
+        from .browser import has_login, pop_session_ok, session_ok, union_session_ok
+        if mode == "union":
+            if has_login(ctx):
+                page.goto(config.UNION_HOME, wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(3500)
+                if union_session_ok(ctx, page):
+                    return True
+            page.goto(config.UNION_LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(3500)
+            return union_session_ok(ctx, page)
+        if mode == "pop":
+            page.goto(pop_orders.ORDER_PAGE_URL, wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(4500)
+            if pop_session_ok(ctx, page):
+                return True
+            return False
+        # 默认 jzt（京准通商家）
+        page.goto(config.LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(6000)
+        return bool(session_ok(page))
+
+    def _check_login_done(self, ctx, page, mode: str) -> bool:
+        """按登录通道检查是否已完成登录。"""
+        from .browser import has_login, pop_session_ok, session_ok, union_session_ok
+        if mode == "union":
+            return union_session_ok(ctx, page)
+        if mode == "pop":
+            return pop_session_ok(ctx, page)
+        return bool(has_login(ctx) and session_ok(page))
+
+    def _finish_login(self, ctx, page, account: str, mode: str, already: bool = False) -> None:
+        from .browser import jd_cookie_pin
+        if mode == "jzt":
+            _autofill_account_id(page, account)
+        if not already:
+            page.wait_for_timeout(1200)
+            self._save_state_snapshot(ctx, account)
+        who = jd_cookie_pin(ctx) if mode == "union" else ""
+        if mode == "union":
+            state_msg = f"已登录（京东联盟{(' · ' + who) if who else ''}）"
+            done_msg = ("当前京东联盟登录态有效，无需重新登录" if already
+                        else f"京东联盟登录成功{('（' + who + '）') if who else ''}，登录态已保存")
+        elif mode == "pop":
+            state_msg = "已登录（商家后台订单）"
+            done_msg = ("当前 POP 商家登录态有效，无需重新登录" if already
+                        else "POP 商家登录成功，登录态已保存")
+        else:
+            state_msg = "已登录，登录态有效"
+            done_msg = ("当前登录态仍然有效，无需重新登录" if already
+                        else "登录成功，登录态已保存")
+        self._set_account_state(account, "logged_in", state_msg)
+        self._set(state="logged_in", message=done_msg, qr_png=None)
+
+    def _loop_password(self, account: str, username: str, password: str,
+                       show_window: bool, mode: str = "jzt") -> None:
+        from .browser import launch_persistent
         pw = ctx = None
         # 与保活/检查/抓取共用同一个 Profile：不拿锁就起浏览器，会在「别的任务正开着
         # 同一个 user_data_dir」时直接失败（页面表现为一直出不来二维码/窗口）。
@@ -9768,10 +10722,8 @@ class LoginSession:
                 page.set_viewport_size({"width": 1440, "height": 900})
             except Exception:  # noqa: BLE001
                 pass
-            page.goto(config.LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
-            page.wait_for_timeout(6000)
-            if session_ok(page):
-                self._set(state="logged_in", message="当前登录态仍然有效，无需重新登录")
+            if self._open_login_portal(ctx, page, mode):
+                self._finish_login(ctx, page, account, mode, already=True)
                 return
             self._set(state="waiting", message="正在切换到账号密码登录…")
             self._enter_password_mode(page)
@@ -9791,11 +10743,8 @@ class LoginSession:
             deadline = time.time() + int(os.getenv("JD_LOGIN_TIMEOUT", "600"))
             told_verify = False
             while time.time() < deadline and not self._stop.is_set():
-                # 必须由服务端确认：cookie 还在但会话过期时 has_login 会误判
-                if has_login(ctx) and session_ok(page):
-                    _autofill_account_id(page, self.account)
-                    self._save_state_snapshot(ctx, account)
-                    self._set(state="logged_in", message="登录成功，登录态已保存", qr_png=None)
+                if self._check_login_done(ctx, page, mode):
+                    self._finish_login(ctx, page, account, mode, already=False)
                     return
                 if not told_verify and self._needs_verify(page):
                     told_verify = True
@@ -9820,9 +10769,8 @@ class LoginSession:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _loop(self, account: str) -> None:
-        from . import config
-        from .browser import has_login, launch_persistent, session_ok
+    def _loop(self, account: str, mode: str = "jzt") -> None:
+        from .browser import launch_persistent
         pw = ctx = None
         if not self._profile_lock.acquire(timeout=60):
             self._set(state="error",
@@ -9835,30 +10783,40 @@ class LoginSession:
                 page.set_viewport_size({"width": 1440, "height": 900})
             except Exception:  # noqa: BLE001
                 pass
-            page.goto(config.LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
-            page.wait_for_timeout(6000)
-            if session_ok(page):
-                self._set(state="logged_in", message="当前登录态仍然有效，无需重新扫码")
+            if self._open_login_portal(ctx, page, mode):
+                self._finish_login(ctx, page, account, mode, already=True)
                 return
-            self._set(state="waiting", message="正在切换到扫码登录…")
+            self._set(state="waiting", message="正在准备扫码二维码…")
             self._enter_qr_mode(page)
-            self._set(state="waiting", message="请用京东 App 扫描二维码")
+            if mode == "union":
+                # 确保 passport.jd.com 的二维码图片加载完毕再截图
+                try:
+                    page.wait_for_function(
+                        "() => { const i = document.querySelector('#passport-main-qrcode-img'); "
+                        "return !i || (i.complete && i.naturalWidth > 0); }",
+                        timeout=5000,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                prompt_msg = "请用手机京东 App 扫描二维码（普通京东 / 京东联盟）"
+            elif mode == "pop":
+                prompt_msg = "请用手机京东 / 京麦 App 扫描二维码（POP 商家后台）"
+            else:
+                prompt_msg = "请用手机京东 / 京麦 App 扫描二维码（京准通商家）"
+            self._set(state="waiting", message=prompt_msg)
             self._shot(page)
             deadline = time.time() + int(os.getenv("JD_LOGIN_TIMEOUT", "600"))
             last_shot = time.time()
             while time.time() < deadline and not self._stop.is_set():
-                # 必须由服务端确认：只看 cookie 会在会话过期时误判为「已登录」
-                if has_login(ctx) and session_ok(page):
-                    _autofill_account_id(page, self.account)
-                    self._save_state_snapshot(ctx, account)
-                    self._set(state="logged_in", message="登录成功，登录态已保存", qr_png=None)
+                if self._check_login_done(ctx, page, mode):
+                    self._finish_login(ctx, page, account, mode, already=False)
                     return
                 if time.time() - last_shot > 20:
                     self._refresh_qr(page)
                     last_shot = time.time()
                 time.sleep(2)
             self._set(state="idle" if self._stop.is_set() else "timeout",
-                      message="已取消" if self._stop.is_set() else "等待超时（5分钟），请重试")
+                      message="已取消" if self._stop.is_set() else "等待超时，请重试")
         except Exception as exc:  # noqa: BLE001
             self._set(state="error", error=str(exc)[:400], message="启动浏览器失败")
         finally:
@@ -9880,7 +10838,7 @@ def _autofill_account_id(page, key: str) -> None:
     """新加的账号没填「京准通账户ID」时，登录成功后就地识别并回填（花费/关键词接口要用它）。"""
     try:
         acc = settings.get_account(key)
-        if int(acc.get("account_id") or 0) > 0:
+        if settings.is_union_account(acc) or int(acc.get("account_id") or 0) > 0:
             return
         from .browser import login_info
         info = login_info(page) or {}
@@ -10032,122 +10990,578 @@ def _after_scrape(summary: dict) -> None:
 
 
 LOGIN_CSS = DASH_CSS + """
-/* 登录页：按钮式页签（复用 .tabs 容器，但登录用 button） */
-.tabs{border-bottom:1px solid var(--hair);margin-bottom:18px;gap:2px;margin-top:0}
-.tabs button{background:none;border:none;padding:10px 16px;cursor:pointer;font-size:14px;font-family:inherit;
-  color:var(--muted);border-bottom:2px solid transparent;font-weight:500;transition:color .15s,border-color .15s}
+/* 登录与账号管理中心 */
+.loginwrap{max-width:1280px;padding-top:20px}
+.loginwrap .card{padding:24px 28px}
+.pagehead-row{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.pagehead-acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.stat-pills{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.stat-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:9999px;
+  font-size:12px;font-weight:500;background:var(--canvas);border:1px solid var(--hair);color:var(--body)}
+.stat-pill b{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+.stat-pill i{width:7px;height:7px;border-radius:50%;display:inline-block}
+
+/* 登录工作台：左右双栏 */
+.login-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,0.85fr);gap:24px;align-items:stretch}
+@media(max-width:900px){.login-grid{grid-template-columns:1fr}}
+.tabs{display:inline-flex;gap:4px;padding:4px;background:var(--soft);border:1px solid var(--hair);
+  border-radius:var(--r-md);margin:0 0 18px}
+.tabs button{background:none;border:1px solid transparent;padding:7px 16px;cursor:pointer;font-size:13px;
+  font-family:inherit;color:var(--muted);border-radius:var(--r-sm);font-weight:500;
+  transition:all .15s}
 .tabs button:hover{color:var(--ink)}
-.tabs button.active{color:var(--ink);font-weight:600;border-bottom-color:var(--primary)}
-.loginwrap{max-width:1040px}
-.loginwrap .card{padding:28px 32px}
+.tabs button.active{background:var(--canvas);color:var(--ink);font-weight:600;
+  border-color:var(--hair);box-shadow:0 1px 2px rgba(20,20,19,.06)}
+
+.field-lbl{display:block;font-size:12px;font-weight:600;color:var(--strong);margin:0 0 6px}
+.sel-lg{width:100%;max-width:440px;padding:9px 12px;border-radius:var(--r-sm);border:1px solid var(--hair);
+  background:var(--canvas);color:var(--ink);font-size:14px;font-family:inherit}
+.sel-lg:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(204,120,92,.14)}
+
+/* 登录通道卡片式单选 */
+.portal-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 16px;max-width:560px}
+@media(max-width:600px){.portal-row{grid-template-columns:1fr}}
+.portal-opt{border:1px solid var(--hair);border-radius:var(--r-sm);padding:9px 11px;cursor:pointer;
+  background:var(--canvas);text-align:left;transition:all .15s;font-family:inherit}
+.portal-opt:hover{border-color:var(--primary);background:var(--soft)}
+.portal-opt.on{border-color:var(--primary);background:var(--bluebg);
+  box-shadow:0 0 0 2px rgba(204,120,92,.16)}
+.portal-opt .pt-title{display:block;font-size:13px;font-weight:600;color:var(--ink);line-height:1.35}
+.portal-opt .pt-sub{display:block;font-size:11px;color:var(--muted);margin-top:2px;line-height:1.4}
+
+/* 右侧二维码舞台 */
+.qr-stage{background:var(--soft);border:1px solid var(--hair);border-radius:var(--r-md);
+  padding:20px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:310px;text-align:center;position:relative}
+.qr-stage-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;
+  margin-bottom:14px;font-size:12.5px;color:var(--strong);font-weight:600}
+.qr-frame{width:220px;height:220px;background:#ffffff;border:1px solid var(--hair);
+  border-radius:var(--r-md);display:flex;align-items:center;justify-content:center;
+  padding:12px;box-shadow:0 2px 10px rgba(20,20,19,.05);overflow:hidden}
+.qr-frame img{display:block;max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain}
+.qr-empty{color:var(--muted);font-size:12.5px;line-height:1.65;padding:10px}
+.qr-empty svg{width:38px;height:38px;color:var(--muted2);margin-bottom:8px;display:block;margin-inline:auto}
+.qr-spin{width:30px;height:30px;border:3px solid var(--hair);border-top-color:var(--primary);
+  border-radius:50%;animation:lspin .8s linear infinite;margin:0 auto 10px}
+@keyframes lspin{to{transform:rotate(360deg)}}
+.qr-status{margin-top:14px;font-size:12.5px;color:var(--body);line-height:1.6;max-width:340px;
+  display:flex;align-items:center;gap:8px;justify-content:center;flex-wrap:wrap}
+
+/* 账号管理区域 */
+.sec-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.sec-head h2{margin:0}
+.filter-chips{display:inline-flex;gap:4px;background:var(--soft);padding:3px;border-radius:var(--r-sm);
+  border:1px solid var(--hair)}
+.fchip{border:none;background:transparent;padding:4px 10px;border-radius:6px;font-size:12px;
+  font-family:inherit;color:var(--muted);cursor:pointer;font-weight:500}
+.fchip.on{background:var(--canvas);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(20,20,19,.06)}
+
+.add-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:14px 16px;
+  background:var(--soft);border:1px solid var(--hair);border-radius:var(--r-md);margin-bottom:16px}
+.add-bar input,.add-bar select{padding:8px 11px;border-radius:var(--r-sm);border:1px solid var(--hair);
+  background:var(--canvas);color:var(--ink);font-size:13px;font-family:inherit}
+.add-bar input:focus,.add-bar select:focus{outline:none;border-color:var(--primary)}
+.add-chk{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--body);
+  cursor:pointer;user-select:none;padding:4px 6px}
+
+/* 表格行内控件 */
+.acc-name{font-weight:600;color:var(--ink);font-size:14px}
+.acc-key{font-size:11.5px;color:var(--muted2);font-family:var(--mono);margin-top:2px}
+.acc-row-hidden td{opacity:.78}
+.acc-row-hidden:hover td{opacity:1}
+.type-sel{padding:5px 8px;border-radius:var(--r-sm);border:1px solid var(--hair);font-size:12px;
+  font-weight:600;font-family:inherit;cursor:pointer;background:var(--canvas);color:var(--ink)}
+.type-sel.t-jzt{border-color:#d9c4b8;background:var(--bluebg);color:var(--primary-a)}
+.type-sel.t-pop{border-color:#dfd1a8;background:var(--amberbg);color:var(--amberink)}
+.type-sel.t-union{border-color:#b8dad3;background:var(--tealbg);color:var(--tealink)}
+
+/* 报表展示切换开关 */
+.sw-wrap{display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none}
+.sw{position:relative;display:inline-block;width:38px;height:21px;flex:none}
+.sw input{opacity:0;width:0;height:0}
+.sw-slider{position:absolute;inset:0;background:#d6cfc7;border-radius:9999px;transition:.18s}
+.sw-slider:before{content:"";position:absolute;height:15px;width:15px;left:3px;bottom:3px;
+  background:#fff;border-radius:50%;transition:.18s;box-shadow:0 1px 3px rgba(0,0,0,.18)}
+.sw input:checked + .sw-slider{background:var(--green)}
+.sw input:checked + .sw-slider:before{transform:translateX(17px)}
+.sw-txt{font-size:12px;font-weight:600;min-width:34px;text-align:left}
+.sw-txt.on{color:var(--greenink)}
+.sw-txt.off{color:var(--muted2)}
+
+.row-acts{display:inline-flex;gap:5px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+.legend-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:16px}
+@media(max-width:820px){.legend-grid{grid-template-columns:1fr}}
+.legend-item{background:var(--soft);border:1px solid var(--hair);border-radius:var(--r-sm);
+  padding:11px 14px;font-size:12px;color:var(--body);line-height:1.65}
+.legend-item b{color:var(--ink);display:block;margin-bottom:3px;font-size:12.5px}
+.toast-line{min-height:20px;margin-top:10px;font-size:12.5px;font-weight:500}
 """
 
 
 LOGIN_ACC_JS = r"""
 (function(){
-  var LBL = {logged_in:'已登录', logged_out:'未登录', error:'异常', unknown:'未检查'};
-  var CLS = {logged_in:'b-ok', logged_out:'b-bad', error:'b-bad', unknown:'b-idle'};
+  var ST_LBL = {logged_in:'已登录', logged_out:'未登录', checking:'检查中…', error:'异常', unknown:'未检查'};
+  var ST_CLS = {logged_in:'b-ok', logged_out:'b-bad', checking:'b-warn', error:'b-bad', unknown:'b-idle'};
+  var TYPE_LBL = {jzt:'京准通商家', pop:'POP订单店', union:'普通京东/联盟'};
+  var TYPE_CLS = {jzt:'b-info', pop:'b-warn', union:'b-vio'};
+  var PORTAL_HINT = {
+    jzt: '走京麦商家登录（passport.shop.jd.com），登录成功后自动校验京准通并识别账户ID。',
+    pop: '走商家后台订单页登录（shop.jd.com），适用于只看 POP 订单的店铺。',
+    union: '走京东个人通用登录（passport.jd.com → union.jd.com），普通京东账号直接手机扫码即可。'
+  };
+
+  var ACCOUNTS = [];
+  var FILTER = 'all';
+  var CUR_PORTAL = 'jzt';
+  var POLL_TIMER = null;
+  var CHECK_TIMER = null;
+  var INIT_ACC = (window.LOGIN_INIT_ACC || '');
+
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){
     return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
-  function post(url){ return fetch(url,{method:'POST'}).then(function(r){ return r.json(); }); }
+  function postJson(url, body){
+    return fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body || {})}).then(function(r){ return r.json(); });
+  }
+  function post(url){ return fetch(url, {method:'POST'}).then(function(r){ return r.json(); }); }
   function tip(s, kind){
     var el = $('accMsg'); if(!el) return;
     el.textContent = s || '';
     el.style.color = (kind === 'bad') ? 'var(--red)' : (kind === 'ok' ? 'var(--greenink)' : 'var(--muted)');
   }
-  function loadAccounts(){
+  function findAcc(key){
+    for(var i=0;i<ACCOUNTS.length;i++){ if(ACCOUNTS[i].key === key) return ACCOUNTS[i]; }
+    return null;
+  }
+
+  function setPortal(mode, fromUser){
+    CUR_PORTAL = (mode === 'pop' || mode === 'union') ? mode : 'jzt';
+    var btns = document.querySelectorAll('.portal-opt');
+    for(var i=0;i<btns.length;i++){
+      btns[i].classList.toggle('on', btns[i].getAttribute('data-portal') === CUR_PORTAL);
+    }
+    var h = $('portalHint');
+    if(h) h.textContent = PORTAL_HINT[CUR_PORTAL] || '';
+    updateStageHead();
+    if(fromUser){
+      var a = findAcc($('acc').value);
+      if(a && a.login_type !== CUR_PORTAL){
+        var h2 = $('portalHint');
+        if(h2) h2.textContent = (PORTAL_HINT[CUR_PORTAL] || '') + '（当前仅本次登录临时使用该通道；如需长期生效，请在下方表格修改账号类型）';
+      }
+    }
+  }
+
+  function updateStageHead(activeKey, activeMode){
+    var key = activeKey || ($('acc') && $('acc').value) || '';
+    var a = findAcc(key);
+    var mode = activeMode || CUR_PORTAL || (a && a.login_type) || 'jzt';
+    var el = $('qrStageHead');
+    if(!el) return;
+    var name = a ? a.label : (key || '未选择账号');
+    el.innerHTML = '<span>' + esc(name) + '</span>'
+      + '<span class="badge ' + (TYPE_CLS[mode] || 'b-idle') + '">'
+      + esc(TYPE_LBL[mode] || mode) + '</span>';
+  }
+
+  function syncSelects(preferKey){
+    var selQr = $('acc'), selPwd = $('accPwd');
+    var keep = preferKey || (selQr && selQr.value) || INIT_ACC;
+    var opts = ACCOUNTS.map(function(a){
+      var tag = TYPE_LBL[a.login_type] || '京准通商家';
+      return '<option value="' + esc(a.key) + '">' + esc(a.label) + ' · ' + esc(tag) + '</option>';
+    }).join('');
+    if(selQr){
+      selQr.innerHTML = opts;
+      if(keep && findAcc(keep)) selQr.value = keep;
+    }
+    if(selPwd){
+      selPwd.innerHTML = opts;
+      if(keep && findAcc(keep)) selPwd.value = keep;
+    }
+    var cur = findAcc(selQr ? selQr.value : '');
+    if(cur) setPortal(cur.login_type, false);
+  }
+
+  function updateSummary(){
+    var total = ACCOUNTS.length;
+    var shown = ACCOUNTS.filter(function(a){ return !!a.show_in_reports; }).length;
+    var okCnt = ACCOUNTS.filter(function(a){ return a.state === 'logged_in'; }).length;
+    if($('statTotal')) $('statTotal').textContent = total;
+    if($('statShown')) $('statShown').textContent = shown;
+    if($('statLogged')) $('statLogged').textContent = okCnt;
+    if($('tblCounter')) $('tblCounter').textContent = '控制台/报表展示 ' + shown + ' / ' + total;
+  }
+
+  function renderTable(){
+    var list = ACCOUNTS.filter(function(a){
+      if(FILTER === 'shown') return !!a.show_in_reports;
+      if(FILTER === 'hidden') return !a.show_in_reports;
+      return true;
+    });
+    var rows = list.map(function(a){
+      var idx = ACCOUNTS.indexOf(a);
+      var stBadge = '<span class="badge ' + (ST_CLS[a.state] || 'b-idle') + '">'
+                  + (ST_LBL[a.state] || a.state) + '</span>';
+      var mainBadge = a.isMain ? ' <span class="badge b-warn">主账号</span>' : '';
+      var msg = a.message ? '<div class="acc-key" style="font-family:var(--sans);margin-top:3px">' + esc(a.message) + '</div>'
+              : (!a.profileExists ? '<div class="acc-key" style="font-family:var(--sans);margin-top:3px">还没登录过</div>' : '');
+
+      var lt = a.login_type || 'jzt';
+      var typeSel = '<select class="type-sel t-' + esc(lt) + '" data-act="type" data-key="' + esc(a.key) + '">'
+        + '<option value="jzt"' + (lt==='jzt'?' selected':'') + '>京准通商家</option>'
+        + '<option value="pop"' + (lt==='pop'?' selected':'') + '>POP订单店</option>'
+        + '<option value="union"' + (lt==='union'?' selected':'') + '>普通京东/联盟</option>'
+        + '</select>';
+
+      var showCell = '';
+      if(lt === 'union'){
+        showCell = '<span class="badge b-idle" title="普通京东 / 京东联盟账号不参与京准通广告报表与夜间抓取">仅联盟 · 不进报表</span>';
+      } else {
+        var on = !!a.show_in_reports;
+        showCell = '<label class="sw-wrap" title="控制该账号是否显示在控制台与广告/利润/前台价等报表中">'
+          + '<span class="sw"><input type="checkbox" data-act="toggle-show" data-key="' + esc(a.key) + '"'
+          + (on ? ' checked' : '') + '><span class="sw-slider"></span></span>'
+          + '<span class="sw-txt ' + (on ? 'on' : 'off') + '">' + (on ? '展示中' : '已隐藏') + '</span></label>';
+      }
+
+      var idCell = '';
+      if(lt === 'union'){
+        idCell = '<span class="hint" style="margin:0">—</span>';
+      } else {
+        idCell = '<span class="mono">' + (a.account_id || '—') + '</span>'
+          + (lt === 'jzt'
+              ? ' <button class="btn ghost mini" style="padding:2px 6px;font-size:11px" data-act="detect" data-key="' + esc(a.key) + '" title="从京准通登录态自动识别账户ID">识别</button>'
+              : '');
+      }
+
+      var setMainBtn = (!a.isMain && lt === 'jzt')
+        ? '<button class="btn ghost mini" data-act="setmain" data-key="' + esc(a.key) + '" title="设为默认主账号">设主</button>'
+        : '';
+
+      return '<tr class="' + (a.show_in_reports ? '' : 'acc-row-hidden') + '">'
+        + '<td class="l"><div class="acc-name">' + esc(a.label) + mainBadge + '</div>'
+        + '<div class="acc-key">' + esc(a.key) + '</div></td>'
+        + '<td class="l">' + typeSel + '</td>'
+        + '<td class="l">' + showCell + '</td>'
+        + '<td class="n">' + idCell + '</td>'
+        + '<td class="l"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
+        + stBadge
+        + '<button class="btn ghost mini" style="padding:2px 7px;font-size:11px" data-act="check" data-key="' + esc(a.key) + '">检查</button>'
+        + '</div>' + msg + '</td>'
+        + '<td class="n"><div class="row-acts">'
+        + '<button class="btn mini" data-act="login" data-key="' + esc(a.key) + '">去登录</button>'
+        + '<button class="btn ghost mini" data-act="up" data-key="' + esc(a.key) + '" ' + (idx === 0 ? 'disabled ' : '') + 'title="上移">↑</button>'
+        + '<button class="btn ghost mini" data-act="down" data-key="' + esc(a.key) + '" ' + (idx === ACCOUNTS.length - 1 ? 'disabled ' : '') + 'title="下移">↓</button>'
+        + '<button class="btn sec mini" data-act="rename" data-key="' + esc(a.key) + '">改名</button>'
+        + setMainBtn
+        + '<button class="btn danger mini" data-act="delete" data-key="' + esc(a.key) + '">删除</button>'
+        + '</div></td></tr>';
+    }).join('');
+    $('accBody').innerHTML = rows || '<tr><td colspan="6" class="l hint">当前筛选下没有账号</td></tr>';
+  }
+
+  function loadAccounts(preferKey){
     fetch('/api/accounts').then(function(r){ return r.json(); }).then(function(j){
       if(!j.ok) return;
-      var list = j.accounts || [];
-      var rows = list.map(function(a, i){
-        var st = '<span class="badge ' + (CLS[a.state] || 'b-idle') + '">'
-               + (LBL[a.state] || a.state) + '</span>';
-        var main = a.isMain ? ' <span class="badge b-warn">主账号</span>' : '';
-        var empty = a.profileExists ? '' : ' <span class="hint">（还没登录过）</span>';
-        return '<tr><td class="l"><b>' + esc(a.label) + '</b>' + main + '</td>'
-          + '<td class="l"><code>' + esc(a.key) + '</code></td>'
-          + '<td class="n">' + (a.account_id || '—') + '</td>'
-          + '<td class="l">' + st + ' ' + esc(a.message || '') + empty + '</td>'
-          + '<td class="n">'
-          + '<button class="btn ghost mini" data-act="up" data-key="' + esc(a.key) + '" '
-          + (i === 0 ? 'disabled ' : '') + 'title="上移（同时调整控制台显示顺序）">↑</button> '
-          + '<button class="btn ghost mini" data-act="down" data-key="' + esc(a.key) + '" '
-          + (i === list.length - 1 ? 'disabled ' : '') + 'title="下移（同时调整控制台显示顺序）">↓</button> '
-          + '<button class="btn sec mini" data-act="rename" data-key="' + esc(a.key) + '">改名</button> '
-          + '<button class="btn ghost mini" data-act="detect" data-key="' + esc(a.key) + '">识别账户ID</button> '
-          + '<button class="btn danger mini" data-act="delete" data-key="' + esc(a.key) + '">删除</button>'
-          + '</td></tr>';
-      }).join('');
-      $('accBody').innerHTML = rows || '<tr><td colspan="5" class="l">还没有账号</td></tr>';
-      if(j.checkMessage) tip(j.checkMessage);
+      ACCOUNTS = j.accounts || [];
+      syncSelects(preferKey);
+      updateSummary();
+      renderTable();
+      if(j.checkState === 'checking'){
+        clearTimeout(CHECK_TIMER);
+        CHECK_TIMER = setTimeout(function(){ loadAccounts(); }, 2500);
+      }
     }).catch(function(){});
   }
+
+  function updateAccount(key, patch, okText){
+    postJson('/api/accounts/update', Object.assign({key: key}, patch)).then(function(j){
+      if(!j.ok){ tip('保存失败：' + (j.error || ''), 'bad'); loadAccounts(); return; }
+      tip(okText || '配置已保存并写回 config/accounts.json', 'ok');
+      loadAccounts();
+    }).catch(function(e){ tip('请求失败：' + e, 'bad'); });
+  }
+
   function addAccount(){
     var name = ($('newAccName').value || '').trim();
-    var aid = ($('newAccId').value || '').trim();
-    if(!name){ tip('请先填账号名称', 'bad'); return; }
-    post('/api/accounts/add?name=' + encodeURIComponent(name) + '&account_id=' + encodeURIComponent(aid || '0'))
+    var lt = ($('newAccType').value || 'jzt');
+    var aid = (lt === 'union') ? '0' : (($('newAccId').value || '').trim() || '0');
+    var show = (lt === 'union') ? false : !!($('newAccShow') && $('newAccShow').checked);
+    if(!name){ tip('请先填写账号名称', 'bad'); $('newAccName').focus(); return; }
+    postJson('/api/accounts/add', {name: name, account_id: aid, login_type: lt, show_in_reports: show})
       .then(function(j){
         if(!j.ok){ tip('添加失败：' + (j.error || ''), 'bad'); return; }
-        tip('已添加「' + j.account.label + '」，key=' + j.account.key + '，正在刷新…', 'ok');
-        setTimeout(function(){ location.reload(); }, 700);
+        $('newAccName').value = '';
+        $('newAccId').value = '';
+        tip('已添加「' + j.account.label + '」（' + (TYPE_LBL[j.account.login_type] || lt) + '），现在可以直接在上方点击登录', 'ok');
+        loadAccounts(j.account.key);
       });
   }
+
   function moveAccount(key, dir){
     post('/api/accounts/move?key=' + encodeURIComponent(key) + '&dir=' + encodeURIComponent(dir))
       .then(function(j){
         if(!j.ok){ tip('调整顺序失败：' + (j.error || ''), 'bad'); return; }
-        tip('已调整顺序，控制台与各页面下拉框会同步生效', 'ok');
-        setTimeout(function(){ location.reload(); }, 400);
+        tip('已调整顺序，控制台与各报表页面会同步生效', 'ok');
+        loadAccounts();
       });
   }
+
   function renameAccount(key){
-    var cur = '';
-    var tr = document.querySelector('button[data-act="rename"][data-key="' + key + '"]');
-    if(tr){ var cell = tr.closest('tr'); if(cell) cur = cell.querySelector('b').textContent; }
-    var name = prompt('给 ' + key + ' 起个新名称：', cur);
+    var a = findAcc(key);
+    var name = prompt('给 ' + key + ' 起个新名称：', a ? a.label : '');
     if(name === null) return;
     name = name.trim();
     if(!name){ tip('名称不能为空', 'bad'); return; }
-    post('/api/accounts/rename?key=' + encodeURIComponent(key) + '&name=' + encodeURIComponent(name))
-      .then(function(j){
-        if(!j.ok){ tip('改名失败：' + (j.error || ''), 'bad'); return; }
-        tip('已改名为「' + j.account.label + '」，正在刷新…', 'ok');
-        setTimeout(function(){ location.reload(); }, 600);
-      });
+    updateAccount(key, {label: name}, '已改名为「' + name + '」');
   }
+
+  function setMainAccount(key){
+    post('/api/accounts/setmain?key=' + encodeURIComponent(key)).then(function(j){
+      if(!j.ok){ tip('设置主账号失败：' + (j.error || ''), 'bad'); return; }
+      tip('已将「' + j.account.label + '」设为主账号', 'ok');
+      loadAccounts();
+    });
+  }
+
   function delAccount(key){
-    if(!confirm('从账号列表删除 ' + key + ' ？')) return;
+    var a = findAcc(key);
+    if(!confirm('从账号列表删除「' + (a ? a.label : key) + '」(' + key + ')？')) return;
     var rm = confirm('是否同时删除它的浏览器 Profile（登录态文件）？\n\n确定 = 连 Profile 一起删；取消 = 只从列表移除，Profile 保留。');
     post('/api/accounts/delete?key=' + encodeURIComponent(key) + '&remove_profile=' + (rm ? 1 : 0))
       .then(function(j){
         if(!j.ok){ tip('删除失败：' + (j.error || ''), 'bad'); return; }
         tip('已删除 ' + key + (rm && j.profileRemoved ? '（含 Profile）' : '（Profile 保留）'), 'ok');
-        setTimeout(function(){ location.reload(); }, 600);
+        loadAccounts();
       });
   }
+
   function detectId(key){
-    tip('正在用 ' + key + ' 的登录态查询账户ID…');
+    tip('正在通过 ' + key + ' 的京准通登录态识别账户ID…');
     post('/api/accounts/detect?account=' + encodeURIComponent(key)).then(function(j){
       if(!j.ok){ tip('识别失败：' + (j.error || ''), 'bad'); return; }
-      tip('识别到账户ID ' + j.accountId + '（pin=' + (j.pin || '-') + '）', 'ok');
+      tip('已识别账户ID：' + j.accountId + (j.pin ? ('（' + j.pin + '）') : ''), 'ok');
       loadAccounts();
     });
   }
-  document.getElementById('accBody').addEventListener('click', function(e){
+
+  function checkAccounts(key){
+    var url = '/api/login/check' + (key ? ('?account=' + encodeURIComponent(key) + '&force=1') : '?force=1');
+    tip(key ? ('正在检查 ' + key + ' 的登录态…') : '正在依次检查全部账号登录态（约 15~45 秒）…');
+    post(url).then(function(j){
+      if(!j.ok){ tip('未能开始检查：' + (j.error || ''), 'bad'); return; }
+      setTimeout(function(){ loadAccounts(); }, 1000);
+    });
+  }
+
+  // ---- 登录流程控制 ----
+  function switchTab(t){
+    var qr = (t === 'qr');
+    $('paneQr').style.display = qr ? '' : 'none';
+    $('panePwd').style.display = qr ? 'none' : '';
+    $('tabQr').className = qr ? 'active' : '';
+    $('tabPwd').className = qr ? '' : 'active';
+    if(qr && $('accPwd') && $('acc')) $('acc').value = $('accPwd').value;
+    if(!qr && $('acc') && $('accPwd')) $('accPwd').value = $('acc').value;
+  }
+
+  function startLogin(overrideKey, overridePortal){
+    var key = overrideKey || ($('acc') && $('acc').value) || '';
+    var mode = overridePortal || CUR_PORTAL || 'jzt';
+    if(!key){ tip('请先选择要登录的账号', 'bad'); return; }
+    if($('acc')) $('acc').value = key;
+    if($('accPwd')) $('accPwd').value = key;
+    setPortal(mode, false);
+    switchTab('qr');
+    renderStage({state:'starting', account:key, loginType:mode, message:'正在启动浏览器并打开登录页…'});
+    post('/api/login/start?account=' + encodeURIComponent(key) + '&login_type=' + encodeURIComponent(mode))
+      .then(function(j){
+        if(!j.ok){
+          renderStage({state:'error', account:key, loginType:mode, message:'启动失败', error:j.error||''});
+          return;
+        }
+        poll();
+      });
+  }
+
+  function startPwdLogin(){
+    var key = ($('accPwd') && $('accPwd').value) || '';
+    var u = ($('pwdUser').value || '').trim();
+    var p = $('pwdPass').value || '';
+    if(!u || !p){
+      renderStage({state:'error', account:key, loginType:CUR_PORTAL, message:'请填写账号和密码'});
+      return;
+    }
+    $('pwdPass').value = '';
+    renderStage({state:'starting', account:key, loginType:CUR_PORTAL, message:'正在提交账号密码登录…'});
+    postJson('/api/login/password', {
+      account: key, username: u, password: p,
+      loginType: CUR_PORTAL,
+      showWindow: !!$('pwdWindow').checked
+    }).then(function(j){
+      if(!j.ok){
+        renderStage({state:'error', account:key, loginType:CUR_PORTAL, message:'启动失败', error:j.error||''});
+        return;
+      }
+      poll();
+    });
+  }
+
+  function cancelLogin(){
+    clearTimeout(POLL_TIMER);
+    post('/api/login/cancel').then(function(){ poll(); });
+  }
+
+  function renderStage(j){
+    var st = j.state || 'idle';
+    var frame = $('qrFrame'), stEl = $('status');
+    updateStageHead(j.account || ($('acc') && $('acc').value), j.loginType || CUR_PORTAL);
+    var badge = {
+      idle: '<span class="badge b-idle">未开始</span>',
+      starting: '<span class="badge b-warn">启动中</span>',
+      waiting: '<span class="badge b-warn">等待扫码</span>',
+      need_verify: '<span class="badge b-warn">需人工验证</span>',
+      logged_in: '<span class="badge b-ok">登录成功</span>',
+      timeout: '<span class="badge b-bad">已超时</span>',
+      error: '<span class="badge b-bad">出错</span>'
+    }[st] || '<span class="badge b-idle">' + esc(st) + '</span>';
+
+    if(stEl){
+      stEl.innerHTML = badge + '<span>' + esc(j.message || (st==='idle' ? '请选择账号并开始登录' : ''))
+        + (j.error ? (' —— ' + esc(j.error)) : '') + '</span>';
+    }
+    if(!frame) return;
+    if(j.hasQr){
+      frame.innerHTML = '<img src="/api/login/qr?t=' + Date.now() + '" alt="登录二维码">';
+    } else if(st === 'starting' || st === 'waiting' || st === 'need_verify'){
+      frame.innerHTML = '<div class="qr-empty"><div class="qr-spin"></div>'
+        + esc(j.message || '正在加载二维码…') + '</div>';
+    } else if(st === 'logged_in'){
+      frame.innerHTML = '<div class="qr-empty" style="color:var(--greenink)">'
+        + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="color:var(--green)">'
+        + '<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.3 2.3 4.8-5.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        + '<b>登录成功</b><br>登录态已保存到本地 Profile</div>';
+    } else {
+      frame.innerHTML = '<div class="qr-empty">'
+        + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">'
+        + '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>'
+        + '<rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM19 14h2v2M14 19h2v2M19 19h2v2"/></svg>'
+        + '选择左侧账号与登录通道<br>点击「生成登录二维码」</div>';
+    }
+  }
+
+  var _lastState = '';
+  function poll(){
+    clearTimeout(POLL_TIMER);
+    fetch('/api/login/status').then(function(r){ return r.json(); }).then(function(j){
+      renderStage(j);
+      if(j.state === 'logged_in' && _lastState !== 'logged_in'){
+        loadAccounts();
+      }
+      _lastState = j.state || '';
+      if(j.state === 'waiting' || j.state === 'starting' || j.state === 'need_verify'){
+        POLL_TIMER = setTimeout(poll, 2000);
+      }
+    }).catch(function(){});
+  }
+
+  // ---- 事件绑定 ----
+  window.switchTab = switchTab;
+  window.startLogin = startLogin;
+  window.startPwdLogin = startPwdLogin;
+  window.cancelLogin = cancelLogin;
+  window.checkAllLogin = function(){ checkAccounts(''); };
+
+  $('acc').addEventListener('change', function(){
+    var a = findAcc(this.value);
+    if($('accPwd')) $('accPwd').value = this.value;
+    if(a) setPortal(a.login_type, false);
+  });
+  $('accPwd').addEventListener('change', function(){
+    var a = findAcc(this.value);
+    if($('acc')) $('acc').value = this.value;
+    if(a) setPortal(a.login_type, false);
+  });
+  var pBtns = document.querySelectorAll('.portal-opt');
+  for(var i=0;i<pBtns.length;i++){
+    pBtns[i].addEventListener('click', function(){
+      setPortal(this.getAttribute('data-portal'), true);
+    });
+  }
+
+  function syncNewAccFields(){
+    var lt = $('newAccType').value;
+    var idEl = $('newAccId'), showWrap = $('newAccShowWrap'), showEl = $('newAccShow');
+    if(lt === 'union'){
+      idEl.style.display = 'none';
+      showEl.checked = false;
+      showEl.disabled = true;
+      showWrap.style.opacity = '.55';
+    } else if(lt === 'pop'){
+      idEl.style.display = '';
+      showEl.disabled = false;
+      showEl.checked = false;
+      showWrap.style.opacity = '1';
+    } else {
+      idEl.style.display = '';
+      showEl.disabled = false;
+      showEl.checked = true;
+      showWrap.style.opacity = '1';
+    }
+  }
+  $('newAccType').addEventListener('change', syncNewAccFields);
+  $('addAccBtn').addEventListener('click', addAccount);
+  $('newAccName').addEventListener('keydown', function(e){ if(e.key === 'Enter') addAccount(); });
+
+  var fChips = document.querySelectorAll('.fchip');
+  for(var k=0;k<fChips.length;k++){
+    fChips[k].addEventListener('click', function(){
+      FILTER = this.getAttribute('data-filter') || 'all';
+      for(var m=0;m<fChips.length;m++) fChips[m].classList.toggle('on', fChips[m] === this);
+      renderTable();
+    });
+  }
+
+  $('accBody').addEventListener('click', function(e){
     var b = e.target.closest('button[data-act]');
     if(!b) return;
     var key = b.getAttribute('data-key');
     var act = b.getAttribute('data-act');
-    if(act === 'rename') renameAccount(key);
+    if(act === 'login'){
+      var a = findAcc(key);
+      window.scrollTo({top: 0, behavior: 'smooth'});
+      startLogin(key, a ? a.login_type : 'jzt');
+    } else if(act === 'rename') renameAccount(key);
     else if(act === 'delete') delAccount(key);
     else if(act === 'detect') detectId(key);
+    else if(act === 'check') checkAccounts(key);
+    else if(act === 'setmain') setMainAccount(key);
     else if(act === 'up' || act === 'down') moveAccount(key, act);
   });
-  document.getElementById('addAccBtn').addEventListener('click', addAccount);
-  loadAccounts();
-  window.addEventListener('beforeunload', function(){});
+
+  $('accBody').addEventListener('change', function(e){
+    var el = e.target;
+    var act = el.getAttribute('data-act');
+    var key = el.getAttribute('data-key');
+    if(!act || !key) return;
+    if(act === 'toggle-show'){
+      var on = !!el.checked;
+      var a = findAcc(key);
+      updateAccount(key, {show_in_reports: on},
+        '「' + (a ? a.label : key) + '」已设为' + (on ? '在控制台与报表中展示' : '不在控制台与报表中展示'));
+    } else if(act === 'type'){
+      var lt = el.value;
+      var a2 = findAcc(key);
+      updateAccount(key, {login_type: lt},
+        '「' + (a2 ? a2.label : key) + '」已切换为「' + (TYPE_LBL[lt] || lt) + '」通道');
+    }
+  });
+
+  syncNewAccFields();
+  loadAccounts(INIT_ACC);
+  poll();
 })();
 """
 
@@ -10155,119 +11569,174 @@ LOGIN_ACC_JS = r"""
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     acc = request.query_params.get("account") or settings.MAIN_ACCOUNT
-    opts = "".join(f'<option value="{_e(a["key"])}"{" selected" if a["key"] == acc else ""}>'
-                   f'{_e(a.get("label"))}</option>' for a in settings.ACCOUNTS)
+    opts = "".join(
+        f'<option value="{_e(a["key"])}"{" selected" if a["key"] == acc else ""}>'
+        f'{_e(a.get("label"))} · {_e(settings.LOGIN_TYPE_LABELS.get(settings.account_login_type(a), "京准通商家"))}'
+        f'</option>'
+        for a in settings.ACCOUNTS
+    )
+    total_cnt = len(settings.ACCOUNTS)
+    shown_cnt = len(settings.ad_accounts())
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>登录京东</title><style>{LOGIN_CSS}</style></head><body>
+<title>账号登录与管理</title><style>{LOGIN_CSS}</style></head><body>
 {report2.navtop("/login")}
 <header class="top"><div class="wrap pagehead">
-  <div class="eyebrow">{report2.SPIKE_SVG}账号登录</div>
-  <h1>登录京东</h1>
-  <div class="metaline">登录态会写入 <code>{_e(settings.AUTH_DIR)}</code><span class="dot"></span>容器重启后依然有效</div>
+  <div class="pagehead-row">
+    <div>
+      <div class="eyebrow">{report2.SPIKE_SVG}账号与登录中心</div>
+      <h1>账号登录与报表展示配置</h1>
+      <div class="metaline">
+        <span>登录态写入 <code>{_e(settings.AUTH_DIR)}</code></span><span class="dot"></span>
+        <span>容器重启后依然有效</span><span class="dot"></span>
+        <span>支持京准通商家 / POP 订单店 / 普通京东（京东联盟）分别登录</span>
+      </div>
+      <div class="stat-pills">
+        <span class="stat-pill"><i style="background:var(--primary)"></i>全部账号 <b id="statTotal">{total_cnt}</b></span>
+        <span class="stat-pill"><i style="background:var(--green)"></i>控制台/报表展示 <b id="statShown">{shown_cnt}</b></span>
+        <span class="stat-pill"><i style="background:var(--teal)"></i>已确认登录 <b id="statLogged">0</b></span>
+      </div>
+    </div>
+    <div class="pagehead-acts">
+      <button class="btn sec" onclick="checkAllLogin()">检查全部登录态</button>
+      <a class="btn ghost" href="/">← 返回控制台</a>
+    </div>
+  </div>
 </div></header>
+
 <div class="wrap loginwrap">
 <div class="card">
-  <div class="tabs">
-    <button id="tabQr" class="active" onclick="switchTab('qr')">扫码登录</button>
-    <button id="tabPwd" onclick="switchTab('pwd')">账号密码登录</button>
-  </div>
+  <div class="login-grid">
+    <div>
+      <div class="tabs">
+        <button id="tabQr" class="active" onclick="switchTab('qr')">手机扫码登录</button>
+        <button id="tabPwd" onclick="switchTab('pwd')">账号密码登录</button>
+      </div>
 
-  <div id="paneQr">
-    <h2>1. 选择账号 → 2. 手机京东 App 扫码</h2>
-    <p class="hint">每个账号一个独立浏览器 Profile，需要分别登录。二维码每 20 秒自动刷新。</p>
-    <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px">
-      <select id="acc" style="padding:7px 10px;border-radius:8px;border:1px solid var(--line)">{opts}</select>
-      <button class="btn" onclick="startLogin()">开始登录</button>
+      <div id="paneQr">
+        <label class="field-lbl" for="acc">1. 选择要登录的账号</label>
+        <div style="margin-bottom:14px">
+          <select id="acc" class="sel-lg">{opts}</select>
+        </div>
+
+        <span class="field-lbl">2. 登录通道（自动跟随账号类型，也可手动切换）</span>
+        <div class="portal-row">
+          <button type="button" class="portal-opt on" data-portal="jzt">
+            <span class="pt-title">京准通 / 商家</span>
+            <span class="pt-sub">京麦商家登录 · 广告与商智</span>
+          </button>
+          <button type="button" class="portal-opt" data-portal="pop">
+            <span class="pt-title">POP 商家后台</span>
+            <span class="pt-sub">商家订单页 · 不要求京准通</span>
+          </button>
+          <button type="button" class="portal-opt" data-portal="union">
+            <span class="pt-title">普通京东 / 联盟</span>
+            <span class="pt-sub">passport.jd.com · 京东联盟</span>
+          </button>
+        </div>
+        <div id="portalHint" class="hint" style="margin:-6px 0 16px"></div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn" onclick="startLogin()">生成登录二维码</button>
+          <button class="btn sec" onclick="cancelLogin()">取消</button>
+        </div>
+      </div>
+
+      <div id="panePwd" style="display:none">
+        <p class="hint" style="margin-top:0">账号密码仅在本机内存中用于代填登录表单，<b>不会写入磁盘或日志</b>。通道跟随下方所选账号类型。</p>
+        <div class="fld">
+          <label class="field-lbl" for="accPwd">选择账号</label>
+          <select id="accPwd" class="sel-lg">{opts}</select>
+        </div>
+        <div class="fld"><input id="pwdUser" autocomplete="off" placeholder="京东 / 京麦账号、手机号或邮箱"></div>
+        <div class="fld"><input id="pwdPass" type="password" autocomplete="off" placeholder="密码"></div>
+        <div class="fld"><label class="hint" style="margin:0"><input type="checkbox" id="pwdWindow" checked> 显示浏览器窗口（遇到滑块/短信验证时手动完成）</label></div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+          <button class="btn" onclick="startPwdLogin()">开始登录</button>
+          <button class="btn sec" onclick="cancelLogin()">取消</button>
+        </div>
+        <div class="warn" style="margin-bottom:0">线上 Docker 容器无图形界面，遇到滑块/短信验证时请优先使用左侧「手机扫码登录」，或在宿主机执行 <code>./scripts/login_headed.sh &lt;key&gt;</code>。</div>
+      </div>
     </div>
-    <div id="qrwrap"></div>
-  </div>
 
-  <div id="panePwd" style="display:none">
-    <h2>用京麦 / 京东账号密码登录</h2>
-    <p class="hint">账号密码只在本机内存中用于代填登录表单，<b>不会写入磁盘或日志</b>。</p>
-    <div class="fld">
-      <select id="accPwd" style="padding:7px 10px;border-radius:8px;border:1px solid var(--line);width:320px;max-width:80vw">{opts}</select>
+    <div class="qr-stage">
+      <div class="qr-stage-head" id="qrStageHead"></div>
+      <div class="qr-frame" id="qrFrame"></div>
+      <div class="qr-status" id="status"><span class="badge b-idle">未开始</span><span>请选择账号并生成二维码</span></div>
+      <div class="hint" style="margin:8px 0 0;font-size:11.5px">每个账号独立浏览器 Profile · 二维码每 20 秒自动刷新</div>
     </div>
-    <div class="fld"><input id="pwdUser" autocomplete="off" placeholder="京麦账号 / 手机号 / 邮箱"></div>
-    <div class="fld"><input id="pwdPass" type="password" autocomplete="off" placeholder="密码"></div>
-    <div class="fld"><label class="hint"><input type="checkbox" id="pwdWindow" checked> 显示浏览器窗口（遇到滑块/短信验证时可在窗口里手动完成）</label></div>
-    <div style="margin-bottom:12px"><button class="btn" onclick="startPwdLogin()">登录</button></div>
-    <div class="warn">若登录页要求滑块或短信验证：需要真实浏览器窗口。线上容器是无头环境（没有 X 显示），
-      勾选「显示浏览器窗口」也弹不出来 —— 请改用上面的「扫码登录」，或在 WSL 终端执行
-      <code>./scripts/login_headed.sh main</code>（把 main 换成对应账号 key），
-      窗口会出现在 Windows 桌面，登录完成后刷新本页即为已登录。</div>
   </div>
-
-  <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
-    <button class="btn sec" onclick="cancelLogin()">取消</button>
-    <a href="/">← 控制台</a>
-  </div>
-  <div id="status" class="hint" style="margin-top:10px">未开始</div>
 </div>
 
-<div class="card" style="margin-top:18px">
-  <h2>账号管理 <span class="tagline">添加 / 改名 / 删除；改动写回 config/accounts.json</span></h2>
-  <p class="hint">新账号先在上面选中并扫码登录，登录成功后会自动识别「京准通账户ID」。
-    每个账号一个独立浏览器 Profile，互不影响。</p>
-  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
-    <input id="newAccName" placeholder="账号名称，例如「梓云茶2店」"
-           style="padding:7px 10px;border-radius:8px;border:1px solid var(--line);width:220px">
-    <input id="newAccId" placeholder="京准通账户ID（可留空）" inputmode="numeric"
-           style="padding:7px 10px;border-radius:8px;border:1px solid var(--line);width:190px">
+<div class="card">
+  <div class="sec-head">
+    <h2>账号管理与报表展示 <span class="tagline" id="tblCounter">控制台/报表展示 {shown_cnt} / {total_cnt}</span></h2>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <div class="filter-chips">
+        <button type="button" class="fchip on" data-filter="all">全部</button>
+        <button type="button" class="fchip" data-filter="shown">控制台展示中</button>
+        <button type="button" class="fchip" data-filter="hidden">已隐藏</button>
+      </div>
+      <button type="button" class="btn sec mini" onclick="checkAllLogin()">检查全部登录态</button>
+    </div>
+  </div>
+  <p class="hint" style="margin-top:0">
+    在这里可以自定义每个账号的<b>登录通道</b>与<b>控制台/报表展示开关</b>（实时写回 <code>config/accounts.json</code>）。
+    暂未开广告的店铺（如蛇吞象蔬菜、沛沛佳pop）关闭「控制台/报表展示」后，将不会出现在控制台和各广告报表中，也不参与夜间广告抓取；以后开广告时随时再打开即可。
+  </p>
+
+  <div class="add-bar">
+    <input id="newAccName" placeholder="账号名称，例如「ZJD京东联盟」或「梓云茶2店」" style="width:250px;max-width:100%">
+    <select id="newAccType" title="选择账号类型与登录通道">
+      <option value="jzt">京准通商家（广告+商智）</option>
+      <option value="pop">POP 订单店（仅订单）</option>
+      <option value="union">普通京东 / 京东联盟</option>
+    </select>
+    <input id="newAccId" placeholder="京准通账户ID（可留空）" inputmode="numeric" style="width:175px">
+    <label class="add-chk" id="newAccShowWrap">
+      <input type="checkbox" id="newAccShow" checked> 在控制台与报表展示
+    </label>
     <button class="btn" id="addAccBtn">添加账号</button>
   </div>
-  <div class="tblwrap short">
+
+  <div class="tblwrap" style="max-height:none">
     <table><thead><tr>
-      <th class="l noSort">名称</th><th class="l noSort">key</th><th class="n noSort">账户ID</th>
-      <th class="l noSort">登录态</th><th class="n noSort">操作</th>
+      <th class="l noSort">账号</th>
+      <th class="l noSort">账号类型 / 登录通道</th>
+      <th class="l noSort">控制台 / 报表展示</th>
+      <th class="n noSort">账户ID</th>
+      <th class="l noSort">登录态</th>
+      <th class="n noSort">操作</th>
     </tr></thead><tbody id="accBody">
-      <tr><td colspan="5" class="l">加载中…</td></tr>
+      <tr><td colspan="6" class="l">加载中…</td></tr>
     </tbody></table>
   </div>
-  <div class="hint" id="accMsg" style="margin-top:10px"></div>
+  <div class="toast-line" id="accMsg"></div>
+
+  <div class="legend-grid">
+    <div class="legend-item">
+      <b>京准通商家（广告 + 商智）</b>
+      走京麦商家通道登录；打开「控制台/报表展示」后会出现在控制台、区间报表、月度利润、SKU 前台价、团长活动与夜间自动抓取中；暂未投广告的店直接关闭开关即可隐藏。
+    </div>
+    <div class="legend-item">
+      <b>POP 订单店</b>
+      走商家后台订单页登录，供「pop店订单」页拉取订单；默认不在广告控制台和报表中展示，若后续投放广告可随时打开展示开关。
+    </div>
+    <div class="legend-item">
+      <b>普通京东 / 京东联盟</b>
+      走京东个人通用登录页（<code>passport.jd.com</code> → <code>union.jd.com</code>），无需商家或京准通权限，手机京东 App 直接扫码即可，不混入广告报表。
+    </div>
+  </div>
 </div>
 </div>
+<script>window.LOGIN_INIT_ACC = {json.dumps(acc, ensure_ascii=False)};</script>
 <script>{LOGIN_ACC_JS}</script>
-<script>
-function switchTab(t){{
-  var qr = t === 'qr';
-  document.getElementById('paneQr').style.display = qr ? '' : 'none';
-  document.getElementById('panePwd').style.display = qr ? 'none' : '';
-  document.getElementById('tabQr').className = qr ? 'active' : '';
-  document.getElementById('tabPwd').className = qr ? '' : 'active';
-}}
-function startLogin(){{
-  fetch('/api/login/start?account='+document.getElementById('acc').value, {{method:'POST'}})
-    .then(r=>r.json()).then(function(j){{ if(!j.ok){{ document.getElementById('status').textContent='启动失败：'+(j.error||''); return; }} poll(); }});
-}}
-function startPwdLogin(){{
-  var u = document.getElementById('pwdUser').value.trim();
-  var p = document.getElementById('pwdPass').value;
-  if(!u || !p){{ document.getElementById('status').textContent='请填写账号和密码'; return; }}
-  document.getElementById('pwdPass').value = '';
-  fetch('/api/login/password', {{method:'POST', headers:{{'Content-Type':'application/json'}},
-    body:JSON.stringify({{account:document.getElementById('accPwd').value, username:u, password:p,
-      showWindow:document.getElementById('pwdWindow').checked}})}})
-    .then(r=>r.json()).then(function(j){{ if(!j.ok){{ document.getElementById('status').textContent='启动失败：'+(j.error||''); return; }} poll(); }});
-}}
-function cancelLogin(){{ fetch('/api/login/cancel',{{method:'POST'}}).then(()=>poll()); }}
-function poll(){{
-  fetch('/api/login/status').then(r=>r.json()).then(function(j){{
-    document.getElementById('status').innerHTML='状态：<b>'+j.state+'</b> '+(j.message||'')+(j.error?(' —— '+j.error):'');
-    var w=document.getElementById('qrwrap');
-    if(j.hasQr){{ w.innerHTML='<div class="qrbox"><img src="/api/login/qr?t='+Date.now()+'"></div>'; }}
-    else if(j.state!=='waiting'){{ w.innerHTML=''; }}
-    if(j.state==='waiting'||j.state==='starting'||j.state==='need_verify') setTimeout(poll,2000);
-  }});
-}}
-poll();
-</script></body></html>""")
+</body></html>""")
 
 
 @app.post("/api/login/start")
-def api_login_start(account: str | None = None):
-    ok = _login.start(account, replace=True)
+def api_login_start(account: str | None = None, login_type: str | None = None):
+    ok = _login.start(account, replace=True, login_type=login_type)
     return {"ok": ok, "error": None if ok else "已有登录流程在进行"}
 
 
@@ -10282,14 +11751,19 @@ async def api_login_password(request: Request):
     password = body.get("password") or ""
     if not username or not password:
         return {"ok": False, "error": "账号和密码不能为空"}
-    ok = _login.start_password((body.get("account") or "").strip() or None, username, password,
-                               show_window=bool(body.get("showWindow", True)), replace=True)
+    ok = _login.start_password(
+        (body.get("account") or "").strip() or None,
+        username, password,
+        show_window=bool(body.get("showWindow", True)),
+        replace=True,
+        login_type=(body.get("loginType") or body.get("login_type") or "").strip() or None,
+    )
     return {"ok": ok, "error": None if ok else "已有登录流程在进行"}
 
 
 @app.post("/api/login/check")
 def api_login_check(account: str | None = None, force: int = 0):
-    """检查落盘登录态是否仍然有效（真实请求京准通 logininfo）。"""
+    """检查落盘登录态是否仍然有效（按账号类型分别校验京准通 / POP / 京东联盟）。"""
     ok = _login.start_check(account, force=bool(force))
     return {"ok": ok, "error": None if ok else "检查正在进行中"}
 
@@ -10298,9 +11772,28 @@ def api_login_check(account: str | None = None, force: int = 0):
 def api_login_accounts():
     """各账号的落盘登录态快照。"""
     snap = _login.accounts_snapshot()
-    labels = {a["key"]: a.get("label") for a in settings.ACCOUNTS}
-    snap["accounts"] = [dict(v, key=k, label=labels.get(k, k))
-                        for k, v in snap["accounts"].items()]
+    by_key = {a["key"]: a for a in settings.ACCOUNTS}
+    ordered = []
+    seen = set()
+    for a in settings.ACCOUNTS:
+        k = a["key"]
+        if k in snap["accounts"]:
+            v = snap["accounts"][k]
+            ordered.append(dict(
+                v, key=k, label=a.get("label") or k,
+                loginType=settings.account_login_type(a),
+                showInReports=settings.is_report_account(a),
+            ))
+            seen.add(k)
+    for k, v in snap["accounts"].items():
+        if k not in seen:
+            a = by_key.get(k) or {}
+            ordered.append(dict(
+                v, key=k, label=a.get("label") or k,
+                loginType=settings.account_login_type(a) if a else "jzt",
+                showInReports=settings.is_report_account(a) if a else True,
+            ))
+    snap["accounts"] = ordered
     return {"ok": True, **snap}
 
 
@@ -10316,40 +11809,111 @@ def _account_state_map() -> dict:
     return raw
 
 
+def _serialize_account(a: dict, states: dict | None = None) -> dict:
+    st = (states or {}).get(a["key"]) or {}
+    prof = Path(a.get("user_data_dir") or "")
+    lt = settings.account_login_type(a)
+    return {
+        "key": a["key"],
+        "label": a.get("label") or a["key"],
+        "account_id": 0 if lt == "union" else int(a.get("account_id") or 0),
+        "login_type": lt,
+        "loginTypeLabel": settings.LOGIN_TYPE_LABELS.get(lt, lt),
+        "orders_only": settings.is_order_account(a),
+        "show_in_reports": settings.is_report_account(a),
+        "isMain": a["key"] == settings.MAIN_ACCOUNT,
+        "profileExists": bool(prof and prof.exists()),
+        "state": st.get("state") or "unknown",
+        "message": st.get("message") or "",
+    }
+
+
 @app.get("/api/accounts")
 def api_accounts():
-    """账号列表（含登录态快照），供登录页的账号管理表格使用。"""
+    """账号列表（含登录态快照、账号类型、控制台报表展示开关），供登录页的账号管理表格使用。"""
+    snap = _login.accounts_snapshot()
     states = _account_state_map()
-    out = []
-    for a in settings.ACCOUNTS:
-        st = states.get(a["key"]) or {}
-        prof = Path(a.get("user_data_dir") or "")
-        out.append({
-            "key": a["key"],
-            "label": a.get("label") or a["key"],
-            "account_id": int(a.get("account_id") or 0),
-            "isMain": a["key"] == settings.MAIN_ACCOUNT,
-            "profileExists": bool(prof and prof.exists()),
-            "state": st.get("state") or "unknown",
-            "message": st.get("message") or "",
-        })
+    out = [_serialize_account(a, states) for a in settings.ACCOUNTS]
     return {"ok": True, "accounts": out, "main": settings.MAIN_ACCOUNT,
+            "checkState": snap.get("checkState") or "idle",
+            "checkMessage": snap.get("message") or "",
             "file": str(settings.ACCOUNTS_FILE)}
 
 
 @app.post("/api/accounts/add")
-def api_accounts_add(name: str = "", account_id: str = "", key: str = ""):
-    """新增账号（只写配置，profile 在登录后生成）。"""
+async def api_accounts_add(request: Request, name: str = "", account_id: str = "",
+                           key: str = "", login_type: str = "", show_in_reports: str = ""):
+    """新增账号（同时支持 query 参数和 JSON body；只写配置，profile 在登录后生成）。"""
+    body = {}
+    if "application/json" in (request.headers.get("content-type") or "").lower():
+        try:
+            raw = await request.json()
+            if isinstance(raw, dict):
+                body = raw
+        except Exception:  # noqa: BLE001
+            body = {}
+    nm = str(body.get("name") or body.get("label") or name or "").strip()
+    ky = str(body.get("key") or key or "").strip()
+    lt = str(body.get("login_type") or body.get("loginType") or login_type or "jzt").strip().lower()
+    raw_aid = body.get("account_id", body.get("accountId", account_id))
     try:
-        aid = int(str(account_id).strip() or 0)
+        aid = int(str(raw_aid if raw_aid is not None else "").strip() or 0)
     except ValueError:
         return {"ok": False, "error": "账户ID 只能是数字"}
+    raw_show = body.get("show_in_reports", body.get("showInReports", show_in_reports))
+    show: bool | None = None
+    if isinstance(raw_show, bool):
+        show = raw_show
+    elif str(raw_show or "").strip() != "":
+        show = str(raw_show).strip().lower() in ("1", "true", "yes", "on")
     try:
-        acc = settings.add_account(name, aid, key or None)
+        acc = settings.add_account(nm, aid, ky or None, login_type=lt, show_in_reports=show)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    return {"ok": True, "account": {"key": acc["key"], "label": acc["label"],
-                                    "account_id": acc.get("account_id") or 0}}
+    return {"ok": True, "account": _serialize_account(acc)}
+
+
+@app.post("/api/accounts/update")
+async def api_accounts_update(request: Request, key: str = ""):
+    """更新账号配置（名称 / 账号类型 / 控制台报表展示开关 / 账户ID），立即写回 config/accounts.json。"""
+    body = {}
+    if "application/json" in (request.headers.get("content-type") or "").lower():
+        try:
+            raw = await request.json()
+            if isinstance(raw, dict):
+                body = raw
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "error": "请求格式错误"}
+    q = request.query_params
+    acc_key = str(body.get("key") or key or q.get("key") or "").strip()
+    if not acc_key:
+        return {"ok": False, "error": "缺少账号 key"}
+    label = body.get("label", body.get("name", q.get("label", q.get("name"))))
+    lt = body.get("login_type", body.get("loginType", q.get("login_type")))
+    raw_show = body.get("show_in_reports", body.get("showInReports", q.get("show_in_reports")))
+    show: bool | None = None
+    if raw_show is not None and raw_show != "":
+        show = raw_show if isinstance(raw_show, bool) else (
+            str(raw_show).strip().lower() in ("1", "true", "yes", "on")
+        )
+    raw_aid = body.get("account_id", body.get("accountId", q.get("account_id")))
+    aid: int | None = None
+    if raw_aid is not None and str(raw_aid).strip() != "":
+        try:
+            aid = int(str(raw_aid).strip())
+        except ValueError:
+            return {"ok": False, "error": "账户ID 只能是数字"}
+    try:
+        acc = settings.update_account(
+            acc_key,
+            label=(str(label) if label is not None else None),
+            login_type=(str(lt) if lt is not None else None),
+            show_in_reports=show,
+            account_id=aid,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "account": _serialize_account(acc, _account_state_map())}
 
 
 @app.post("/api/accounts/rename")
@@ -10358,8 +11922,7 @@ def api_accounts_rename(key: str = "", name: str = ""):
         acc = settings.rename_account(key, name)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    return {"ok": True, "account": {"key": acc["key"], "label": acc["label"],
-                                    "account_id": acc.get("account_id") or 0}}
+    return {"ok": True, "account": _serialize_account(acc)}
 
 
 @app.post("/api/accounts/move")
@@ -10420,8 +11983,11 @@ def api_accounts_delete(key: str = "", remove_profile: int = 0):
 def api_accounts_detect(account: str = ""):
     """用该账号已登录的 Profile 查一次 logininfo，回填京准通账户ID。"""
     key = account or settings.MAIN_ACCOUNT
-    if not any(a["key"] == key for a in settings.ACCOUNTS):
+    acc = next((a for a in settings.ACCOUNTS if a["key"] == key), None)
+    if acc is None:
         return {"ok": False, "error": "账号不存在"}
+    if settings.is_union_account(acc):
+        return {"ok": False, "error": "普通京东 / 京东联盟账号没有京准通账户ID"}
     lock = _login._profile_lock
     if not lock.acquire(timeout=90):
         return {"ok": False, "error": "浏览器登录态正被占用（登录/保活/抓取中），稍后再试"}
@@ -10657,7 +12223,7 @@ def _nightly_job():
     start, end = rng
     newest = scrape_day.newest_day()
     _log_progress(f"定时任务 {start} ~ {end}（库内最新 {newest or '无'}）")
-    res = scrape_day.run_background(settings.ACCOUNTS, start, end, force=False,
+    res = scrape_day.run_background(settings.ad_accounts(), start, end, force=False,
                                      log=_log_progress, name="nightly",
                                      trigger="schedule",
                                      after=_after_scrape)
@@ -10760,11 +12326,20 @@ def _sz_retry_loop() -> None:
                 _sz_retry_state["rt_at"] = time.time()
                 today = ds.today().isoformat()
                 res = scrape_day.run_background(
-                    settings.ACCOUNTS, today, today, force=True, kinds=["sz_product_rt"],
+                    settings.ad_accounts(), today, today, force=True, kinds=["sz_product_rt"],
                     log=_log_progress, name="sz-realtime", trigger="schedule")
                 if not res.get("ok"):
                     _log_progress(f"今日实时刷新未启动：{res.get('error')}")
                 continue          # 与下面的补抓分开跑，别抢同一把锁
+            # ①.5 观察池低频自动查价（白天每 2 小时一次，仅查观察池 <= 25 个 SKU）
+            wl_now = unionprice.load_watchlist()
+            if (1 <= len(wl_now.get("skus") or []) <= 25
+                    and time.time() - _sz_retry_state.get("watch_at", 0.0) >= 7200):
+                _sz_retry_state["watch_at"] = time.time()
+                wres = unionprice.start_watchlist_sync(log=_log_progress)
+                if not wres.get("ok"):
+                    _log_progress(f"观察池自动查价未启动：{wres.get('error')}")
+                continue
             # ② 0 行天补抓
             if not settings.SZ_RETRY_ENABLED:
                 continue
@@ -10776,7 +12351,7 @@ def _sz_retry_loop() -> None:
             _sz_retry_state["last"] = time.time()
             _log_progress(f"商智补抓：{days[0]} ~ {days[-1]} 仍是 0 行，只补商智商品/流量")
             res = scrape_day.run_background(
-                settings.ACCOUNTS, days[0], days[-1], kinds=["sz_product", "sz_flow"],
+                settings.ad_accounts(), days[0], days[-1], kinds=["sz_product", "sz_flow"],
                 log=_log_progress, name="sz-retry", trigger="schedule",
                 after=_after_sz_retry)
             if not res.get("ok"):
