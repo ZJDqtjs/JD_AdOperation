@@ -31,8 +31,8 @@ _NAV_ITEMS = [
         ("/maobao", "毛保诊断"),
     ]),
     ("/price", "SKU前台价"),
-    ("/pop", "pop店订单"),
     ("/activity", "团长活动"),
+    ("/pop", "pop店订单"),
 ]
 
 

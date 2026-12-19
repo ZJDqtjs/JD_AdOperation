@@ -654,7 +654,7 @@ def start(skus, day: str | None = None, account: str | None = None,
 # ---------------------------------------------------------------- 按天分批多账号查全店商品页
 _SHARD_LOCK = threading.RLock()
 _SHARD_STOP = threading.Event()
-_POOL_CACHE: dict = {"day": "", "at": 0.0, "skus": []}
+_POOL_CACHE: dict = {"day": "", "at": 0.0, "skus": [], "staleSkipped": 0, "staleCutoff": ""}
 _SHARD_STATE: dict = {
     "active": False,
     "stopping": False,
@@ -765,7 +765,12 @@ def _probe_pool_accounts() -> list[tuple[str, str]]:
 
 def all_skus_by_amt(max_skus: int = 0, lookback_days: int = 30,
                     use_cache: bool = True) -> list[str]:
-    """按观察池优先 + 近 N 天商智成交额降序返回全店有成交 SKU 列表（max_skus=0 表示全店）。"""
+    """按「观察池优先 → 商智最新有价日降序 → 近 N 天商智成交额降序」返回活跃 SKU 列表。
+
+    自动过滤连续 2 天以上无商智数据的旧链接（latestDay < anchor_day - 1天，极大可能已被采销转给
+    其它商家，不再浪费查价额度；手动加入观察池的 SKU 仍保留）。
+    """
+    from datetime import date
     from . import pricewatch, unionprice
 
     today = ds.today()
@@ -779,7 +784,20 @@ def all_skus_by_amt(max_skus: int = 0, lookback_days: int = 30,
     start = (today - timedelta(days=max(lookback_days - 1, 1))).isoformat()
     pw = pricewatch.build("all", start, today_s)
     rows = list(pw.get("rows") or [])
-    rows.sort(key=lambda r: float(r.get("amt") or 0), reverse=True)
+    # 以全店最新的商智有价日为锚点（兼容凌晨 2 点尚未产生当天实时数据的场景）
+    anchor = max((str(r.get("latestDay") or "") for r in rows), default=today_s) or today_s
+    try:
+        stale_cutoff = (date.fromisoformat(anchor) - timedelta(days=1)).isoformat()
+    except ValueError:
+        stale_cutoff = (today - timedelta(days=1)).isoformat()
+
+    active_rows = [r for r in rows if str(r.get("latestDay") or "") >= stale_cutoff]
+    stale_skipped = len(rows) - len(active_rows)
+    # 严格与「价格变化」默认排序一致：先按商智价格更新时间降序，再按成交金额降序
+    active_rows.sort(
+        key=lambda r: (str(r.get("latestDay") or ""), float(r.get("amt") or 0.0)),
+        reverse=True,
+    )
 
     picked: list[str] = []
     seen: set[str] = set()
@@ -789,17 +807,23 @@ def all_skus_by_amt(max_skus: int = 0, lookback_days: int = 30,
         if sid.isdigit() and sid not in seen:
             seen.add(sid)
             picked.append(sid)
-    for r in rows:
+    for r in active_rows:
         sid = str(r.get("skuId") or "").strip()
         if sid.isdigit() and sid not in seen:
             seen.add(sid)
             picked.append(sid)
-    _POOL_CACHE.update({"day": today_s, "at": time.time(), "skus": picked})
+    _POOL_CACHE.update({
+        "day": today_s,
+        "at": time.time(),
+        "skus": picked,
+        "staleSkipped": stale_skipped,
+        "staleCutoff": stale_cutoff,
+    })
     return picked[:max_skus] if max_skus > 0 else picked
 
 
 def daily_coverage(max_skus: int | None = None, use_cache: bool = True) -> dict:
-    """统计今日全店（或前 max_skus 名）商品页查价进度。"""
+    """统计今日活跃 SKU（已排除连着 2 天无商智数据的旧链接）的商品页查价进度。"""
     cfg = load_top_config()
     cap = cfg["maxDailySkus"] if max_skus is None else max_skus
     day = ds.today().isoformat()
@@ -822,6 +846,8 @@ def daily_coverage(max_skus: int | None = None, use_cache: bool = True) -> dict:
         "doneToday": done_today,
         "okToday": ok_today,
         "remaining": len(rem_skus),
+        "staleSkipped": int(_POOL_CACHE.get("staleSkipped") or 0),
+        "staleCutoff": str(_POOL_CACHE.get("staleCutoff") or ""),
         "allDone": bool(pool and not rem_skus),
     }
 

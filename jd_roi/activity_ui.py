@@ -110,6 +110,17 @@ def _fmt_period(s: str, e: str) -> str:
     return "—"
 
 
+def _sku_link(sid: str, label: str | None = None, cls: str = "skulink",
+              title: str = "在新标签打开京东商品页") -> str:
+    s = str(sid or "").strip()
+    txt = _e(label if label is not None else s)
+    if not s or not s.isdigit():
+        return txt
+    return (f'<a class="{cls}" href="https://item.jd.com/{_e(s)}.html" '
+            f'target="_blank" rel="noopener noreferrer" '
+            f'onclick="event.stopPropagation()" title="{_e(title)}">{txt}</a>')
+
+
 ACTIVITY_CSS = """
 .act-wrap{max-width:1360px;margin:0 auto;padding:12px 24px 56px}
 /* 紧凑页头：单行标题 + 操作 */
@@ -329,7 +340,13 @@ tr.selrow td{background:#fbf1eb}
 .actlnk:hover{color:var(--primary);text-decoration:underline}
 .sputag{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;
   background:var(--soft);color:var(--muted);border:1px dashed var(--hair);margin-left:4px;
-  white-space:nowrap;cursor:help}
+  white-space:nowrap;text-decoration:none}
+a.sputag:hover{color:var(--primary);border-color:var(--primary)}
+.skulink{color:var(--muted2);text-decoration:none;border-bottom:1px dashed var(--hair);
+  font-family:var(--mono)}
+.skulink:hover{color:var(--primary);border-bottom-color:var(--primary)}
+.nmlink{color:var(--ink);text-decoration:none}
+.nmlink:hover{color:var(--primary);text-decoration:underline}
 .speccnt{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;
   background:#eef4ff;color:#2b5ca8;border:1px solid #cfe0fc;margin-left:4px;white-space:nowrap;cursor:help}
 
@@ -1384,14 +1401,16 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             others = []
             for sid, nm, _r in enrolled_skus[1:3]:
                 short_nm = nm.replace("京鲜生", "").replace("甄选", "").replace("精选", "").strip()[:14]
-                others.append(f"{short_nm}({sid})")
+                others.append(
+                    f'{_e(short_nm)}({_sku_link(sid, title=f"打开京东商品页：{nm}")})'
+                )
             if len(enrolled_skus) > 3:
                 others.append(f"等{len(enrolled_skus)}个")
-            other_sub = f'<span class="sub" title="{_e(tip_specs)}">含：{_e(" · ".join(others))}</span>'
+            other_sub = f'<span class="sub" title="{_e(tip_specs)}">含：{" · ".join(others)}</span>'
         spu_note = ""
         if disp_sid != spu:
-            spu_tip = f"京东团长诊断按 SPU 汇总，源主品：{orig_name}（SPU {spu}）"
-            spu_note = f'<span class="sputag" title="{_e(spu_tip)}">源SPU {_e(spu)}</span>'
+            spu_tip = f"京东团长诊断按 SPU 汇总，点击打开源主品：{orig_name}（SPU {spu}）"
+            spu_note = _sku_link(spu, label=f"源SPU {spu}", cls="sputag", title=spu_tip)
         lv = e.get("effectLevel")
         lv_html = (f'<span class="efflv {_EFF_LV[lv][0]}">{_EFF_LV[lv][1]}</span>'
                    if lv in _EFF_LV else "")
@@ -1405,12 +1424,14 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             " ".join(cap_dict.values()),
             " ".join(f"{sid} {nm}" for sid, nm, _r in enrolled_skus),
         ) if p).lower()
+        name_lnk = _sku_link(disp_sid, label=disp_name, cls="nmlink", title=f"打开京东商品页：{disp_name}")
+        sid_lnk = _sku_link(disp_sid)
         sku_trs.append(
             f'<tr data-sku-row="1" data-acc="{_e(e["accountLabel"])}"'
             f' data-search="{_e(s_txt)}"'
             f' data-orders="{e["order"]:.0f}" data-gmv="{e["gmv"]:.2f}" data-fee="{e["fee"]:.2f}">'
-            f'<td class="l sku"><span class="nm" title="{_e(disp_name)}">{_e(disp_name)}</span>'
-            f'<span class="sub">SKU {_e(disp_sid)}{extra_html}{spu_note}{lv_html}</span>{other_sub}</td>'
+            f'<td class="l sku"><span class="nm" title="{_e(disp_name)}">{name_lnk}</span>'
+            f'<span class="sub">SKU {sid_lnk}{extra_html}{spu_note}{lv_html}</span>{other_sub}</td>'
             f'<td class="l" style="max-width:210px">{prom_cell}</td>'
             f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
             f'<td class="l eff">{eff_html}</td>'
@@ -1625,10 +1646,12 @@ def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
 
     trs = []
     for e in srows:
+        nm_lnk = _sku_link(e["skuId"], label=e["name"], cls="nmlink", title=f'打开京东商品页：{e["name"]}')
+        id_lnk = _sku_link(e["skuId"])
         trs.append(
             '<tr>'
-            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{_e(e["name"])}</span>'
-            f'<span class="sub">SKU {_e(e["skuId"])}</span></td>'
+            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{nm_lnk}</span>'
+            f'<span class="sub">SKU {id_lnk}</span></td>'
             f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
             f'<td class="l eff">{_fmt_period(e["start"], e["end"])}</td>'
             f'<td class="n fee">{_e(_fmt_rate_range(e["commissions"]))}'

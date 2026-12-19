@@ -3991,6 +3991,12 @@ details.pwfold .pwfold-body{margin-top:10px;padding-top:10px;border-top:1px soli
   font-weight:600;border:1px solid transparent;white-space:nowrap}
 .pb-seckill{background:#fdeaea;color:#c0272d;border-color:#f6c9c9}
 .pb-coupon{background:#fff4e5;color:#b85a00;border-color:#f4d3a1}
+.pb-invert{background:#dc2626;color:#fff;border-color:#dc2626}
+.pr-neg{color:#dc2626;font-weight:700;font-variant-numeric:tabular-nums}
+.pr-low{color:#b85a00;font-weight:600;font-variant-numeric:tabular-nums}
+.pr-rk{display:inline-block;min-width:20px;text-align:center;font-weight:700;font-size:11.5px;
+  color:var(--muted2);font-family:var(--mono)}
+.pr-rk.top{color:#dc2626}
 .un-steps{background:var(--soft);border:1px solid var(--hair);border-radius:10px;
   padding:12px 14px;font-size:12.5px;line-height:1.75;color:var(--body);margin:10px 0}
 .un-steps a{color:var(--primary);font-weight:600}
@@ -4022,13 +4028,15 @@ WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
 var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
 var WATCH_CUR = '', WATCH_QUEUE = [], WATCH_LOGIN_EXPIRED = false;
 var TOP_POLLING = false, TOP_ST = null;
+var PROMO_FILTER = 'promo', PROMO_SORT = {k:'diff', d:1};
 var CUR_TAB = INIT.tab || 'live';
 var PENDING = [], PENDING_FORCE = false;
-var SORT = {k:'amt', d:-1};
+// 默认排序：商智价格更新时间（latestDay）降序优先，其次成交金额（amt）降序
+var SORT = {k:'latestDay', d:-1};
 
 var COLS = [
   {k:'__item',  t:'商品',      l:1},
-  {k:'priceLatest', t:'最新前台价'},
+  {k:'priceLatest', t:'最新前台价', hint:'默认按下方商智价格更新时间 ↓、再按成交金额 ↓ 排序；点列头可按价格排序'},
   {k:'supplyGross', t:'采购价', hint:'OpenAPI 扣点前供货价（supplyGross）'},
   {k:'changeDodPct', t:'较上日',
    hint:'真的是紧邻的上一天：今天对比昨天同一时刻；中间有 0 成交的天就不给涨跌幅'},
@@ -4243,35 +4251,53 @@ function pctCell(v, extra){
   return '<span class="delta '+c+'">'+a+' '+fx(Math.abs(n),2)+'%</span>'
        + (extra?'<div class="pwsub">'+extra+'</div>':'');
 }
-/* 行内走势：把每日价画成折线；没有价的天断开（不插值，避免编出一个不存在的价格） */
-function spark(arr){
+/* 行内走势：商智淡灰底线 + 每日拉取的真实到手价主色叠加（没有价的天断开，不插值） */
+function spark(arr, realArr){
   arr = arr || [];
-  var vals = [], i;
+  realArr = realArr || [];
+  var nLen = Math.max(arr.length, realArr.length);
+  var vals = [], realVals = [], i;
   for(i=0;i<arr.length;i++){ if(num(arr[i])!==null) vals.push(+arr[i]); }
-  if(vals.length < 2) return '<span class="pwsub" style="display:block;text-align:right">—</span>';
-  var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+  for(i=0;i<realArr.length;i++){ if(num(realArr[i])!==null) realVals.push(+realArr[i]); }
+  var allV = vals.concat(realVals);
+  if(allV.length < 1 || (vals.length < 2 && realVals.length < 1)) return '<span class="pwsub" style="display:block;text-align:right">—</span>';
+  var min = Math.min.apply(null, allV), max = Math.max.apply(null, allV);
   var span = (max - min) || 1, W = 118, H = 26, P = 3;
-  function x(i){ return P + (W-2*P) * (arr.length<2 ? 0 : i/(arr.length-1)); }
+  function x(idx){ return P + (W-2*P) * (nLen<2 ? 0.5 : idx/(nLen-1)); }
   function y(v){ return P + (H-2*P) * (1 - (v-min)/span); }
-  var segs = [], cur = [];
-  for(i=0;i<arr.length;i++){
-    var v = num(arr[i]);
-    if(v===null){ if(cur.length){ segs.push(cur); cur = []; } }
-    else { cur.push([i, +v]); }
+  function buildPath(src){
+    var segs = [], cur = [];
+    for(var k=0;k<src.length;k++){
+      var v = num(src[k]);
+      if(v===null){ if(cur.length){ segs.push(cur); cur = []; } }
+      else { cur.push([k, +v]); }
+    }
+    if(cur.length) segs.push(cur);
+    return segs.map(function(s){
+      return s.map(function(p,j){ return (j?'L':'M') + x(p[0]).toFixed(1) + ' ' + y(p[1]).toFixed(1); }).join('');
+    }).join('');
   }
-  if(cur.length) segs.push(cur);
-  var d = segs.map(function(s){
-    return s.map(function(p,k){ return (k?'L':'M') + x(p[0]).toFixed(1) + ' ' + y(p[1]).toFixed(1); }).join('');
-  }).join('');
-  var last = vals[vals.length-1], first = vals[0];
-  var col = last > first ? '#2E9E5B' : (last < first ? '#D64545' : '#8e8b82');
-  var lastPt = null;
-  for(i=arr.length-1;i>=0;i--){ if(num(arr[i])!==null){ lastPt = [i, +arr[i]]; break; } }
-  var dot = lastPt ? ('<circle cx="'+x(lastPt[0]).toFixed(1)+'" cy="'+y(lastPt[1]).toFixed(1)
-    +'" r="2.2" fill="'+col+'"/>') : '';
+  var hasReal = realVals.length > 0;
+  var szCol = hasReal ? '#b8bec8' : (vals.length >= 2 ? (vals[vals.length-1] > vals[0] ? '#2E9E5B' : (vals[vals.length-1] < vals[0] ? '#D64545' : '#8e8b82')) : '#b8bec8');
+  var szPath = buildPath(arr);
+  var realPath = hasReal ? buildPath(realArr) : '';
+  var realDots = '';
+  if(hasReal){
+    for(i=0;i<realArr.length;i++){
+      var rv = num(realArr[i]);
+      if(rv !== null){
+        realDots += '<circle cx="'+x(i).toFixed(1)+'" cy="'+y(rv).toFixed(1)+'" r="'+(realVals.length<=3?2.3:1.8)+'" fill="#cc785c"/>';
+      }
+    }
+  } else {
+    var lastPt = null;
+    for(i=arr.length-1;i>=0;i--){ if(num(arr[i])!==null){ lastPt = [i, +arr[i]]; break; } }
+    if(lastPt) realDots = '<circle cx="'+x(lastPt[0]).toFixed(1)+'" cy="'+y(lastPt[1]).toFixed(1)+'" r="2.1" fill="'+szCol+'"/>';
+  }
   return '<svg class="pwspark" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none" aria-hidden="true">'
-    + '<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="1.4" stroke-linejoin="round"/>'
-    + dot + '</svg>';
+    + (szPath ? '<path d="'+szPath+'" fill="none" stroke="'+szCol+'" stroke-width="'+(hasReal?'1.1':'1.4')+'"'+(hasReal?' stroke-dasharray="2.5 2"':'')+' stroke-linejoin="round"/>' : '')
+    + (realPath ? '<path d="'+realPath+'" fill="none" stroke="#cc785c" stroke-width="1.7" stroke-linejoin="round"/>' : '')
+    + realDots + '</svg>';
 }
 
 function head(){
@@ -4301,7 +4327,10 @@ function rowHtml(r){
   var tagHtml = priceTags(r);
   var szDiff = (up !== null && num(r.priceLatest) !== null && Math.abs(up - num(r.priceLatest)) > 0.15)
     ? (' · 商智 ' + money(r.priceLatest)) : '';
-  return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)">'
+  var staleCut = (LAST && LAST.staleCutoff) ? String(LAST.staleCutoff) : '';
+  var isStale = !!(staleCut && r.latestDay && String(r.latestDay) < staleCut);
+  return '<tr class="pwrow'+on+'" data-sku="'+esc(r.skuId)+'" onclick="PW.pick(this)"'
+    + (isStale ? ' style="opacity:.72"' : '') + '>'
     + '<td class="l"><div class="pwsku">'+copyBtn(r.skuId, r.itemName, showPrice)+watchBtn(r.skuId)+img
       + '<div><div class="nm" title="'+esc(r.itemName)+'">'+esc(shortName(r.itemName)||r.itemName||'—')+'</div>'
       + '<div class="id">'+skuLink(r.skuId)+'</div></div></div></td>'
@@ -4309,6 +4338,7 @@ function rowHtml(r){
       + (tagHtml ? ' '+tagHtml : '')
       + '<div class="pwsub">'+esc(String(r.latestDay||'').slice(5))
       + (r.realtime ? ' <span class="pwrt">实时</span>' : '')
+      + (isStale ? ' <span class="wl-src" title="商智已连续 2 天以上无该 SKU 数据（可能已转供或下架，仅保留历史记录，自动查价已跳过）">2天+无商智</span>' : '')
       + szDiff + ' · '+cnt(r.priceDays)+'天</div></td>'
     + '<td>'+money(r.supplyGross)+'</td>'
     + '<td>'+pctCell(r.changeDodPct, dodExtra)
@@ -4320,12 +4350,13 @@ function rowHtml(r){
     + '<td>'+cnt(r.qty)+'</td>'
     + '<td>'+money(r.amt)+'</td>'
     + '<td>'+cnt(r.uv)+'</td>'
-    + '<td>'+spark(r.spark)+'</td>'
+    + '<td>'+spark(r.spark, r.sparkReal)+'</td>'
     + '</tr>';
 }
 
 function sortVal(r, k){
   if(k==='__item') return String(r.itemName||'');
+  if(k==='latestDay') return String(r.latestDay||'');
   if(k==='__band') return num(r.swingPct);
   if(k==='__spark') return num(r.changePct);
   return num(r[k]);
@@ -4355,6 +4386,12 @@ function render(){
     return _matchQ(String(r.skuId||'') + ' ' + String(r.itemName||''), kw);
   });
   list = list.slice().sort(function(a,b){
+    if(SORT.k === 'latestDay'){
+      var da = String(a.latestDay || ''), db = String(b.latestDay || '');
+      if(da !== db) return da.localeCompare(db) * SORT.d;
+      // 价格更新时间相同时，按商智成交金额降序
+      return ((num(b.amt) || 0) - (num(a.amt) || 0));
+    }
     var x = sortVal(a, SORT.k), y = sortVal(b, SORT.k);
     if(typeof x === 'string' || typeof y === 'string'){
       return String(x||'').localeCompare(String(y||'')) * SORT.d;
@@ -4363,6 +4400,13 @@ function render(){
     if(y===null) y = -1e18;
     return (x-y) * SORT.d;
   });
+  var sdBtn = $('pwSortDateChip');
+  if(sdBtn){
+    sdBtn.classList.toggle('on', SORT.k === 'latestDay');
+    sdBtn.textContent = SORT.k === 'latestDay'
+      ? ('价格更新 ' + (SORT.d < 0 ? '↓' : '↑') + ' · 成交额 ↓')
+      : '按价格更新时间优先';
+  }
   $('pwHead').innerHTML = head();
   $('pwBody').innerHTML = list.map(rowHtml).join('')
     || '<tr><td colspan="'+COLS.length+'" class="l pwempty">'
@@ -4475,10 +4519,10 @@ function detail(r){
         ? ('　<span class="pwsub">'+probeReason(r)+'</span>')
         : (r.probeError ? ('　商品页：<span class="down">'+esc(r.probeError)+'</span>') : ''))
     + skBannerHtml(sk);
-  drawChartOn($('pwChart'), false, DAYS, r.spark, r.sparkQty, r.priceAvg, sk);
+  drawChartOn($('pwChart'), false, DAYS, r.spark, r.sparkQty, r.priceAvg, sk, r.sparkReal, r.sparkCoupon);
 }
 
-function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk){
+function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk, baseRealPrices, baseCoupons){
   if(!box || !window.echarts) return;
   var inst = isModal ? MCH : CH;
   if(!inst){
@@ -4487,12 +4531,16 @@ function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk)
   }
   var allDays = (baseDays || []).slice();
   var prices = (basePrices || []).slice();
+  var realPrices = (baseRealPrices || []).slice();
+  var coupons = (baseCoupons || []).slice();
+  while(realPrices.length < allDays.length) realPrices.push(null);
+  while(coupons.length < allDays.length) coupons.push('');
   var qtys = (baseQtys || []).slice();
   var predSeries = prices.map(function(){ return null; });
   var markLines = [];
   if(num(avgPrice) !== null){
-    markLines.push({yAxis: avgPrice, lineStyle:{type:'dashed', color:'#8e8b82'},
-      label:{formatter:'均价 '+avgPrice, position:'insideEndTop', fontSize:10, color:'#6c6a64'}});
+    markLines.push({yAxis: avgPrice, lineStyle:{type:'dashed', color:'#b8bec8'},
+      label:{formatter:'商智均价 '+avgPrice, position:'insideEndTop', fontSize:10, color:'#8e8b82'}});
   }
   // 若该 SKU 识别到周期秒杀规律，向后延展未来 10 天并标注预测秒杀日
   if(sk && sk.futureDates && sk.futureDates.length && allDays.length){
@@ -4505,6 +4553,8 @@ function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk)
         var ndStr = iso(nd);
         allDays.push(ndStr);
         prices.push(null);
+        realPrices.push(null);
+        coupons.push('');
         qtys.push(null);
         predSeries.push(sk.futureDates.indexOf(ndStr) >= 0 ? sk.estSeckillPrice : null);
       }
@@ -4519,33 +4569,49 @@ function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk)
       }
     });
   }
-  // 历史低谷标红点
+  // 历史低谷标红点（商智参考线上）
   var dipSet = {};
   if(sk && sk.historyDips){
     sk.historyDips.forEach(function(h){ dipSet[h.day] = true; });
   }
-  var priceData = prices.map(function(v, idx){
+  var szPriceData = prices.map(function(v, idx){
     if(v === null || v === undefined) return null;
     if(dipSet[allDays[idx]]){
-      return {value: v, itemStyle:{color:'#d64545', borderColor:'#fff', borderWidth:1.5}, symbolSize:7};
+      return {value: v, itemStyle:{color:'#d64545', borderColor:'#fff', borderWidth:1.2}, symbolSize:6};
     }
     return v;
+  });
+  var realPriceData = realPrices.map(function(v, idx){
+    if(v === null || v === undefined) return null;
+    return {
+      value: v,
+      coupon: coupons[idx] || '',
+      itemStyle: coupons[idx]
+        ? {color:'#cc785c', borderColor:'#fff', borderWidth:1.8}
+        : {color:'#cc785c', borderColor:'#fff', borderWidth:1.5}
+    };
   });
   var xs = allDays.map(function(d){
     return String(d).slice(5) + (LAST && d === LAST.realtimeDay ? '*' : '');
   });
   var series = [
-    {name:'前台价', type:'line', data:priceData, connectNulls:false,
-     symbol:'circle', symbolSize:5,
-     lineStyle:{width:2, color:'#cc785c'}, itemStyle:{color:'#cc785c'},
-     areaStyle:{color:'rgba(204,120,92,.07)'},
+    // 主线：每天实测拉取的真实到手价（主色暖砖红、实线、置顶显示）
+    {name:'真实到手价', type:'line', data:realPriceData, connectNulls:false,
+     symbol:'circle', symbolSize:6.5, showAllSymbol:true, z:5,
+     lineStyle:{width:2.4, color:'#cc785c'}, itemStyle:{color:'#cc785c'},
+     areaStyle:{color:'rgba(204,120,92,.09)'}},
+    // 次线：商智成交均价（低调淡灰虚线，保留历史参照不抢主色）
+    {name:'商智均价', type:'line', data:szPriceData, connectNulls:false,
+     symbol:'circle', symbolSize:3.5, z:3,
+     lineStyle:{width:1.4, type:'dashed', color:'rgba(148,163,184,.82)'},
+     itemStyle:{color:'rgba(148,163,184,.85)'},
      markLine:{silent:true, symbol:'none', data:markLines}},
-    {name:'成交件数', type:'bar', yAxisIndex:1, data:qtys,
-     barMaxWidth:14, itemStyle:{color:'rgba(108,106,100,.16)'}}
+    {name:'成交件数', type:'bar', yAxisIndex:1, data:qtys, z:1,
+     barMaxWidth:14, itemStyle:{color:'rgba(108,106,100,.14)'}}
   ];
   if(sk && predSeries.some(function(x){ return x !== null; })){
     series.push({
-      name:'预计秒杀价', type:'scatter', data:predSeries, symbol:'diamond', symbolSize:10,
+      name:'预计秒杀价', type:'scatter', data:predSeries, symbol:'diamond', symbolSize:10, z:6,
       itemStyle:{color:'#e07a38', borderColor:'#fff', borderWidth:1.5}
     });
   }
@@ -4563,8 +4629,9 @@ function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk)
       ps.forEach(function(p){
         var v = (p.value && typeof p.value === 'object') ? p.value.value : p.value;
         if(v === null || v === undefined) return;
+        var cpn = (p.value && typeof p.value === 'object' && p.value.coupon) ? ('（' + esc(p.value.coupon) + '）') : '';
         out += '<br>' + p.marker + p.seriesName + '：'
-          + (p.seriesName === '成交件数' ? (v + ' 件') : (v + ' 元/件'));
+          + (p.seriesName === '成交件数' ? (v + ' 件') : (v + ' 元/件')) + cpn;
       });
       return out;
     }},
@@ -4624,10 +4691,12 @@ function openChartModal(sid){
   var useSkDays = sk && SK && SK.days && sk.spark && sk.spark.length >= (DAYS ? DAYS.length : 0);
   var cDays = useSkDays ? SK.days : DAYS;
   var cPrices = useSkDays ? sk.spark : (r ? r.spark : []);
+  var cReal = useSkDays ? (sk.sparkReal || []) : (r ? (r.sparkReal || []) : []);
+  var cCpns = useSkDays ? (sk.sparkCoupon || []) : (r ? (r.sparkCoupon || []) : []);
   var cQtys = useSkDays ? sk.sparkQty : (r ? r.sparkQty : []);
   var cAvg = r ? r.priceAvg : (sk ? sk.normalPrice : null);
   setTimeout(function(){
-    drawChartOn($('pwModalChart'), true, cDays, cPrices, cQtys, cAvg, sk);
+    drawChartOn($('pwModalChart'), true, cDays, cPrices, cQtys, cAvg, sk, cReal, cCpns);
   }, 20);
 }
 function closeChartModal(){
@@ -4680,6 +4749,7 @@ function load(acc, s, e, isCustom){
       }
       render(); kpis(); cover();
       renderWatch();
+      renderPromo();
       loadRt(acc);
       loadSnap(acc);
       loadForecast(acc);
@@ -5191,7 +5261,7 @@ function loadSnap(acc){
 }
 
 function setTab(name){
-  if(['live', 'watch', 'seckill', 'table'].indexOf(name) < 0) name = 'live';
+  if(['live', 'promo', 'watch', 'seckill', 'table'].indexOf(name) < 0) name = 'live';
   CUR_TAB = name;
   var tabs = document.querySelectorAll('.pwTab');
   for(var i = 0; i < tabs.length; i++){
@@ -5204,7 +5274,145 @@ function setTab(name){
   try { sessionStorage.setItem('pwTab', name); } catch(e) {}
   if(name === 'table' && CH){ setTimeout(function(){ CH.resize(); }, 20); }
   if(name === 'watch'){ renderWatch(); loadWatchStatus(); }
+  if(name === 'promo'){ renderPromo(); }
   if(LAST) syncUrl($('pwAcc').value, $('pwStart').value, $('pwEnd').value, !!INIT.custom);
+}
+
+/* ---------------------------------------------------------------- 优惠力度榜（前台价 - 采购价越小力度越大） */
+function renderPromo(){
+  var box = $('pwPromoBody'), msgEl = $('pwPromoMsg'), cntEl = $('pwPromoCount'), tb = $('tabBadgePromo');
+  var staleCut = (LAST && LAST.staleCutoff) ? String(LAST.staleCutoff) : '';
+  var allItems = [];
+  ROWS.forEach(function(r){
+    var sid = String(r.skuId || '');
+    // 自动跳过连续 2 天以上无商智数据的旧链接（观察池内除外）
+    if(staleCut && r.latestDay && String(r.latestDay) < staleCut && !WATCH_SET[sid]) return;
+    var front = realPriceOf(r);
+    var sup = num(r.supplyGross);
+    var sz = num(r.priceLatest);
+    var cpn = r.unionCoupon || r.probeCoupon || '';
+    var usk = r.unionSeckill || {}, psk = r.probeSeckill || {};
+    var hasSk = !!(usk.on || psk.on || (r.probeBadges || []).some(function(b){ return b && b.key === 'seckill'; }));
+    var hasSub = !!(num(r.unionPrice) !== null && sz !== null && num(r.unionPrice) < sz - 0.5);
+    var hasPromo = !!(cpn || hasSk || hasSub);
+    var diff = (front !== null && sup !== null) ? Number((front - sup).toFixed(2)) : null;
+    var diffPct = (diff !== null && sup > 0) ? (diff / sup * 100) : null;
+    allItems.push({
+      r: r, sid: sid, front: front, sup: sup, sz: sz,
+      cpn: cpn, hasSk: hasSk, hasSub: hasSub, hasPromo: hasPromo,
+      diff: diff, diffPct: diffPct, isInvert: (diff !== null && diff < 0),
+      amt: num(r.amt) || 0, qty: num(r.qty) || 0
+    });
+  });
+
+  var promoAll = allItems.filter(function(x){ return x.hasPromo; });
+  var invertPromo = promoAll.filter(function(x){ return x.isInvert; });
+  var skPromo = promoAll.filter(function(x){ return x.hasSk; });
+  var cpnPromo = promoAll.filter(function(x){ return !!x.cpn; });
+
+  if(tb){
+    if(invertPromo.length){
+      tb.textContent = '倒挂 ' + invertPromo.length;
+      tb.className = 'pill hot';
+    } else {
+      tb.textContent = String(promoAll.length);
+      tb.className = 'pill';
+    }
+  }
+  if(msgEl){
+    msgEl.innerHTML = '当前活跃在售 SKU 中识别出 <b>' + cnt(promoAll.length) + '</b> 个活动品'
+      + '（<b style="color:#dc2626">采销倒挂/负差价 ' + cnt(invertPromo.length) + '</b> 个 · '
+      + '满减券 <b>' + cnt(cpnPromo.length) + '</b> 个 · 秒杀 <b>' + cnt(skPromo.length) + '</b> 个）'
+      + '　按 <b>最新前台价 − 采购价</b> 升序排列（越小力度越大，负数为采销亏本补贴）';
+  }
+  if(!box) return;
+
+  var kw = ($('pwPromoSearch') ? $('pwPromoSearch').value : '').trim();
+  var list = allItems.filter(function(x){
+    if(PROMO_FILTER === 'promo' && !x.hasPromo) return false;
+    if(PROMO_FILTER === 'invert' && !(x.hasPromo && x.isInvert)) return false;
+    if(PROMO_FILTER === 'coupon' && !x.cpn) return false;
+    if(PROMO_FILTER === 'seckill' && !x.hasSk) return false;
+    if(kw && !_matchQ(x.sid + ' ' + String(x.r.itemName || '') + ' ' + x.cpn, kw)) return false;
+    return true;
+  });
+
+  list.sort(function(a, b){
+    var k = PROMO_SORT.k, d = PROMO_SORT.d;
+    var va = a[k], vb = b[k];
+    if(va === null || va === undefined) va = (d > 0 ? 1e18 : -1e18);
+    if(vb === null || vb === undefined) vb = (d > 0 ? 1e18 : -1e18);
+    if(va !== vb) return (va - vb) * d;
+    return b.amt - a.amt;
+  });
+
+  if(cntEl) cntEl.textContent = '共 ' + list.length + ' 个商品';
+  if(!list.length){
+    box.innerHTML = '<div class="pwempty">当前筛选下暂无符合条件的活动商品（可切到「全部在售品」或点右上角「查价设置」查下一批商品页获取更多券信息）。</div>';
+    return;
+  }
+
+  var pCols = [
+    {k:'__item', t:'排名 / 商品', l:1, nosort:1},
+    {k:'__act',  t:'活动标签', l:1, nosort:1},
+    {k:'front',  t:'最新前台价'},
+    {k:'sup',    t:'采购价'},
+    {k:'diff',   t:'前台 − 采购（力度）'},
+    {k:'diffPct',t:'较采购幅度'},
+    {k:'sz',     t:'商智均价'},
+    {k:'amt',    t:'近30天成交'}
+  ];
+  var th = '<tr>' + pCols.map(function(c){
+    var mk = (!c.nosort && PROMO_SORT.k === c.k) ? (PROMO_SORT.d > 0 ? ' ↑' : ' ↓') : '';
+    var oc = c.nosort ? '' : (' onclick="PW.promoSort(\'' + c.k + '\')"');
+    return '<th class="' + (c.l ? 'l ' : '') + 'noSort"' + oc + '>' + esc(c.t) + mk + '</th>';
+  }).join('') + '</tr>';
+
+  var rowsHtml = list.map(function(x, idx){
+    var r = x.r;
+    var img = r.img ? '<img src="'+esc(r.img)+'" alt="" loading="lazy">' : '<span class="pwph"></span>';
+    var actTags = [];
+    if(x.isInvert) actTags.push('<span class="pwbadge pb-invert" title="前台到手价低于采购供货价，采销亏本补贴做活动">倒挂补贴</span>');
+    var pt = priceTags(r);
+    if(pt) actTags.push(pt);
+    if(!pt && x.hasSub) actTags.push('<span class="pwbadge pb-coupon">平台补贴</span>');
+    var actHtml = actTags.length ? ('<span class="pwbadges">' + actTags.join('') + '</span>') : '<span class="flat">—</span>';
+
+    var diffHtml = '<span class="flat">—</span>';
+    var pctHtml = '<span class="flat">—</span>';
+    if(x.diff !== null){
+      var dStr = (x.diff > 0 ? '+' : '') + fx(x.diff, 2) + ' 元';
+      if(x.diff < 0){
+        diffHtml = '<span class="pr-neg">' + dStr + '</span><div class="pwsub" style="color:#dc2626">超大力度 · 亏本补贴</div>';
+      } else if(x.diff <= 2){
+        diffHtml = '<span class="pr-low">' + dStr + '</span><div class="pwsub">高力度 · 贴近成本</div>';
+      } else {
+        diffHtml = '<span>' + dStr + '</span>';
+      }
+      if(x.diffPct !== null){
+        var pCls = x.diff < 0 ? 'pr-neg' : (x.diff <= 2 ? 'pr-low' : '');
+        pctHtml = '<span class="' + pCls + '">' + (x.diffPct > 0 ? '+' : '') + fx(x.diffPct, 1) + '%</span>';
+      }
+    }
+    var saveSub = (x.front !== null && x.sz !== null && x.sz - x.front > 0.2)
+      ? ('比商智省 ' + money(x.sz - x.front)) : esc(String(r.latestDay || '').slice(5));
+    return '<tr class="pwrow" data-sku="' + esc(x.sid) + '" onclick="PW.openModal(\'' + esc(x.sid) + '\')">'
+      + '<td class="l"><div class="pwsku">'
+        + '<span class="pr-rk' + (idx < 3 ? ' top' : '') + '">' + (idx + 1) + '</span>'
+        + copyBtn(x.sid, r.itemName, x.front) + watchBtn(x.sid) + img
+        + '<div><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.itemName || '—') + '</div>'
+        + '<div class="id">' + skuLink(x.sid) + '</div></div></div></td>'
+      + '<td class="l">' + actHtml + '</td>'
+      + '<td><span class="pwcur">' + money(x.front) + '</span><div class="pwsub">' + saveSub + '</div></td>'
+      + '<td>' + money(x.sup) + '</td>'
+      + '<td>' + diffHtml + '</td>'
+      + '<td>' + pctHtml + '</td>'
+      + '<td>' + money(x.sz) + '<div class="pwsub">' + esc(String(r.latestDay || '').slice(5)) + '</div></td>'
+      + '<td>' + money(x.amt) + '<div class="pwsub">' + cnt(x.qty) + ' 件</div></td>'
+      + '</tr>';
+  }).join('');
+
+  box.innerHTML = '<div class="tblwrap long"><table><thead>' + th + '</thead><tbody>' + rowsHtml + '</tbody></table></div>';
 }
 
 /* ---------------------------------------------------------------- 观察池（京东联盟逐个查含券到手价） */
@@ -5417,8 +5625,9 @@ function renderTopProbe(j){
     } else {
       nextTxt = ' · 自动查价已关闭';
     }
-    mCov.innerHTML = '今日进度：已查 <b>' + cnt(cov.doneToday) + ' / ' + cnt(cov.totalPool) + '</b> 个有成交 SKU'
-      + '（成功 <b>' + cnt(cov.okToday) + '</b> · 剩余 <b>' + cnt(cov.remaining) + '</b> · ' + accts.length + ' 账号分摊）'
+    var staleTxt = cov.staleSkipped ? (' · 已跳过 ' + cnt(cov.staleSkipped) + ' 个连续2天无商智旧链接') : '';
+    mCov.innerHTML = '今日活跃池：已查 <b>' + cnt(cov.doneToday) + ' / ' + cnt(cov.totalPool) + '</b> 个在售 SKU'
+      + '（成功 <b>' + cnt(cov.okToday) + '</b> · 剩余 <b>' + cnt(cov.remaining) + '</b> · ' + accts.length + ' 账号分摊' + staleTxt + '）'
       + nextTxt;
   }
   if(mMsg){
@@ -5511,6 +5720,11 @@ window.PW = {
     else { SORT.k = k; SORT.d = (k==='__item') ? 1 : -1; }
     render();
   },
+  sortByDate: function(){
+    if(SORT.k === 'latestDay') SORT.d = -SORT.d;
+    else { SORT.k = 'latestDay'; SORT.d = -1; }
+    render();
+  },
   pick: function(tr){
     var sid = tr.getAttribute('data-sku');
     var r = null;
@@ -5555,6 +5769,20 @@ window.PW = {
     renderForecast();
   },
   renderForecast: renderForecast,
+  renderPromo: renderPromo,
+  promoFilter: function(f, btn){
+    PROMO_FILTER = f || 'promo';
+    var chips = document.querySelectorAll('#pwPromoFilters .chip');
+    for(var i = 0; i < chips.length; i++){
+      chips[i].classList.toggle('on', chips[i].getAttribute('data-pf') === PROMO_FILTER);
+    }
+    renderPromo();
+  },
+  promoSort: function(k){
+    if(PROMO_SORT.k === k) PROMO_SORT.d = -PROMO_SORT.d;
+    else { PROMO_SORT.k = k; PROMO_SORT.d = (k === 'diff' || k === 'diffPct' || k === 'front') ? 1 : -1; }
+    renderPromo();
+  },
   render: render,
   toggleWatch: function(btn, ev){
     if(ev) ev.stopPropagation();
@@ -6380,7 +6608,7 @@ def price_page(request: Request):
         except ValueError:
             pass
     tab = q.get("tab") or ""
-    if tab not in ("live", "watch", "seckill", "table"):
+    if tab not in ("live", "promo", "watch", "seckill", "table"):
         tab = ""
     opts = ('<option value="all"%s>全部账号（总览）</option>'
             % (" selected" if acc == "all" else "")) + "".join(
@@ -6444,14 +6672,17 @@ def price_page(request: Request):
   <button type="button" class="pwTab on" data-tab="live" onclick="PW.tab('live')">
     今日盯盘 <span class="pill" id="tabBadgeLive">—</span>
   </button>
+  <button type="button" class="pwTab" data-tab="table" onclick="PW.tab('table')">
+    价格变化 <span class="pill" id="tabBadgeTable">—</span>
+  </button>
   <button type="button" class="pwTab" data-tab="watch" onclick="PW.tab('watch')">
     ★ 观察池 <span class="pill" id="tabBadgeWatch">0</span>
   </button>
   <button type="button" class="pwTab" data-tab="seckill" onclick="PW.tab('seckill')">
     秒杀预测 <span class="pill" id="tabBadgeSk">—</span>
   </button>
-  <button type="button" class="pwTab" data-tab="table" onclick="PW.tab('table')">
-    价格变化 <span class="pill" id="tabBadgeTable">—</span>
+  <button type="button" class="pwTab" data-tab="promo" onclick="PW.tab('promo')">
+    优惠力度榜 <span class="pill" id="tabBadgePromo">—</span>
   </button>
 </div>
 
@@ -6490,6 +6721,26 @@ def price_page(request: Request):
       <div id="pwAutoBody"></div>
     </div>
   </details>
+</div>
+
+<!-- 页签 1.2：优惠力度榜（有券/秒杀等活动商品，按「最新前台价 - 采购价」升序排，负数为采销倒挂超大力度） -->
+<div class="pwPane" data-pane="promo">
+  <div class="card" id="pwPromoCard">
+    <h2>优惠力度榜
+      <span class="tagline">按「最新前台价 − 采购价」升序排 · 越小力度越大 · 负数为采销亏本补贴（自动排除2天+无商智旧品）</span></h2>
+    <div class="hint" id="pwPromoMsg" style="margin-bottom:0">分析活动力度中…</div>
+    <div class="toolbar" id="pwPromoFilters" style="margin-top:10px">
+      <button type="button" class="chip on" data-pf="promo" onclick="PW.promoFilter('promo',this)">全部活动品（券/秒杀/补贴）</button>
+      <button type="button" class="chip" data-pf="invert" onclick="PW.promoFilter('invert',this)">采销倒挂（负差价）</button>
+      <button type="button" class="chip" data-pf="coupon" onclick="PW.promoFilter('coupon',this)">有满减券</button>
+      <button type="button" class="chip" data-pf="seckill" onclick="PW.promoFilter('seckill',this)">秒杀中</button>
+      <button type="button" class="chip" data-pf="all" onclick="PW.promoFilter('all',this)">全部在售品（含无券）</button>
+      <input id="pwPromoSearch" placeholder="筛选 SKU / 商品名 / 券…" oninput="PW.renderPromo()"
+             style="min-width:200px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);margin-left:auto">
+      <span class="hint" id="pwPromoCount" style="margin:0"></span>
+    </div>
+    <div id="pwPromoBody" style="margin-top:10px"></div>
+  </div>
 </div>
 
 <!-- 页签 1.5：观察池（仅对加入观察池的 SKU 逐个去京东联盟页面查真实含券到手价） -->
@@ -6541,7 +6792,7 @@ def price_page(request: Request):
 <div class="pwPane" data-pane="table">
   <div class="card" id="pwDetail" style="display:none;margin-bottom:14px">
     <h2><span id="pwDTitle">—</span>
-      <span class="tagline">逐日前台件单价（橙色虚线为秒杀预测日）</span>
+      <span class="tagline">主线：每日实测真实到手价 · 淡灰虚线：商智成交均价 · 橙竖线：秒杀预测日</span>
       <button type="button" class="btn sec mini" id="pwDetailProbe" data-sku="" style="margin-left:auto"
               onclick="PW.probeOne(this)" title="只打开这 1 个商品页核验当前含券到手价">查当前前台价</button>
       <button type="button" class="btn ghost mini" style="margin-left:6px" onclick="PW.closeDetail()">× 收起曲线</button></h2>
@@ -6557,6 +6808,8 @@ def price_page(request: Request):
     <div class="toolbar">
       <input id="pwFilter" placeholder="筛选 SKU / 商品名…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.render()"
              style="min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line)">
+      <button type="button" class="chip on" id="pwSortDateChip" onclick="PW.sortByDate()"
+              title="默认第一优先级按商智价格更新时间降序，第二优先级按成交金额降序">价格更新 ↓ · 成交额 ↓</button>
       <button type="button" class="chip" id="pwWatchFilterChip" onclick="PW.toggleWatchFilter()"
               title="只显示已加入观察池的商品">★ 只看观察池 (0)</button>
       <span class="hint" id="pwCount" style="margin:0"></span>
@@ -6719,6 +6972,10 @@ def api_price_seckill(account: str | None = None, lookback: int = 60):
         acc = "all"
     lb = min(max(int(lookback or 60), 30), 120)
     data = pricewatch.seckill_forecast(acc, lookback=lb, horizon=7)
+    try:
+        unionprice.attach_history(data.get("rows") or [], data.get("days") or [])
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
@@ -6909,10 +7166,19 @@ def api_price(account: str | None = None, start: str = "", end: str = ""):
     except Exception as exc:  # noqa: BLE001
         data["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
-    # 京东联盟 / 浏览器真实含券到手价（优先级最高）
+    # 计算商智最新有价日锚点：连续 2 天以上无商智数据的旧链接保留历史记录，但不贴今天的他店商品页价
     try:
-        data["union"] = unionprice.attach(data.get("rows") or [], ds.today().isoformat())
-        data["watchlist"] = unionprice.load_watchlist().get("skus") or []
+        rows_all = data.get("rows") or []
+        anchor_day = max((str(r.get("latestDay") or "") for r in rows_all), default=ds.today().isoformat())
+        stale_cutoff = (dt.date.fromisoformat(anchor_day) - dt.timedelta(days=1)).isoformat() if anchor_day else ""
+        data["staleCutoff"] = stale_cutoff
+        wl_skus = unionprice.load_watchlist().get("skus") or []
+        data["union"] = unionprice.attach(
+            rows_all, ds.today().isoformat(),
+            active_cutoff=stale_cutoff, keep_skus=wl_skus,
+        )
+        data["realHistory"] = unionprice.attach_history(rows_all, data.get("days") or [])
+        data["watchlist"] = wl_skus
     except Exception as exc:  # noqa: BLE001
         data["union"] = {"available": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
     # 补充 OpenAPI 采购价（supplyGross，扣点前供货价）

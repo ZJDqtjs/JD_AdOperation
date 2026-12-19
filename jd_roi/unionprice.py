@@ -570,16 +570,28 @@ def ingest_browser(items: list[dict], day: str | None = None) -> dict:
 
 
 def attach(rows: list, day: str | None = None,
-           only_day_field: str | None = None) -> dict:
-    """把当天的联盟/浏览器真实券后到手价挂载到价格行里。"""
+           only_day_field: str | None = None,
+           active_cutoff: str | None = None,
+           keep_skus: set | list | None = None) -> dict:
+    """把当天的联盟/浏览器真实券后到手价挂载到价格行里。
+
+    若传入 ``active_cutoff``（例如 anchor_day - 1 天），则连续 2 天无商智数据的旧链接
+    默认不再贴今天的商品页价（保留其历史商智价；手动加入观察池的 ``keep_skus`` 除外）。
+    """
     day = ds.norm_day(day or ds.today())
     data = load_day(day)
     by = data.get("rows") or {}
+    keep_set = {str(s) for s in (keep_skus or [])}
     n = 0
     for r in rows or []:
+        sid = str(r.get("skuId") or "")
         if only_day_field and str(r.get(only_day_field) or "") != day:
             continue
-        rec = by.get(str(r.get("skuId") or ""))
+        if active_cutoff and sid not in keep_set:
+            ld = str(r.get("latestDay") or "")
+            if ld and ld < active_cutoff:
+                continue
+        rec = by.get(sid)
         if not rec:
             continue
         fp = _f(rec.get("finalPrice"))
@@ -602,6 +614,66 @@ def attach(rows: list, day: str | None = None,
         "updatedAt": data.get("updatedAt") or "",
         "configured": has_openapi(),
     }
+
+
+def attach_history(rows: list, days: list[str]) -> dict:
+    """按日期序列把每天拉取到的真实前台价（union_<day> 优先，probe_<day> 兜底）挂到每行。
+
+    给每行补上与 ``days`` 等长的：
+      - ``sparkReal``: 每天实测真实到手价（未拉取的天为 None）
+      - ``sparkCoupon``: 每天对应的满减券标签（无则 ""）
+    """
+    from . import itemprobe
+
+    if not rows or not days:
+        return {"daysWithReal": 0, "matchedRows": 0}
+    day_list = [ds.norm_day(d) for d in days]
+    # 每天只读一次本地 JSON 文件，构造 day -> {skuId: (price, coupon)}
+    per_day: list[dict[str, tuple[float, str]]] = []
+    days_with_real = 0
+    for d in day_list:
+        dm: dict[str, tuple[float, str]] = {}
+        pr_rows = (itemprobe.load_day(d) or {}).get("rows") or {}
+        for sid, rec in pr_rows.items():
+            if not isinstance(rec, dict) or rec.get("error"):
+                continue
+            p = _f(rec.get("price"))
+            if p and p > 0:
+                dm[str(sid)] = (round(p, 2), str(rec.get("couponLabel") or ""))
+        un_rows = (load_day(d) or {}).get("rows") or {}
+        for sid, rec in un_rows.items():
+            if not isinstance(rec, dict):
+                continue
+            p = _f(rec.get("finalPrice"))
+            if p and p > 0:
+                cpn = str(rec.get("couponLabel") or "")
+                if not cpn and str(sid) in dm:
+                    cpn = dm[str(sid)][1]
+                dm[str(sid)] = (round(p, 2), cpn)
+        if dm:
+            days_with_real += 1
+        per_day.append(dm)
+
+    matched_rows = 0
+    for r in rows:
+        sid = str(r.get("skuId") or "")
+        sp_real: list[float | None] = []
+        sp_cpn: list[str] = []
+        has_any = False
+        for dm in per_day:
+            hit = dm.get(sid)
+            if hit is not None:
+                sp_real.append(hit[0])
+                sp_cpn.append(hit[1])
+                has_any = True
+            else:
+                sp_real.append(None)
+                sp_cpn.append("")
+        r["sparkReal"] = sp_real
+        r["sparkCoupon"] = sp_cpn
+        if has_any:
+            matched_rows += 1
+    return {"daysWithReal": days_with_real, "matchedRows": matched_rows}
 
 
 # ---------------------------------------------------------------- 后台批量同步
