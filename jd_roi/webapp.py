@@ -2239,6 +2239,21 @@ table.cftable tfoot td{font-weight:600;background:var(--soft);border-top:1px sol
 .cfscroll thead th{position:sticky;top:0;z-index:2}
 .cfwarn{color:var(--amberink);background:var(--amberbg);border-radius:8px;padding:8px 12px;
   font-size:12.5px;margin:10px 0}
+table.cftable tr.cfgrp td{background:#f7f4ee;font-weight:600;border-top:1px solid var(--hair)}
+table.cftable tr.cfgrp:hover td{background:#f2eee6}
+table.cftable tr.cfsub td{color:var(--body);font-size:12px}
+table.cftable tr.cfsub td:first-child{padding-left:24px}
+.cftree{color:var(--muted2);margin-right:4px;font-weight:400}
+.cftag{display:inline-block;font-size:10.5px;font-weight:500;line-height:1.2;
+  padding:1px 6px;border-radius:999px;margin-left:6px;vertical-align:1px;white-space:nowrap}
+.cftag.g{background:#e5effa;color:#1f4e79}
+.cftag.s{background:#f1ece4;color:#6e6559}
+.cftag.m{background:#eaf4ee;color:#2e7d4b}
+.cfsubtxt{display:block;font-size:11px;font-weight:400;color:var(--muted2);line-height:1.35;margin-top:1px}
+.cfbad{color:var(--redink);font-weight:700}
+.cfgap{display:inline-block;font-size:11px;font-weight:500;color:var(--amberink);
+  background:var(--amberbg);border-radius:6px;padding:1px 6px;margin-left:4px;white-space:nowrap}
+.cfgap-inline{color:var(--amberink);font-weight:600}
 """
 
 CASHFLOW_JS = r"""
@@ -2352,8 +2367,12 @@ def cashflow_page(request: Request):
         accs = snap["accounts"]
         begin, end = snap["begin"], snap["end"]
         totals = snap["totals"]
-        day_avg = round(sum(a["day_avg"] for a in accs), 2)
-        cover = round(totals["cash"] / day_avg, 1) if day_avg else None
+        groups = snap.get("groups") or []
+        day_avg = totals.get("day_avg") or 0.0
+        cover = totals.get("cover_days")
+        rec_gap = totals.get("reconcile_gap") or 0.0
+        gap_kpi = (f' · <span class="cfgap-inline" title="末笔结余 − (期初 + 充值 − 消费)，非 0 通常表示缺未结算日缓存">'
+                   f'对账差额 {rec_gap:+,.2f}</span>' if rec_gap else "")
         meta = (f"<span>{begin} ~ {end}</span><span class='dot'></span>"
                 f"<span>抓取于 {snap['fetched_at'][:16].replace('T', ' ')}</span>"
                 f"<span class='dot'></span><span>来源：京准通 → 账户中心 → 财务记录</span>"
@@ -2363,76 +2382,156 @@ def cashflow_page(request: Request):
             '<div class="grid g4 cfkpi">'
             f'<div class="kpi"><div class="lbl">可用余额合计</div>'
             f'<div class="val">¥ {_cf_money(totals["cash"])}</div>'
-            f'<div class="sub">期初 {_cf_money(totals["begin"])}</div></div>'
-            f'<div class="kpi"><div class="lbl">区间充值</div>'
+            f'<div class="sub">资金户昨结总余 {_cf_money(totals.get("settled"))} · 期初 {_cf_money(totals["begin"])}</div></div>'
+            f'<div class="kpi"><div class="lbl">区间充值（去重）</div>'
             f'<div class="val">¥ {_cf_money(totals["recharge"])}</div>'
-            f'<div class="sub">{len([a for a in accs if a["recharge_sum"]])} 个账号有充值</div></div>'
-            f'<div class="kpi"><div class="lbl">区间消费</div>'
+            f'<div class="sub">{totals.get("recharge_groups", 0)} 个资金户有外部充值</div></div>'
+            f'<div class="kpi"><div class="lbl">区间消费（去重）</div>'
             f'<div class="val">¥ {_cf_money(totals["consume"])}</div>'
-            f'<div class="sub">日均 {_cf_money(day_avg)}</div></div>'
+            f'<div class="sub">日均 {_cf_money(day_avg)}{gap_kpi}</div></div>'
             f'<div class="kpi"><div class="lbl">余额可撑</div>'
             f'<div class="val">{cover if cover is not None else "—"} 天</div>'
-            f'<div class="sub">按近 {len(accs)} 个账号合计日均消耗估算</div></div>'
+            f'<div class="sub">按去重后合计日均消耗估算</div></div>'
             '</div>')
 
-        # 账号汇总表
+        def _cover_cell(cv) -> str:
+            if cv is None:
+                return '<td class="dim">—</td>'
+            cls = ' class="cfbad"' if cv < 2 else ""
+            return f'<td{cls}>{cv:g} 天</td>'
+
+        def _gap_chip(gap) -> str:
+            if not gap:
+                return ""
+            return (f'<span class="cfgap" title="对账差额 = 末笔结余 − (期初 + 充值 − 消费)，'
+                    f'通常因为区间内缺少某天未结算记录">差额 {gap:+,.2f}</span>')
+
+        # 账号汇总表（按商家资金户分组，合计严格去重）
         rows = []
-        for a in accs:
-            cover_a = a["cover_days"]
-            rows.append(
-                f'<tr><td><b>{_e(a["label"])}</b></td>'
-                f'<td class="dim">{a["account_id"]}</td>'
-                f'<td>{_cf_money(a["cash_balance"])}</td>'
-                f'<td>{_cf_money(a["begin_balance"])}</td>'
-                f'<td>{_cf_money(a["recharge_sum"])}</td>'
-                f'<td>{_cf_money(a["consume_sum"])}</td>'
-                f'<td>{_cf_money(a["day_avg"])}</td>'
-                f'<td>{"—" if cover_a is None else f"{cover_a:g} 天"}</td>'
-                f'<td class="dim">{_e(a["begin_from"])}</td></tr>')
-        rows.append(
-            f'<tr><td><b>合计</b></td><td class="dim"></td>'
+        for g in groups:
+            if g["kind"] == "group":
+                p = g["parent"]
+                p_settled = (f'<span class="cfsubtxt">昨结总余 {_cf_money(p["settled_balance"])}</span>'
+                             if p.get("settled_balance") is not None else "")
+                p_note = _e(p["begin_from"]) + _gap_chip(p.get("reconcile_gap"))
+                rows.append(
+                    f'<tr class="cfgrp">'
+                    f'<td><b>{_e(p["label"])}</b><span class="cftag g">资金户</span></td>'
+                    f'<td class="dim">{p["account_id"]}</td>'
+                    f'<td>{_cf_money(p.get("group_cash_balance", p["cash_balance"]))}{p_settled}</td>'
+                    f'<td>{_cf_money(p["begin_balance"])}</td>'
+                    f'<td>{_cf_money(p["recharge_sum"])}</td>'
+                    f'<td>{_cf_money(p["consume_sum"])}</td>'
+                    f'<td>{_cf_money(p["day_avg"])}</td>'
+                    f'{_cover_cell(p.get("group_cover_days"))}'
+                    f'<td class="dim">{p_note}</td></tr>')
+
+                sl = p["self_slice"]
+                sl_other = sl.get("other_pins") or []
+                if sl_other:
+                    sl_note = (f'含未接入子号：{_e("、".join(sl_other))}'
+                               f'<span class="cfsubtxt">划入 +{sl["other_alloc"]:,.2f}（不单算可撑）</span>')
+                else:
+                    sl_note = '资金户总消耗 − 已接入子号'
+                sl_alloc = (_cf_money(sl["alloc_net"]) if p.get("has_merchant_assign") else "—")
+                rows.append(
+                    f'<tr class="cfsub">'
+                    f'<td><span class="cftree">└</span>{_e(sl["label"])}<span class="cftag m">主投</span></td>'
+                    f'<td class="dim">{sl["account_id"]}</td>'
+                    f'<td>{_cf_money(sl["cash_balance"])}</td>'
+                    f'<td>{_cf_money(sl["begin_balance"]) if sl.get("begin_balance") is not None else "—"}</td>'
+                    f'<td class="dim">{sl_alloc}</td>'
+                    f'<td>{_cf_money(sl["consume_sum"])}</td>'
+                    f'<td>{_cf_money(sl["day_avg"])}</td>'
+                    f'{_cover_cell(sl.get("cover_days"))}'
+                    f'<td class="dim">{sl_note}</td></tr>')
+
+                for c in g["children"]:
+                    dr = c.get("direct_recharge") or 0.0
+                    c_in = (_cf_money(c.get("alloc_net"))
+                            if (c.get("has_merchant_assign") or c.get("alloc_net"))
+                            else _cf_money(c["recharge_sum"]))
+                    if dr:
+                        c_in += f'<span class="cfsubtxt">含直充 {_cf_money(dr)}</span>'
+                    rows.append(
+                        f'<tr class="cfsub">'
+                        f'<td><span class="cftree">└</span>{_e(c["label"])}<span class="cftag s">子号</span></td>'
+                        f'<td class="dim">{c["account_id"]}</td>'
+                        f'<td>{_cf_money(c["cash_balance"])}</td>'
+                        f'<td>{_cf_money(c["begin_balance"])}</td>'
+                        f'<td>{c_in}</td>'
+                        f'<td>{_cf_money(c["consume_sum"])}</td>'
+                        f'<td>{_cf_money(c["day_avg"])}</td>'
+                        f'{_cover_cell(c.get("cover_days"))}'
+                        f'<td class="dim">{_e(c["begin_from"])}</td></tr>')
+            else:
+                a = g["account"]
+                a_note = _e(a["begin_from"]) + _gap_chip(a.get("reconcile_gap"))
+                rows.append(
+                    f'<tr><td><b>{_e(a["label"])}</b></td>'
+                    f'<td class="dim">{a["account_id"]}</td>'
+                    f'<td>{_cf_money(a["cash_balance"])}</td>'
+                    f'<td>{_cf_money(a["begin_balance"])}</td>'
+                    f'<td>{_cf_money(a["recharge_sum"])}</td>'
+                    f'<td>{_cf_money(a["consume_sum"])}</td>'
+                    f'<td>{_cf_money(a["day_avg"])}</td>'
+                    f'{_cover_cell(a.get("cover_days"))}'
+                    f'<td class="dim">{a_note}</td></tr>')
+
+        tfoot_gap = _gap_chip(rec_gap)
+        tfoot = (
+            f'<tfoot><tr><td><b>全公司合计（去重）</b></td><td class="dim"></td>'
             f'<td><b>{_cf_money(totals["cash"])}</b></td>'
             f'<td><b>{_cf_money(totals["begin"])}</b></td>'
             f'<td><b>{_cf_money(totals["recharge"])}</b></td>'
             f'<td><b>{_cf_money(totals["consume"])}</b></td>'
             f'<td><b>{_cf_money(day_avg)}</b></td>'
-            f'<td><b>{"—" if cover is None else f"{cover:g} 天"}</b></td><td></td></tr>')
+            f'<td><b>{"—" if cover is None else f"{cover:g} 天"}</b></td>'
+            f'<td class="dim">仅汇总顶层资金户{tfoot_gap}</td></tr></tfoot>')
         table = (
-            '<div class="card"><h2>账号汇总 <span class="tagline">按账号看资金</span></h2>'
+            '<div class="card"><h2>账号汇总 <span class="tagline">按商家资金户分组 · 合计已去重</span></h2>'
             '<div style="overflow:auto"><table class="cftable"><thead><tr>'
-            '<th>账号</th><th>账户ID</th><th>当前可用余额</th><th>区间期初</th>'
-            '<th>区间充值</th><th>区间消费</th><th>日均消费</th><th>可撑</th>'
-            '<th>期初口径</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
-            '<p class="hint">消费 = 财务记录的「消费记录」合计（现金 + 红包）；'
-            '可撑 = 当前余额 ÷ 日均消费，<b>不足 2 天要补钱</b>。</p></div>')
+            '<th>账号 / 资金户</th><th>账户ID</th><th>当前可用余额</th><th>区间期初</th>'
+            '<th>外部充值 / 划入</th><th>区间消费</th><th>日均消费</th><th>可撑</th>'
+            '<th>期初 / 对账口径</th></tr></thead><tbody>' + "".join(rows) + '</tbody>'
+            + tfoot + '</table></div>'
+            '<p class="hint"><b>资金户</b>汇总行已包含全部子账号充值与消费，'
+            '底部合计<b>只汇总资金户与独立账号</b>，绝不重复扣减；'
+            '子号行「外部充值 / 划入」列显示来自商家账户的净划入金额。'
+            '可撑 = 可用余额 ÷ 日均消费，<b>不足 2 天标红提示补钱</b>。</p></div>')
 
         # 柱状图
-        charts = ('<div class="card"><h2>充值 vs 消费 <span class="tagline">绿上红下 · 上下各自独立刻度</span></h2>'
-                  '<p class="hint">绿色向上是当日充值到账，红色向下是当日广告消耗。'
-                  '上下两块刻度独立，所以两向柱高不能直接比（左侧数字是各自的满格值）。'
+        charts = ('<div class="card"><h2>充值 / 划入 vs 消费 <span class="tagline">绿上红下 · 上下各自独立刻度 · 总图已去重</span></h2>'
+                  '<p class="hint">总图与资金户绿柱为外部充值到账，子账号绿柱为商家账户划入；'
+                  '红色向下是当日广告消耗。上下两块刻度独立，两向柱高不能直接比（左侧数字是各自的满格值）。'
                   '鼠标悬停柱子可看精确金额。</p>'
                   + cashflow.charts_html(snap) + '</div>')
 
-        # 每日流水（日期 × 账号 的消费）
+        # 每日消费（按去重拆分列展示，横向相加 == 当日去重总消费）
         dates = cashflow.date_list(begin, end)
-        mat = {(r["date"], r["account"]): r for r in snap["daily"]}
-        head = "".join(f"<th>{_e(a['label'])}</th>" for a in accs)
+        ds = snap.get("daily_split") or {"columns": [], "by_day": {}, "totals": {}}
+        ds_cols = ds.get("columns") or []
+        ds_by_day = ds.get("by_day") or {}
+        ds_totals = ds.get("totals") or {}
+        head = "".join(f"<th>{_e(col['label'])}</th>" for col in ds_cols)
         drows = []
         for d in reversed(dates):
-            vals = [(mat.get((d, a["account"])) or {}).get("consume") or 0 for a in accs]
-            tot = round(sum(vals), 2)
+            tot = ds_totals.get(d) or 0.0
             if not tot:
                 continue
+            rmap = ds_by_day.get(d) or {}
             cells = "".join(
-                (f"<td>{_cf_money(v)}</td>" if v else '<td class="dim">—</td>') for v in vals)
+                (f"<td>{_cf_money(rmap.get(col['key']) or 0)}</td>"
+                 if (rmap.get(col['key']) or 0) else '<td class="dim">—</td>')
+                for col in ds_cols)
             drows.append(f"<tr><td>{d}</td>{cells}<td><b>{_cf_money(tot)}</b></td></tr>")
         daily_table = (
-            '<div class="card"><h2>每日消费 <span class="tagline">按消耗日归属</span></h2>'
+            '<div class="card"><h2>每日消费 <span class="tagline">按消耗日归属 · 主投已扣减子号</span></h2>'
             '<div class="cfscroll"><table class="cftable"><thead><tr>'
-            f'<th>日期</th>{head}<th>合计</th></tr></thead><tbody>'
+            f'<th>日期</th>{head}<th>合计（去重）</th></tr></thead><tbody>'
             + "".join(drows) + '</tbody></table></div>'
-            '<p class="hint">次日 08:45 左右批量扣款，所以「今天的消耗」要到明早才从余额里扣掉。'
-            '逐笔明细（充值/分配/冻结）在导出的 Excel 里。</p></div>')
+            '<p class="hint">每一列互不重叠，横向相加精确等于当日去重总消耗。'
+            '次日 08:45 左右批量扣款，逐笔明细（充值/分配/冻结）在导出的 Excel 里。</p></div>')
 
         body = kpis + table + charts + daily_table
         if gap_days:
@@ -2473,11 +2572,14 @@ def cashflow_page(request: Request):
 <div class="wrap">
 {body}
 <div class="note" style="margin-top:18px">
-  <p><b>口径</b>：交易日期 = 广告实际消耗日；记账时间 = 次日 08:45 左右批量扣款；
-  结余取接口原值，接口不返回结余的账号按「期初 + 充值 − 消费」逐日滚动推算。</p>
-  <p><b>分配</b>是同一资金户内「商家账户 ↔ 投放子账户」的划转，不改变账户现金总额，不计入余额滚动。</p>
-  <p>本地缓存<b>按天拼接</b>：查询任意区间都会用已有缓存拼出结果，不会重新请求京东；
-  「抓取」只补缓存里缺的日期。缓存清单在「缓存」页，要强制刷新可先在那里删掉对应区间再抓。</p>
+  <p><b>1. 主子账号去重</b>：京准通主账号（如梓云茶、蛇吞象水果）的「财务记录」已包含下属全部子账号的充值与消费；
+  本页按<b>商家资金户</b>分层展示，全公司合计只统计资金户与独立账号，每日消费列的主投余量已扣除已接入子号，避免重复扣减。</p>
+  <p><b>2. 期初与对账差额</b>：资金户总账按「首笔已结算结余」推算真实期初，不再用末笔结余反推掩盖缺口；
+  <b>对账差额 = 末笔结余 − (期初 + 充值 − 消费)</b>，非 0 通常表示区间内缺少某个未结算日的缓存。</p>
+  <p><b>3. 子账号划入口径</b>：接口不返回子账号结余，子账号按「商家账户 ↔ 该子号」的净划入倒推期初并滚算结余
+  （排除 <code>pin ↔ 京东联盟专用账户</code> 的内部口袋挪动）。</p>
+  <p><b>4. 缓存拼接</b>：查询任意区间都会用已有缓存按天拼接，不发请求；「抓取」只补缺失日期，
+  且抓取当天尚未次日结算的日子会自动标为待补抓。如需强制刷新可去「缓存」页删除对应区间。</p>
 </div>
 </div>
 <script>window.CF_RUNNING = {"true" if running else "false"};</script>
@@ -2507,7 +2609,7 @@ def api_cashflow_export(start: str = "", end: str = ""):
     snap = cashflow.snapshot(start, end)
     if not snap.get("ok"):
         return JSONResponse({"ok": False, "error": "还没有数据，请先抓取一次"}, status_code=404)
-    data = cashflow.xlsx_bytes(snap["accounts"], snap["daily"], snap["begin"], snap["end"])
+    data = cashflow.xlsx_bytes(snap["accounts"], snap["daily"], snap["begin"], snap["end"], snap=snap)
     from urllib.parse import quote
     fname = f"账号广告费流水表_{snap['begin']}_{snap['end']}.xlsx"
     disp = f"attachment; filename=\"cashflow.xlsx\"; filename*=UTF-8''{quote(fname)}"

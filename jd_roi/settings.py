@@ -295,6 +295,8 @@ def _normalize(accs: list) -> list:
         acc["user_data_dir"] = a.get("user_data_dir") or default_profile_dir(key)
         # 「主账号」用显式标记，不再依赖列表第一位：调整显示顺序时主账号不会跟着漂
         acc["main"] = bool(a.get("main"))
+        # 可选父账号 key（商家资金户主子关系：用于 /cashflow 等资金口径去重）
+        acc["parent"] = str(a.get("parent") or "").strip()
         # 「只看订单」的店铺（POP 店）：关联 /pop 订单页
         if login_type == "pop":
             acc["orders_only"] = True
@@ -450,6 +452,8 @@ def _accounts_payload(accs: list) -> list:
             item["user_data_dir"] = str(custom_dir)
         if a.get("main"):
             item["main"] = True
+        if a.get("parent"):
+            item["parent"] = str(a["parent"]).strip()
         if lt != "jzt":
             item["login_type"] = lt
         if orders_only:
