@@ -651,26 +651,29 @@ def start(skus, day: str | None = None, account: str | None = None,
     }
 
 
-# ---------------------------------------------------------------- 多账号分片查 Top-N SKU 商品页
+# ---------------------------------------------------------------- 按天分批多账号查全店商品页
 _SHARD_LOCK = threading.RLock()
 _SHARD_STOP = threading.Event()
+_POOL_CACHE: dict = {"day": "", "at": 0.0, "skus": []}
 _SHARD_STATE: dict = {
     "active": False,
     "stopping": False,
-    "topN": 30,
+    "batchSize": 30,
     "perAccount": 6,
+    "rankStart": 0,
+    "rankEnd": 0,
     "total": 0,
     "done": 0,
     "ok": 0,
     "fail": 0,
     "skipped": 0,
+    "nextRunAt": "",
     "startedAt": None,
     "finishedAt": None,
     "error": None,
     "message": "",
     "shards": [],
 }
-SHARD_FRESH_SECONDS = 45 * 60   # 自动定时轮询时，45 分钟内已查过的 SKU 直接跳过
 
 
 def top_config_path() -> Path:
@@ -679,7 +682,7 @@ def top_config_path() -> Path:
 
 
 def load_top_config() -> dict:
-    """读取 Top-N 多账号分片查价配置（默认开启：Top 30、每账号 6 个、每 120 分钟一次）。"""
+    """读取按天分批多账号查价配置（默认：凌晨 2 点后抖动起步，每 ~60 分钟顺延查 30 个，早上 9 点前全店查完）。"""
     fp = top_config_path()
     raw: dict = {}
     if fp.exists():
@@ -689,30 +692,45 @@ def load_top_config() -> dict:
                 raw = d
         except (OSError, ValueError):
             pass
-    top_n = max(6, min(int(raw.get("topN", 30) or 30), 60))
-    per_acc = max(2, min(int(raw.get("perAccount", 6) or 6), 10))
-    interval_min = max(60, min(int(raw.get("intervalMin", 120) or 120), 360))
+    batch_size = max(6, min(int(raw.get("batchSize") or raw.get("topN") or 30), 60))
+    per_acc = max(2, min(int(raw.get("perAccount") or 6), 10))
+    # 兼容旧配置：如果以前存的是 intervalMin>=360，迁移默认成 60 分钟顺延一批
+    raw_int = raw.get("batchIntervalMin")
+    if raw_int is None:
+        old_int = raw.get("intervalMin")
+        raw_int = 60 if (old_int is None or int(old_int or 0) > 240) else int(old_int)
+    batch_int = max(30, min(int(raw_int or 60), 240))
+    start_hour = max(0, min(int(raw.get("startHour", 2) if raw.get("startHour") is not None else 2), 23))
+    max_daily = max(0, min(int(raw.get("maxDailySkus", 0) or 0), 500))
     return {
         "enabled": bool(raw.get("enabled", True)),
-        "topN": top_n,
+        "batchSize": batch_size,
         "perAccount": per_acc,
-        "intervalMin": interval_min,
+        "batchIntervalMin": batch_int,
+        "startHour": start_hour,
+        "maxDailySkus": max_daily,
         "updatedAt": str(raw.get("updatedAt") or ""),
     }
 
 
-def save_top_config(enabled: bool | None = None, top_n: int | None = None,
+def save_top_config(enabled: bool | None = None, batch_size: int | None = None,
                     per_account: int | None = None,
-                    interval_min: int | None = None) -> dict:
+                    batch_interval_min: int | None = None,
+                    start_hour: int | None = None,
+                    max_daily_skus: int | None = None) -> dict:
     cur = load_top_config()
     if enabled is not None:
         cur["enabled"] = bool(enabled)
-    if top_n is not None:
-        cur["topN"] = max(6, min(int(top_n), 60))
+    if batch_size is not None:
+        cur["batchSize"] = max(6, min(int(batch_size), 60))
     if per_account is not None:
         cur["perAccount"] = max(2, min(int(per_account), 10))
-    if interval_min is not None:
-        cur["intervalMin"] = max(60, min(int(interval_min), 360))
+    if batch_interval_min is not None:
+        cur["batchIntervalMin"] = max(30, min(int(batch_interval_min), 240))
+    if start_hour is not None:
+        cur["startHour"] = max(0, min(int(start_hour), 23))
+    if max_daily_skus is not None:
+        cur["maxDailySkus"] = max(0, min(int(max_daily_skus), 500))
     cur["updatedAt"] = settings.now_iso()
     fp = top_config_path()
     with _FILE_LOCK:
@@ -735,7 +753,6 @@ def _probe_pool_accounts() -> list[tuple[str, str]]:
         lbl = str(a.get("label") or k).strip()
         if not k or k in seen:
             continue
-        # 纯联盟账号单独用于 union.jd.com，不混入商品页分片池
         if "联盟" in lbl:
             continue
         pdir = Path(a.get("user_data_dir") or settings.default_profile_dir(k))
@@ -746,17 +763,24 @@ def _probe_pool_accounts() -> list[tuple[str, str]]:
     return out
 
 
-def top_skus_by_amt(top_n: int = 30, lookback_days: int = 30) -> list[str]:
-    """按近 N 天商智成交额降序取 Top-N SKU（优先包含观察池 SKU）。"""
+def all_skus_by_amt(max_skus: int = 0, lookback_days: int = 30,
+                    use_cache: bool = True) -> list[str]:
+    """按观察池优先 + 近 N 天商智成交额降序返回全店有成交 SKU 列表（max_skus=0 表示全店）。"""
     from . import pricewatch, unionprice
 
     today = ds.today()
+    today_s = today.isoformat()
+    if (use_cache and _POOL_CACHE.get("day") == today_s
+            and time.time() - float(_POOL_CACHE.get("at") or 0) < 300
+            and _POOL_CACHE.get("skus")):
+        skus = list(_POOL_CACHE["skus"])
+        return skus[:max_skus] if max_skus > 0 else skus
+
     start = (today - timedelta(days=max(lookback_days - 1, 1))).isoformat()
-    pw = pricewatch.build("all", start, today.isoformat())
+    pw = pricewatch.build("all", start, today_s)
     rows = list(pw.get("rows") or [])
     rows.sort(key=lambda r: float(r.get("amt") or 0), reverse=True)
 
-    # 观察池 SKU 优先纳入，再按商智成交额补足到 top_n
     picked: list[str] = []
     seen: set[str] = set()
     wl = (unionprice.load_watchlist() or {}).get("skus") or []
@@ -766,24 +790,45 @@ def top_skus_by_amt(top_n: int = 30, lookback_days: int = 30) -> list[str]:
             seen.add(sid)
             picked.append(sid)
     for r in rows:
-        if len(picked) >= top_n:
-            break
         sid = str(r.get("skuId") or "").strip()
         if sid.isdigit() and sid not in seen:
             seen.add(sid)
             picked.append(sid)
-    return picked[:top_n]
+    _POOL_CACHE.update({"day": today_s, "at": time.time(), "skus": picked})
+    return picked[:max_skus] if max_skus > 0 else picked
 
 
-def _fresh_within(rec, seconds: int) -> bool:
-    if not rec or rec.get("error"):
-        return False
-    try:
-        ts = datetime.fromisoformat(rec.get("at") or "")
-        now = settings.now().replace(tzinfo=None)
-    except (TypeError, ValueError):
-        return False
-    return (now - ts).total_seconds() <= seconds
+def daily_coverage(max_skus: int | None = None, use_cache: bool = True) -> dict:
+    """统计今日全店（或前 max_skus 名）商品页查价进度。"""
+    cfg = load_top_config()
+    cap = cfg["maxDailySkus"] if max_skus is None else max_skus
+    day = ds.today().isoformat()
+    pool = all_skus_by_amt(max_skus=cap, use_cache=use_cache)
+    have = load_day(day).get("rows") or {}
+    done_today = 0
+    ok_today = 0
+    rem_skus: list[str] = []
+    for s in pool:
+        rec = have.get(s)
+        if rec is not None:
+            done_today += 1
+            if not rec.get("error") and rec.get("price"):
+                ok_today += 1
+        else:
+            rem_skus.append(s)
+    return {
+        "day": day,
+        "totalPool": len(pool),
+        "doneToday": done_today,
+        "okToday": ok_today,
+        "remaining": len(rem_skus),
+        "allDone": bool(pool and not rem_skus),
+    }
+
+
+def set_next_run_at(ts_iso: str) -> None:
+    with _SHARD_LOCK:
+        _SHARD_STATE["nextRunAt"] = str(ts_iso or "")
 
 
 def shard_status() -> dict:
@@ -793,6 +838,11 @@ def shard_status() -> dict:
     cfg = load_top_config()
     st["config"] = cfg
     st["accounts"] = [{"key": k, "label": lbl} for k, lbl in _probe_pool_accounts()]
+    try:
+        st["coverage"] = daily_coverage(cfg["maxDailySkus"], use_cache=True)
+    except Exception:  # noqa: BLE001
+        st["coverage"] = {"day": ds.today().isoformat(), "totalPool": 0,
+                          "doneToday": 0, "okToday": 0, "remaining": 0, "allDone": False}
     return st
 
 
@@ -1016,13 +1066,14 @@ def _work_sharded(plan: list[tuple[str, str, list[str]]], day: str, log=None) ->
                     profile_lock.release(fb_acc)
 
         with _SHARD_LOCK:
-            ok_n, fail_n, skip_n = _SHARD_STATE["ok"], _SHARD_STATE["fail"], _SHARD_STATE["skipped"]
+            ok_n, fail_n = _SHARD_STATE["ok"], _SHARD_STATE["fail"]
+            rs, re_ = _SHARD_STATE.get("rankStart") or 0, _SHARD_STATE.get("rankEnd") or 0
+            span_txt = f"（第 {rs}~{re_} 位）" if rs and re_ else ""
             if _SHARD_STOP.is_set():
-                msg = f"已手动停止 Top 分账号查价（已成功 {ok_n} 个" + (f"，失败 {fail_n} 个）" if fail_n else "）")
+                msg = f"已手动停止本批查价{span_txt}（已成功 {ok_n} 个" + (f"，失败 {fail_n} 个）" if fail_n else "）")
             else:
-                msg = (f"Top 分账号查价完成：成功 {ok_n} 个"
-                       + (f"，失败 {fail_n} 个" if fail_n else "")
-                       + (f"（跳过近期已查 {skip_n} 个）" if skip_n else ""))
+                msg = (f"本批查价完成{span_txt}：成功 {ok_n} 个"
+                       + (f"，失败 {fail_n} 个" if fail_n else ""))
             _SHARD_STATE.update({
                 "active": False,
                 "stopping": False,
@@ -1065,9 +1116,9 @@ def stop_top_sharded(log=None) -> dict:
     return {"ok": True, "wasActive": was_active, **st}
 
 
-def start_top_sharded(top_n: int | None = None, per_account: int | None = None,
-                      force: bool = False, log=None) -> dict:
-    """按商智成交额取 Top-N SKU，均匀分片给多个已登录账号分别查商品页真实到手价。"""
+def start_top_sharded(batch_size: int | None = None, per_account: int | None = None,
+                      force_reset: bool = False, log=None) -> dict:
+    """按天顺延分批查全店：从今日尚未查过的 SKU 里取下一批（默认 30 个），均匀分给多账号查商品页真实到手价。"""
     # 先快速检查是否已在运行（绝不在持锁时调用 shard_status，避免自死锁！）
     with _SHARD_LOCK:
         already = bool(_SHARD_STATE.get("active"))
@@ -1078,7 +1129,7 @@ def start_top_sharded(top_n: int | None = None, per_account: int | None = None,
         return {"ok": True, "alreadyRunning": True, **st}
 
     cfg = load_top_config()
-    n = max(6, min(int(top_n or cfg["topN"]), 60))
+    bs = max(6, min(int(batch_size or cfg["batchSize"]), 60))
     per = max(2, min(int(per_account or cfg["perAccount"]), 10))
 
     accts = _probe_pool_accounts()
@@ -1086,30 +1137,36 @@ def start_top_sharded(top_n: int | None = None, per_account: int | None = None,
         return {"ok": False, "error": "没有可用的已登录京东账号"}
 
     day = ds.today().isoformat()
-    all_skus = top_skus_by_amt(top_n=n, lookback_days=30)
-    if not all_skus:
+    pool = all_skus_by_amt(max_skus=cfg["maxDailySkus"], lookback_days=30, use_cache=False)
+    if not pool:
         return {"ok": False, "error": "本地商智暂无有成交的 SKU"}
 
-    skipped = 0
-    if not force:
-        have = load_day(day).get("rows") or {}
-        todo = [s for s in all_skus if not _fresh_within(have.get(s), SHARD_FRESH_SECONDS)]
-        skipped = len(all_skus) - len(todo)
+    have = load_day(day).get("rows") or {}
+    if force_reset:
+        todo_all = list(pool)
+        done_before = 0
     else:
-        todo = list(all_skus)
+        todo_all = [s for s in pool if s not in have]
+        done_before = len(pool) - len(todo_all)
 
-    if not todo:
+    if not todo_all:
+        msg = f"今日全店 {len(pool)}/{len(pool)} 个有成交 SKU 已全部查完，明日自动新一轮"
+        with _SHARD_LOCK:
+            _SHARD_STATE["message"] = msg
         return {
             "ok": True,
-            "skippedAll": True,
+            "allDoneToday": True,
             "total": 0,
-            "skipped": skipped,
-            "message": f"Top {len(all_skus)} SKU 均在 45 分钟内刚查过，无需重复查询",
+            "doneToday": done_before,
+            "totalPool": len(pool),
+            "message": msg,
         }
 
-    # 限制总查量 <= 账号数 * per_account，并按轮询均匀分给各账号（如 30 个分给 6 账号=每人 5 个，5 账号=每人 6 个）
-    max_total = len(accts) * per
-    todo = todo[:max_total]
+    # 本批只取下一批 batchSize（且 <= 账号数 * perAccount），均匀分给各账号
+    max_total = min(bs, len(accts) * per)
+    todo = todo_all[:max_total]
+    rank_start = done_before + 1
+    rank_end = done_before + len(todo)
     use_cnt = min(len(accts), max(1, (len(todo) + per - 1) // per))
     if len(todo) >= len(accts):
         use_cnt = len(accts)
@@ -1146,17 +1203,20 @@ def start_top_sharded(top_n: int | None = None, per_account: int | None = None,
             _SHARD_STATE.update({
                 "active": True,
                 "stopping": False,
-                "topN": n,
+                "batchSize": bs,
                 "perAccount": per,
+                "rankStart": rank_start,
+                "rankEnd": rank_end,
                 "total": len(todo),
                 "done": 0,
                 "ok": 0,
                 "fail": 0,
-                "skipped": skipped,
+                "skipped": done_before,
                 "startedAt": settings.now_iso(),
                 "finishedAt": None,
                 "error": None,
-                "message": f"已分配 {len(todo)} 个 SKU 给 {len(plan)} 个账号（每账号约 {max(len(x[2]) for x in plan)} 个），正在分片查价…",
+                "message": (f"第 {rank_start}~{rank_end} 位（共 {len(todo)} 个）已分给 {len(plan)} 个账号，"
+                            f"每账号约 {max(len(x[2]) for x in plan)} 个…"),
                 "shards": shard_meta,
             })
     if already_now:
@@ -1176,8 +1236,11 @@ def start_top_sharded(top_n: int | None = None, per_account: int | None = None,
     return {
         "ok": True,
         "started": True,
+        "rankStart": rank_start,
+        "rankEnd": rank_end,
         "total": len(todo),
-        "skipped": skipped,
+        "doneToday": done_before,
+        "totalPool": len(pool),
         "accountsUsed": len(plan),
         "shards": shard_meta,
     }

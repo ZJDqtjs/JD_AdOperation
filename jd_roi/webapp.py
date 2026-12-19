@@ -5377,57 +5377,91 @@ function pollWatch(){
   }, 1800);
 }
 
-/* ---------------------------------------------------------------- Top-N 多账号分片查商品页 */
+/* ---------------------------------------------------------------- 按天分批多账号查全店 */
 function renderTopProbe(j){
   TOP_ST = j || null;
-  var bar = $('pwTopBar'), btn = $('pwTopProbeBtn');
-  if(!bar || !j) return;
+  if(!j) return;
   var cfg = j.config || {};
+  var cov = j.coverage || {};
   var accts = j.accounts || [];
-  var pills = (j.shards || []).map(function(s){
-    var cls = s.state === 'done' ? ' done' : (s.state === 'running' ? ' run' : ((s.state === 'expired' || s.state === 'error') ? ' bad' : ''));
-    var mark = s.state === 'done' ? ' ✓' : (s.state === 'running' ? ' …' : (s.state === 'expired' ? ' 失效' : (s.state === 'stopped' ? ' 已停' : '')));
-    return '<span class="tp-pill' + cls + '" title="' + esc(s.error || (s.current ? ('当前 ' + s.current) : '')) + '">'
-      + esc(s.label || s.account) + ' ' + cnt(s.done) + '/' + cnt(s.total) + mark + '</span>';
-  }).join('');
-  var autoTxt = cfg.enabled
-    ? ('自动：白天每 ' + Math.round((cfg.intervalMin || 120) / 60 * 10) / 10 + ' 小时')
-    : '自动：已暂停';
-  var msgTxt = j.active
-    ? (j.message || ('分片查价中 ' + cnt(j.done) + '/' + cnt(j.total) + '…'))
-    : (j.message
-       ? (j.message + (j.finishedAt ? ('（' + String(j.finishedAt).slice(11, 16) + '）') : ''))
-       : ('商智成交额 Top ' + (cfg.topN || 30) + ' 多账号分片查价（' + accts.length + ' 账号分摊，每账号 ≤' + (cfg.perAccount || 6) + ' 个）'));
-  var actBtn = j.active
-    ? ('<button type="button" class="btn mini" style="background:#d64545;border-color:#d64545" onclick="PW.stopTopProbe()">'
-       + (j.stopping ? '停止中…' : '■ 停止查价') + '</button>')
-    : ('<button type="button" class="btn sec mini" onclick="PW.runTopProbe(true)">立即查 Top' + (cfg.topN || 30) + '</button>');
-  bar.innerHTML = '<span class="tp-msg">' + esc(msgTxt) + '</span>'
-    + (pills ? ('<span class="tp-pills">' + pills + '</span>') : '')
-    + '<span style="margin-left:auto;display:inline-flex;gap:6px;align-items:center">'
-    + '<span style="font-size:11.5px;color:var(--muted2)">' + esc(autoTxt) + '</span>'
-    + '<button type="button" class="btn ghost mini" onclick="PW.toggleTopCfg()">设置</button>'
-    + actBtn
-    + '</span>';
+  var btn = $('pwProbeCfgBtn'), stopBtn = $('pwTopStopBtn');
+  var bs = cfg.batchSize || 30;
   if(btn){
     if(j.active){
-      btn.textContent = j.stopping ? '正在停止…' : ('■ 停止 Top' + (cfg.topN || 30) + ' (' + cnt(j.done) + '/' + cnt(j.total) + ')');
-      btn.style.background = '#d64545';
-      btn.style.color = '#fff';
-      btn.style.borderColor = '#d64545';
-      btn.onclick = function(){ window.PW.stopTopProbe(); };
+      btn.textContent = j.stopping
+        ? '正在停止…'
+        : ('查价中 ' + cnt(j.done) + '/' + cnt(j.total));
+    } else if(cov.totalPool){
+      btn.textContent = '查价设置 · 今日 ' + cnt(cov.doneToday) + '/' + cnt(cov.totalPool);
     } else {
-      btn.textContent = 'Top' + (cfg.topN || 30) + ' 分账号查价';
-      btn.style.background = '';
-      btn.style.color = '';
-      btn.style.borderColor = '';
-      btn.onclick = function(){ window.PW.runTopProbe(true); };
+      btn.textContent = '查价设置';
     }
   }
-  if($('tpEnabled')) $('tpEnabled').checked = !!cfg.enabled;
-  if($('tpTopN')) $('tpTopN').value = cfg.topN || 30;
-  if($('tpPerAcc')) $('tpPerAcc').value = cfg.perAccount || 6;
-  if($('tpIntMin')) $('tpIntMin').value = cfg.intervalMin || 120;
+  if(stopBtn){
+    stopBtn.style.display = j.active ? '' : 'none';
+    stopBtn.textContent = j.stopping ? '停止中…' : '■ 停止';
+  }
+  // 弹窗内实时进度 & 分片状态
+  var mMsg = $('tpModalMsg'), mPills = $('tpModalPills'), mCov = $('tpModalCov');
+  var mRun = $('tpModalRunBtn'), mStop = $('tpModalStopBtn');
+  if(mCov){
+    var nextTxt = '';
+    if(cfg.enabled){
+      if(cov.allDone){
+        nextTxt = ' · 今日全店已查完' + (j.nextRunAt ? ('，明日预计 ' + esc(String(j.nextRunAt).slice(5, 16)) + ' 抖动起步') : '');
+      } else if(j.nextRunAt){
+        nextTxt = ' · 下一批预计 ' + esc(String(j.nextRunAt).slice(11, 16)) + '（随机抖动）';
+      } else {
+        nextTxt = ' · 每日 ' + (cfg.startHour != null ? cfg.startHour : 2) + ':00 后抖动起步，每 ~' + (cfg.batchIntervalMin || 60) + ' 分钟顺延查 ' + bs + ' 个';
+      }
+    } else {
+      nextTxt = ' · 自动查价已关闭';
+    }
+    mCov.innerHTML = '今日进度：已查 <b>' + cnt(cov.doneToday) + ' / ' + cnt(cov.totalPool) + '</b> 个有成交 SKU'
+      + '（成功 <b>' + cnt(cov.okToday) + '</b> · 剩余 <b>' + cnt(cov.remaining) + '</b> · ' + accts.length + ' 账号分摊）'
+      + nextTxt;
+  }
+  if(mMsg){
+    if(j.active){
+      mMsg.className = 'un-msg info';
+      mMsg.textContent = j.message || ('分片查价中 ' + cnt(j.done) + '/' + cnt(j.total) + '…');
+    } else if(j.error){
+      mMsg.className = 'un-msg bad';
+      mMsg.textContent = '上次出错：' + j.error;
+    } else if(j.message){
+      mMsg.className = 'un-msg ok';
+      mMsg.textContent = j.message + (j.finishedAt ? ('（' + String(j.finishedAt).slice(11, 16) + '）') : '');
+    } else {
+      mMsg.className = 'un-msg';
+      mMsg.textContent = '';
+    }
+  }
+  if(mPills){
+    var pills = (j.shards || []).map(function(s){
+      var cls = s.state === 'done' ? ' done' : (s.state === 'running' ? ' run' : ((s.state === 'expired' || s.state === 'error') ? ' bad' : ''));
+      var mark = s.state === 'done' ? ' ✓' : (s.state === 'running' ? ' …' : (s.state === 'expired' ? ' 失效' : (s.state === 'stopped' ? ' 已停' : '')));
+      return '<span class="tp-pill' + cls + '" title="' + esc(s.error || (s.current ? ('当前 ' + s.current) : '')) + '">'
+        + esc(s.label || s.account) + ' ' + cnt(s.done) + '/' + cnt(s.total) + mark + '</span>';
+    }).join('');
+    mPills.innerHTML = pills;
+    mPills.style.display = pills ? 'flex' : 'none';
+  }
+  if(mRun){
+    mRun.style.display = j.active ? 'none' : '';
+    mRun.textContent = cov.allDone ? '重新从第 1 位查一批' : ('立即查下一批（' + bs + '个）');
+  }
+  if(mStop){
+    mStop.style.display = j.active ? '' : 'none';
+    mStop.textContent = j.stopping ? '停止中…' : '■ 停止查价';
+  }
+  if($('tpEnabled') && !document.activeElement.id.startsWith('tp')){
+    $('tpEnabled').checked = !!cfg.enabled;
+    if($('tpStartHour')) $('tpStartHour').value = cfg.startHour != null ? cfg.startHour : 2;
+    if($('tpBatchSize')) $('tpBatchSize').value = bs;
+    if($('tpPerAcc')) $('tpPerAcc').value = cfg.perAccount || 6;
+    if($('tpIntMin')) $('tpIntMin').value = cfg.batchIntervalMin || 60;
+    if($('tpMaxDaily')) $('tpMaxDaily').value = cfg.maxDailySkus || 0;
+  }
 }
 
 function loadTopProbe(){
@@ -5669,20 +5703,21 @@ window.PW = {
       msg('观察池查价启动失败：' + e, true);
     });
   },
-  runTopProbe: function(force){
-    msg('正在把商智成交额 Top SKU 分片给多个账号查商品页真实到手价…');
+  runTopProbe: function(forceReset){
+    var allDone = !!(TOP_ST && TOP_ST.coverage && TOP_ST.coverage.allDone);
+    msg(allDone || forceReset ? '正在重新启动一批分账号查价…' : '正在将下一批未查 SKU 分片给多个账号查商品页到手价…');
     fetch('/api/price/top-probe/run', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({force: force !== false})
+      body: JSON.stringify({forceReset: !!(forceReset || allDone)})
     }).then(function(r){ return r.json(); }).then(function(j){
-      if(!j.ok){ msg('Top 分账号查价未启动：' + (j.error || ''), true); return; }
-      if(j.skippedAll){ msg(j.message || '近期已查过'); loadTopProbe(); return; }
+      if(!j.ok){ msg('分账号查价未启动：' + (j.error || ''), true); return; }
+      if(j.allDoneToday){ msg(j.message || '今日全店已查完'); loadTopProbe(); return; }
       loadTopProbe();
       if(!TOP_POLLING){ TOP_POLLING = true; pollTopProbe(); }
-    }).catch(function(e){ msg('Top 分账号查价启动失败：' + e, true); });
+    }).catch(function(e){ msg('分账号查价启动失败：' + e, true); });
   },
   stopTopProbe: function(){
-    msg('正在停止 Top 分账号查价…');
+    msg('正在停止分账号查价…');
     fetch('/api/price/top-probe/stop', {method:'POST'})
       .then(function(r){ return r.json(); })
       .then(function(j){
@@ -5693,24 +5728,26 @@ window.PW = {
         }
       }).catch(function(e){ msg('停止失败：' + e, true); });
   },
-  toggleTopCfg: function(){
-    var el = $('pwTopCfg');
-    if(el) el.classList.toggle('on');
-  },
   saveTopCfg: function(){
     var payload = {
       enabled: $('tpEnabled') ? $('tpEnabled').checked : true,
-      topN: Number($('tpTopN') ? $('tpTopN').value : 30) || 30,
+      startHour: Number($('tpStartHour') ? $('tpStartHour').value : 2),
+      batchSize: Number($('tpBatchSize') ? $('tpBatchSize').value : 30) || 30,
       perAccount: Number($('tpPerAcc') ? $('tpPerAcc').value : 6) || 6,
-      intervalMin: Number($('tpIntMin') ? $('tpIntMin').value : 120) || 120
+      batchIntervalMin: Number($('tpIntMin') ? $('tpIntMin').value : 60) || 60,
+      maxDailySkus: Number($('tpMaxDaily') ? $('tpMaxDaily').value : 0) || 0
     };
     fetch('/api/price/top-probe/config', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(payload)
     }).then(function(r){ return r.json(); }).then(function(j){
       if(!j.ok){ msg('保存设置失败：' + (j.error || ''), true); return; }
-      if($('pwTopCfg')) $('pwTopCfg').classList.remove('on');
-      msg('已保存 Top 多账号自动查价设置');
+      var mMsg = $('tpModalMsg');
+      if(mMsg){
+        mMsg.className = 'un-msg ok';
+        mMsg.textContent = '已保存设置！每日 ' + j.config.startHour + ':00 后随机抖动起步，每 ~' + j.config.batchIntervalMin + ' 分钟（±25% 随机抖动）顺延查 ' + j.config.batchSize + ' 个，全店查完自动停止。';
+      }
+      msg('已保存每日分批查价设置');
       loadTopProbe();
     }).catch(function(e){ msg('保存设置失败：' + e, true); });
   },
@@ -5806,24 +5843,21 @@ window.PW = {
     if(sm) sm.textContent = '正在核验今日 ' + list.length + ' 个预测 SKU 的商品页实时价格与秒杀标识…';
     startProbe(ids, true);
   },
-  /* 联盟券后价配置与同步弹窗 */
+  /* 前台查价统一设置弹窗（按天分批查全店 + 油猴 + OpenAPI） */
   openUnion: function(tab){
     var m = $('pwUnionModal');
     if(!m) return;
     m.classList.add('on');
-    window.PW.unionTab(tab || 'openapi');
+    window.PW.unionTab(tab || 'daily');
+    loadTopProbe();
     fetch('/api/price/union/config', {cache:'no-store'})
       .then(function(r){ return r.json(); })
       .then(function(j){
         if(!j.ok) return;
-        $('unAppKey').value = j.appKey || '';
-        $('unAppSecret').value = '';
-        $('unAppSecret').placeholder = j.hasSecret ? ('已保存：' + j.appSecretMasked + '（留空保持不变）') : '填入开放平台应用的 AppSecret';
-        var st = $('unStatusLine');
-        if(st){
-          st.innerHTML = (j.configured ? '<b class="up">OpenAPI 已配置</b>' : '<b class="down">OpenAPI 未配置</b>')
-            + ' · 今日已缓存真实到手价 <b>' + cnt(j.todayCount) + '</b> 个 SKU'
-            + (j.todayUpdatedAt ? ('（更新于 ' + esc(String(j.todayUpdatedAt).slice(11,16)) + '）') : '');
+        if($('unAppKey')) $('unAppKey').value = j.appKey || '';
+        if($('unAppSecret')){
+          $('unAppSecret').value = '';
+          $('unAppSecret').placeholder = j.hasSecret ? ('已保存：' + j.appSecretMasked + '（留空保持不变）') : '填入开放平台应用的 AppSecret';
         }
       }).catch(function(){});
   },
@@ -6395,28 +6429,15 @@ def price_page(request: Request):
       <button type="button" class="chip" onclick="PWQUICK('lastmonth')">上月</button>
     </span>
     <span style="margin-left:auto;display:inline-flex;gap:6px;align-items:center">
-      <button type="button" class="btn sec mini" id="pwTopProbeBtn"
-              onclick="PW.runTopProbe(true)" title="把商智成交额 Top30 SKU 均匀分给多个已登录账号（每账号最多 6 个）分别查商品页真实含券到手价">Top30 分账号查价</button>
-      <button type="button" class="btn mini" id="pwWatchTopBtn"
-              onclick="PW.tab('watch');PW.syncWatch()" title="逐个在京东联盟搜索观察池里的商品，获取真实含券到手价（低频防风控）">查观察池到手价</button>
-      <button type="button" class="btn ghost mini" id="pwUnionBtn"
-              onclick="PW.openUnion('script')" title="油猴脚本或企业 OpenAPI 配置">油猴 / API</button>
+      <button type="button" class="btn mini" id="pwTopStopBtn" style="display:none;background:#d64545;border-color:#d64545"
+              onclick="PW.stopTopProbe()" title="立刻停止当前分批查价任务">■ 停止</button>
+      <button type="button" class="btn sec mini" id="pwProbeCfgBtn"
+              onclick="PW.openUnion('daily')" title="按天分批多账号自动查价、油猴脚本与联盟 API 设置">查价设置</button>
     </span>
   </div>
   <div class="hint" id="pwMsg" style="min-height:18px;margin-bottom:2px">读取本地商智商品明细…</div>
   <div class="pwcover" id="pwCover"></div>
   <div class="pwKpiStrip" id="pwKpis" style="display:none"></div>
-  <div class="tpbar" id="pwTopBar">读取多账号分片查价状态…</div>
-  <div class="tp-cfg" id="pwTopCfg">
-    <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
-      <input type="checkbox" id="tpEnabled" checked> 白天自动分账号查价
-    </label>
-    <label>商智成交额 Top <input type="number" id="tpTopN" min="6" max="60" value="30"> 个 SKU</label>
-    <label>每账号最多查 <input type="number" id="tpPerAcc" min="2" max="10" value="6"> 个</label>
-    <label>自动间隔 <input type="number" id="tpIntMin" min="60" max="360" step="30" value="120"> 分钟</label>
-    <button type="button" class="btn mini" onclick="PW.saveTopCfg()">保存设置</button>
-    <button type="button" class="btn ghost mini" onclick="PW.toggleTopCfg()">收起</button>
-  </div>
 </div>
 
 <div class="pwTabs" role="tablist">
@@ -6584,24 +6605,65 @@ def price_page(request: Request):
   </div>
 </div>
 
-<!-- 联盟券后价配置 & 油猴同步弹窗 -->
+<!-- 统一查价设置弹窗：按天分批查全店 + 油猴同步 + 联盟 OpenAPI -->
 <div class="pwmodal" id="pwUnionModal" onclick="if(event.target===this)PW.closeUnion()">
-  <div class="pwmodal-card" style="max-width:720px">
+  <div class="pwmodal-card" style="max-width:740px">
     <div class="pwmodal-head">
-      <h3>真实含券到手价同步（京东联盟 OpenAPI + 油猴脚本）</h3>
+      <h3>前台真实含券到手价 · 查价设置</h3>
       <button type="button" class="btn ghost mini" onclick="PW.closeUnion()">× 关闭</button>
     </div>
-    <div class="hint" id="unStatusLine" style="margin:6px 0 0">读取状态中…</div>
     <div class="un-subtabs">
-      <button type="button" class="chip on" data-ut="openapi" onclick="PW.unionTab('openapi')">① 京东联盟 OpenAPI（推荐 · 2秒全店）</button>
-      <button type="button" class="chip" data-ut="script" onclick="PW.unionTab('script')">② 浏览器油猴同步（审核期立即可用）</button>
+      <button type="button" class="chip on" data-ut="daily" onclick="PW.unionTab('daily')">① 按天分批查全店（推荐）</button>
+      <button type="button" class="chip" data-ut="script" onclick="PW.unionTab('script')">② 浏览器油猴同步</button>
+      <button type="button" class="chip" data-ut="openapi" onclick="PW.unionTab('openapi')">③ 京东联盟 OpenAPI</button>
     </div>
-    <div class="un-pane on" data-up="openapi">
+    <div class="un-pane on" data-up="daily">
+      <div class="un-steps" style="margin-bottom:10px">
+        <div id="tpModalCov" style="font-size:13px;color:var(--ink);margin-bottom:6px">读取今日查价进度…</div>
+        <b>工作原理（按天分批 + 随机抖动，早上 9 点上班前自动查完全店）：</b><br>
+        每天在设定的开始时间后随机抖动 5~25 分钟起步，按商智成交额从高到低分批查（第 1 批查第 1~30 位、约 1 小时后随机抖动查第 31~60 位、再查 61~90 位……），由 6 个已登录账号均摊（每账号仅查 5~6 个，最多 2 浏览器并发）。<b>当天全店查完即自动停止</b>，次日凌晨重新开始。
+      </div>
+      <div id="tpModalPills" class="tp-pills" style="display:none;flex-wrap:wrap;gap:6px;margin:8px 0"></div>
+      <div class="un-grid" style="margin-top:8px">
+        <div class="un-fld">
+          <label>每日最早开始时间（小时，0~23）</label>
+          <input id="tpStartHour" type="number" min="0" max="23" value="2">
+        </div>
+        <div class="un-fld">
+          <label>每批顺延查 SKU 数（6~60，默认 30）</label>
+          <input id="tpBatchSize" type="number" min="6" max="60" value="30">
+        </div>
+        <div class="un-fld">
+          <label>每账号每批上限（2~10，默认 6）</label>
+          <input id="tpPerAcc" type="number" min="2" max="10" value="6">
+        </div>
+        <div class="un-fld">
+          <label>批次间隔基准（分钟，自动 ±25% 随机抖动）</label>
+          <input id="tpIntMin" type="number" min="30" max="240" step="5" value="60">
+        </div>
+        <div class="un-fld">
+          <label>每日查价上限（0 = 全店所有有成交 SKU）</label>
+          <input id="tpMaxDaily" type="number" min="0" max="500" step="10" value="0">
+        </div>
+        <div class="un-fld" style="display:flex;align-items:flex-end;padding-bottom:8px">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;color:var(--ink);font-size:13px">
+            <input type="checkbox" id="tpEnabled" checked style="width:auto"> 开启每日分批自动查价
+          </label>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button type="button" class="btn" onclick="PW.saveTopCfg()">保存设置</button>
+        <button type="button" class="btn sec" id="tpModalRunBtn" onclick="PW.runTopProbe(false)">立即查下一批（30个）</button>
+        <button type="button" class="btn" id="tpModalStopBtn" style="display:none;background:#d64545;border-color:#d64545" onclick="PW.stopTopProbe()">■ 停止查价</button>
+      </div>
+      <div class="un-msg" id="tpModalMsg"></div>
+    </div>
+    <div class="un-pane" data-up="openapi">
       <div class="un-steps">
-        <b>使用任意已实名认证的京东联盟账号（如 <code>ZJD</code> 联盟账号，无需绑定本系统店铺）获取 AppKey：</b><br>
-        1. 登录 <a href="https://union.jd.com/openplatform" target="_blank" rel="noopener">京东联盟开放平台 ↗</a>，完成协议签署与实名认证；<br>
-        2. 填好 <code>AppKey</code> 与 <code>AppSecret</code> 后点击「保存并测试」；注：按 SKU 查券后价依赖 <code>jd.union.open.goods.query</code>（京东联盟【需申请权限】接口，仅企业账号可向联盟商务/<code>cps@jd.com</code>申请开通）；<br>
-        3. 若账号已开通该接口权限，点「立即全店同步」即可 3 秒同步全店含券到手价（如 <code>¥18.8 · 满16减5</code>）；若暂未开通，请切到「② 浏览器油猴同步」。
+        <b>使用已开通 <code>jd.union.open.goods.query</code> 权限的企业京东联盟账号获取 AppKey：</b><br>
+        1. 登录 <a href="https://union.jd.com/openplatform" target="_blank" rel="noopener">京东联盟开放平台 ↗</a>，完成协议签署与企业实名认证；<br>
+        2. 填好 <code>AppKey</code> 与 <code>AppSecret</code> 后点击「保存并测试」；注：该接口为京东联盟【需申请权限】接口（见开放平台规范 <code>articleId=191969</code>）；<br>
+        3. 若账号已开通该接口权限，点「立即全店同步」即可 3 秒同步全店含券到手价。
       </div>
       <div class="un-grid">
         <div class="un-fld"><label>AppKey</label><input id="unAppKey" placeholder="粘贴京东联盟开放平台 AppKey"></div>
@@ -6616,10 +6678,10 @@ def price_page(request: Request):
     </div>
     <div class="un-pane" data-up="script">
       <div class="un-steps">
-        <b>在开放平台审核期间，用日常 Chrome + Tampermonkey 油猴插件零风控同步真实到手价：</b><br>
+        <b>用日常 Chrome + Tampermonkey 油猴插件零风控被动回传真实到手价：</b><br>
         1. 浏览器安装 <b>Tampermonkey（篡改猴）</b> 扩展后，点下方按钮安装脚本；<br>
         2. <b>商品页模式</b>：以后你在 Chrome 点开任何京东商品页，脚本自动把真实 <code>到手价 + 满减券</code> 静默同步到本看板；<br>
-        3. <b>购物车批量模式（最强）</b>：把核心 30~50 个主力 SKU 加进购物车（不下单），每次点开 1 次购物车页，脚本 1 秒把这 50 个商品的真实含券到手价全量同步回来！
+        3. <b>购物车批量模式</b>：把核心 SKU 加进购物车（不下单），打开购物车页即可一次性同步全部真实含券到手价。
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
         <a class="btn" href="/api/price/userscript.user.js" target="_blank">安装油猴脚本 (.user.js)</a>
@@ -7069,42 +7131,47 @@ def api_price_top_probe_status():
 
 @app.post("/api/price/top-probe/run")
 async def api_price_top_probe_run(request: Request):
-    """立即触发一次 Top-N 多账号分片查商品页真实到手价（线程池启动，绝不阻塞事件循环）。"""
+    """立即触发下一批多账号分片查商品页真实到手价（线程池启动，绝不阻塞事件循环）。"""
     import asyncio
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
         body = {}
-    top_n = (body or {}).get("topN")
+    bs = (body or {}).get("batchSize") or (body or {}).get("topN")
     per_acc = (body or {}).get("perAccount")
-    force = bool((body or {}).get("force", True))
+    force_reset = bool((body or {}).get("forceReset", False))
     res = await asyncio.to_thread(
         itemprobe.start_top_sharded,
-        top_n=top_n, per_account=per_acc, force=force, log=_log_progress,
+        batch_size=bs, per_account=per_acc, force_reset=force_reset, log=_log_progress,
     )
     return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/price/top-probe/stop")
 def api_price_top_probe_stop():
-    """立刻停止正在运行的 Top-N 多账号分片查价任务。"""
+    """立刻停止正在运行的按天分批查价任务。"""
     res = itemprobe.stop_top_sharded(log=_log_progress)
     return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/price/top-probe/config")
 async def api_price_top_probe_config(request: Request):
-    """保存 Top-N 多账号自动分片查价配置。"""
+    """保存按天分批多账号自动查价配置，并重置下次抖动计划时间。"""
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
         body = {}
+    b = body or {}
     cfg = itemprobe.save_top_config(
-        enabled=(body or {}).get("enabled"),
-        top_n=(body or {}).get("topN"),
-        per_account=(body or {}).get("perAccount"),
-        interval_min=(body or {}).get("intervalMin"),
+        enabled=b.get("enabled"),
+        batch_size=b.get("batchSize") if b.get("batchSize") is not None else b.get("topN"),
+        per_account=b.get("perAccount"),
+        batch_interval_min=(b.get("batchIntervalMin")
+                            if b.get("batchIntervalMin") is not None else b.get("intervalMin")),
+        start_hour=b.get("startHour"),
+        max_daily_skus=b.get("maxDailySkus"),
     )
+    _daily_probe_state["next_at"] = 0.0
     return JSONResponse({"ok": True, "config": cfg}, headers={"Cache-Control": "no-store"})
 
 
@@ -11133,16 +11200,6 @@ def _sz_retry_loop() -> None:
             now = dt_now()
             if not (settings.SZ_RETRY_START_HOUR <= now.hour <= settings.SZ_RETRY_END_HOUR):
                 continue
-            # ①.6 Top30 多账号分片自动查商品页真实到手价（默认白天每 2 小时一次，每账号最多 6 个 SKU）
-            tp_cfg = itemprobe.load_top_config()
-            if (tp_cfg.get("enabled")
-                    and not itemprobe.shard_status().get("active")
-                    and time.time() - _sz_retry_state.get("top_probe_at", 0.0)
-                    >= int(tp_cfg.get("intervalMin") or 120) * 60):
-                _sz_retry_state["top_probe_at"] = time.time()
-                tpres = itemprobe.start_top_sharded(force=False, log=_log_progress)
-                if not tpres.get("ok"):
-                    _log_progress(f"Top 分账号自动查价未启动：{tpres.get('error')}")
             # ①.5 观察池低频自动查价（走独立联盟账号，不与 scrape_day 互斥；每 2 小时一次）
             wl_now = unionprice.load_watchlist()
             if (1 <= len(wl_now.get("skus") or []) <= 25
@@ -11194,6 +11251,80 @@ def _sz_retry_loop() -> None:
                 _log_progress(f"商智补抓未启动：{res.get('error')}")
         except Exception as exc:  # noqa: BLE001
             _log_progress(f"商智补抓异常：{type(exc).__name__}: {exc}")
+
+
+_daily_probe_state: dict = {"day": "", "next_at": 0.0}
+
+
+def _daily_probe_loop():
+    """按天分批查全店独立调度线程（24 小时在线，默认凌晨 2 点后随机抖动起步，
+    每批间隔 ±25% 随机抖动顺延查后 30 位，全店查完即自动停到明天）。
+    """
+    import random as _rnd
+    while True:
+        time.sleep(60)
+        try:
+            cfg = itemprobe.load_top_config()
+            if not cfg.get("enabled"):
+                _daily_probe_state["next_at"] = 0.0
+                itemprobe.set_next_run_at("")
+                continue
+            now = dt_now()
+            today = now.date().isoformat()
+            start_h = int(cfg.get("startHour", 2))
+            base_sec = max(30, int(cfg.get("batchIntervalMin") or 60)) * 60
+
+            # 还没到今天的起步小时：预约今天 startHour + 5~25 分钟随机抖动
+            if now.hour < start_h:
+                if _daily_probe_state.get("day") != today or not _daily_probe_state.get("next_at"):
+                    jitter_m = _rnd.randint(5, 25)
+                    tgt = now.replace(hour=start_h, minute=jitter_m, second=_rnd.randint(0, 59), microsecond=0)
+                    _daily_probe_state["day"] = today
+                    _daily_probe_state["next_at"] = tgt.timestamp()
+                    itemprobe.set_next_run_at(tgt.isoformat(timespec="seconds"))
+                continue
+
+            # 检查今日全店是否已全部查完
+            cov = itemprobe.daily_coverage(cfg.get("maxDailySkus"))
+            if cov.get("allDone"):
+                # 今天全部查完：预约明天 startHour + 5~25 分钟随机抖动，今天不再重复查
+                tomorrow = (now.date() + dt.timedelta(days=1)).isoformat()
+                if _daily_probe_state.get("day") != tomorrow:
+                    jitter_m = _rnd.randint(5, 25)
+                    tgt = (now + dt.timedelta(days=1)).replace(
+                        hour=start_h, minute=jitter_m, second=_rnd.randint(0, 59), microsecond=0)
+                    _daily_probe_state["day"] = tomorrow
+                    _daily_probe_state["next_at"] = tgt.timestamp()
+                    itemprobe.set_next_run_at(tgt.isoformat(timespec="seconds"))
+                continue
+
+            # 跨天或首次启动：安排随机抖动起步时间（避免整点或重启瞬间立刻打请求）
+            if _daily_probe_state.get("day") != today or not _daily_probe_state.get("next_at"):
+                init_delay = _rnd.uniform(5 * 60, 20 * 60) if now.hour == start_h else _rnd.uniform(3 * 60, 12 * 60)
+                nxt = time.time() + init_delay
+                _daily_probe_state["day"] = today
+                _daily_probe_state["next_at"] = nxt
+                nxt_dt = dt.datetime.fromtimestamp(nxt, tz=now.tzinfo)
+                itemprobe.set_next_run_at(nxt_dt.isoformat(timespec="seconds"))
+                continue
+
+            if time.time() < float(_daily_probe_state["next_at"]):
+                continue
+            if itemprobe.shard_status().get("active") or scrape_day.is_running():
+                continue
+
+            # 触发下一批（顺延查今日未查的 30 个 SKU）
+            tpres = itemprobe.start_top_sharded(force_reset=False, log=_log_progress)
+            if not tpres.get("ok"):
+                _log_progress(f"按天分批查价未启动：{tpres.get('error')}")
+            # 计算下一次顺延批次时间：基准间隔 ± 25% 随机抖动（如 60 分钟 → 45~75 分钟随机）
+            delay = _rnd.uniform(base_sec * 0.75, base_sec * 1.25)
+            nxt = time.time() + delay
+            _daily_probe_state["next_at"] = nxt
+            nxt_dt = dt.datetime.fromtimestamp(nxt, tz=now.tzinfo)
+            itemprobe.set_next_run_at(nxt_dt.isoformat(timespec="seconds"))
+        except Exception as exc:  # noqa: BLE001
+            _log_progress(f"按天分批查价调度异常：{type(exc).__name__}: {exc}")
 
 
 @app.on_event("startup")
@@ -11269,6 +11400,11 @@ def _startup():
             print("[webapp] 商智补抓已启动：白天每 "
                   f"{max(settings.SZ_RETRY_INTERVAL // 60, 1)} 分钟检查一次「0 行天」",
                   flush=True)
+        threading.Thread(target=_daily_probe_loop, name="daily-probe", daemon=True).start()
+        _dcfg = itemprobe.load_top_config()
+        print(f"[webapp] 按天分批查全店已启动：每日 {_dcfg['startHour']:02d}:00 后随机抖动起步，"
+              f"每 ~{_dcfg['batchIntervalMin']} 分钟(±25%抖动)顺延查 {_dcfg['batchSize']} 个",
+              flush=True)
     if settings.RUN_ON_START:
         rng = scrape_day.catchup_range()
         if rng is not None:
