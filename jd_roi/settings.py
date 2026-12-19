@@ -194,6 +194,10 @@ MIDMONTH_MINUTE = _env_int("JD_MIDMONTH_MINUTE", 10)
 ACTIVITY_PERF_ENABLED = _env_bool("JD_ACTIVITY_PERF_REFRESH", True)
 ACTIVITY_PERF_HOUR = _env_int("JD_ACTIVITY_PERF_HOUR", 9)
 ACTIVITY_PERF_MINUTE = _env_int("JD_ACTIVITY_PERF_MINUTE", 40)
+# 团长诊断今日实时：白天定时只拉「今日实时」（每账号 3 个轻量接口，不翻订单明细），
+# 配合页面「刷新今日实时」按钮，打开页面即可看到当天团长诊断数据。
+ACTIVITY_RT_ENABLED = _env_bool("JD_ACTIVITY_RT", True)
+ACTIVITY_RT_INTERVAL = _env_int("JD_ACTIVITY_RT_INTERVAL", 3600)  # 秒（默认 60 分钟）
 SZ_RETRY_START_HOUR = _env_int("JD_SZ_RETRY_START_HOUR", 8)
 SZ_RETRY_END_HOUR = _env_int("JD_SZ_RETRY_END_HOUR", 23)
 SZ_RETRY_INTERVAL = _env_int("JD_SZ_RETRY_INTERVAL", 3600)      # 秒
