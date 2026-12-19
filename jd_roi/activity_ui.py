@@ -1,0 +1,2017 @@
+# -*- coding: utf-8 -*-
+"""团长招商活动 · 统一工作台 UI（/activity）。
+
+设计目标：
+  1) 首屏即核心数据：默认直达「团长诊断 · 今日实时」，无需长距离下翻；
+  2) 吸顶统一控制栏：Tab（团长诊断 / 报名活动 / 报名日历）+ 时间快捷项 + 账号/团长筛选
+     固定在顶部导航下方，随时切换、AJAX 局部刷新，不再来回滚回页顶；
+  3) 深度融合今日实时：今日实时作为时间轴首个一级状态，完整呈现团长诊断的
+     出单概览、团长等级/标签、环比、调动推客数、商品效果评级与近 7 天每日明细。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import html as _html
+import json
+from urllib.parse import quote
+
+from . import activity, dailystore as ds, pop_orders, report2, settings
+
+
+def _e(s) -> str:
+    return _html.escape("" if s is None else str(s), quote=True)
+
+
+def _today() -> dt.date:
+    return settings.today()
+
+
+def _yesterday() -> dt.date:
+    return _today() - dt.timedelta(days=1)
+
+
+def _an(v, digits: int = 0) -> str:
+    try:
+        f = float(v or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if digits:
+        return f"{f:,.{digits}f}"
+    return f"{int(round(f)):,}"
+
+
+def _amoney(v) -> str:
+    return _an(v, 2)
+
+
+def _qoq_html(v, show: bool) -> str:
+    if not show or v is None:
+        return ""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return ""
+    cls = "up" if f > 0 else ("dn" if f < 0 else "")
+    sign = "+" if f > 0 else ""
+    return f'<span class="qoq {cls}">环比 {sign}{f:.1f}%</span>'
+
+
+_GRADE_CN = {1: "一级", 2: "二级", 3: "三级", 4: "四级", 5: "五级"}
+_EFF_LV = {
+    2: ("l2", "单量提升30%+"),
+    1: ("l1", "无明显改善"),
+    0: ("l0", "不达预期"),
+}
+
+
+def _act_sku_names(keys: list) -> dict:
+    names: dict = {}
+    for key in keys:
+        try:
+            days = ds.days_for(key, "sz_product")[-7:]
+        except Exception:  # noqa: BLE001
+            days = []
+        for day in reversed(days):
+            payload = ds.load_day(key, day, "sz_product") or {}
+            for r in payload.get("rows") or []:
+                sid = str(r.get("sku_id") or "").strip()
+                if sid and sid != "合计" and r.get("name"):
+                    names.setdefault(sid, str(r.get("name")))
+    return names
+
+
+def _act_status(start: str, end: str) -> tuple:
+    day = _today().isoformat()
+    if start and day < start:
+        return ("未开始", "wait")
+    if end and day > end:
+        return ("已结束", "end")
+    if start or end:
+        return ("进行中", "on")
+    return ("—", "end")
+
+
+def _fmt_rate_range(vals: list) -> str:
+    nums = sorted({round(float(v), 2) for v in vals if v not in (None, "")})
+    if not nums:
+        return "—"
+
+    def _f(v: float) -> str:
+        return f"{v:.1f}".rstrip("0").rstrip(".")
+
+    return f"{_f(nums[0])}%" if len(nums) == 1 else f"{_f(nums[0])}~{_f(nums[-1])}%"
+
+
+def _fmt_period(s: str, e: str) -> str:
+    if s and e and s == e:
+        return _e(s)
+    if s or e:
+        return f'{_e(s or "—")} ~ {_e(e or "—")}'
+    return "—"
+
+
+def _sku_link(sid: str, label: str | None = None, cls: str = "skulink",
+              title: str = "在新标签打开京东商品页") -> str:
+    s = str(sid or "").strip()
+    txt = _e(label if label is not None else s)
+    if not s or not s.isdigit():
+        return txt
+    return (f'<a class="{cls}" href="https://item.jd.com/{_e(s)}.html" '
+            f'target="_blank" rel="noopener noreferrer" '
+            f'onclick="event.stopPropagation()" title="{_e(title)}">{txt}</a>')
+
+
+ACTIVITY_CSS = """
+.act-wrap{max-width:1360px;margin:0 auto;padding:12px 24px 56px}
+/* 紧凑页头：单行标题 + 操作 */
+.act-head{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  padding:8px 0 12px}
+.act-head-l{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.act-head h1{margin:0;font-family:var(--serif);font-size:24px;font-weight:400;color:var(--ink);
+  letter-spacing:-.01em}
+.act-meta{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.act-head-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.act-more{position:relative}
+.act-more summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:4px;
+  height:32px;padding:0 11px;border-radius:8px;border:1px solid var(--hair);background:var(--canvas);
+  font-size:12.5px;color:var(--ink);user-select:none}
+.act-more summary::-webkit-details-marker{display:none}
+.act-more summary:hover{background:var(--soft)}
+.act-more-menu{position:absolute;right:0;top:calc(100% + 6px);min-width:210px;
+  background:var(--canvas);border:1px solid var(--hair);border-radius:10px;
+  box-shadow:var(--shadow-lift);padding:6px;z-index:90;display:flex;flex-direction:column;gap:2px}
+.act-more-menu a,.act-more-menu button{display:flex;align-items:center;justify-content:space-between;
+  width:100%;text-align:left;padding:7px 10px;border:none;border-radius:7px;background:transparent;
+  color:var(--ink);font-size:12.5px;text-decoration:none;cursor:pointer;font-family:inherit}
+.act-more-menu a:hover,.act-more-menu button:hover{background:var(--soft)}
+.act-more-menu .danger{color:var(--redink)}
+.act-more-menu .sep{height:1px;background:var(--hair2);margin:4px 6px}
+
+/* 吸顶统一控制栏：紧贴 62px 顶部导航下方 */
+.act-sticky{position:sticky;top:62px;z-index:55;background:rgba(250,249,245,.94);
+  -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
+  border-top:1px solid var(--hair);border-bottom:1px solid var(--hair);
+  margin:0 -24px 14px;padding:9px 24px}
+.act-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.act-bar-l,.act-bar-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* 主视图分段 Tab */
+.act-seg{display:inline-flex;padding:3px;border-radius:10px;background:var(--soft);
+  border:1px solid var(--hair);gap:2px}
+.act-seg button{border:none;background:transparent;padding:5px 13px;border-radius:7px;
+  font-size:12.5px;font-weight:500;color:var(--muted);cursor:pointer;display:inline-flex;
+  align-items:center;gap:6px;font-family:inherit;transition:all .12s}
+.act-seg button:hover{color:var(--ink)}
+.act-seg button.on{background:var(--canvas);color:var(--ink);font-weight:600;
+  box-shadow:0 1px 2px rgba(20,20,19,.08)}
+.act-seg .cnt{font-size:11px;font-weight:600;padding:0 5px;border-radius:9999px;
+  background:var(--soft);color:var(--muted)}
+.act-seg button.on .cnt{background:#f5ebe6;color:var(--primary)}
+
+/* 时间快捷胶囊 */
+.act-chips{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.act-chip{border:1px solid var(--hair);background:var(--canvas);color:var(--muted);
+  padding:4px 10px;border-radius:9999px;font-size:12px;cursor:pointer;display:inline-flex;
+  align-items:center;gap:5px;font-family:inherit;white-space:nowrap;transition:all .12s}
+.act-chip:hover{color:var(--ink);border-color:#cfc8bc}
+.act-chip.on{background:var(--ink);color:#fff;border-color:var(--ink);font-weight:600}
+.act-chip.rt.on{background:#1f6f3b;border-color:#1f6f3b;color:#fff}
+.act-chip .rtdot{width:6px;height:6px;border-radius:50%;background:#2ca857;display:inline-block}
+.act-chip.rt.on .rtdot{background:#9ef0ba}
+
+/* 紧凑下拉 & 日期 */
+.act-sel,.act-date,.act-inp{height:30px;border:1px solid var(--hair);border-radius:8px;
+  padding:0 9px;font-size:12.5px;background:var(--canvas);color:var(--ink);outline:none;
+  font-family:inherit}
+.act-sel:focus,.act-date:focus,.act-inp:focus{border-color:var(--primary);
+  box-shadow:0 0 0 3px rgba(196,90,59,.10)}
+.act-date{width:122px;padding:0 7px;font-variant-numeric:tabular-nums}
+.act-daterange{display:inline-flex;align-items:center;gap:4px}
+.act-daterange .sep{color:var(--muted2);font-size:12px}
+
+/* 抓取进度条 */
+.act-progress{display:none;align-items:center;justify-content:space-between;gap:12px;
+  padding:9px 14px;border-radius:10px;background:#fbf4ef;border:1px solid #ead2c3;
+  color:var(--ink);font-size:12.5px;margin-bottom:12px}
+.act-progress.show{display:flex}
+.act-progress .spin{width:12px;height:12px;border:2px solid #e0bfb0;border-top-color:var(--primary);
+  border-radius:50%;display:inline-block;animation:actspin .8s linear infinite;flex:none}
+@keyframes actspin{to{transform:rotate(360deg)}}
+
+/* 紧凑 KPI 条（5 列一屏） */
+.act-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.act-kpi{background:var(--canvas);border:1px solid var(--hair);border-radius:12px;
+  padding:12px 14px;display:flex;flex-direction:column;gap:3px}
+.act-kpi .lbl{font-size:11.5px;color:var(--muted);display:flex;align-items:center;
+  justify-content:space-between;gap:6px}
+.act-kpi .val{font-family:var(--serif);font-size:24px;line-height:1.15;color:var(--ink);
+  font-variant-numeric:tabular-nums}
+.act-kpi .sub{font-size:11.5px;color:var(--muted2);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.act-kpi.accent{border-color:#cfe6d6;background:linear-gradient(180deg,#f7fcf9 0%,var(--canvas) 100%)}
+
+/* 卡片与表格 */
+.act-card{background:var(--canvas);border:1px solid var(--hair);border-radius:12px;
+  padding:14px 16px;margin-bottom:12px}
+.act-card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  flex-wrap:wrap;margin-bottom:10px}
+.act-card-h h3{margin:0;font-size:14.5px;font-weight:600;color:var(--ink);
+  display:flex;align-items:center;gap:8px}
+.act-card-h .meta{font-size:12px;color:var(--muted)}
+.act-tblwrap{overflow:auto;max-height:460px;border-radius:8px}
+.act-tblwrap.tall{max-height:62vh}
+.act-tblwrap table{width:100%;border-collapse:collapse}
+.act-tblwrap th{position:sticky;top:0;z-index:2;background:var(--canvas);
+  border-bottom:1px solid var(--hair);padding:7px 9px;font-size:11.5px;font-weight:600;
+  color:var(--muted);white-space:nowrap}
+.act-tblwrap td{padding:7px 9px;font-size:12.5px;border-bottom:1px solid var(--hair2);
+  vertical-align:middle}
+.act-tblwrap tr:last-child td{border-bottom:none}
+.act-tblwrap td .sub{display:block;font-size:11px;color:var(--muted2);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+td.sku{max-width:300px}
+td.sku .nm,td.act .nm,td.union .nm{display:block;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-weight:500}
+td.act{max-width:250px}
+td.union{max-width:200px}
+td.acc,td.eff,td.fee,td.cnt{white-space:nowrap}
+tr.rowlink{cursor:pointer}
+tr.rowlink:hover td{background:var(--soft)}
+tr.selrow td{background:#fbf1eb}
+
+/* 徽章与环比 */
+.rtpill{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:9999px;
+  font-size:11px;font-weight:600;background:#e8f6ec;color:#1f6f3b;border:1px solid #c3e6ce;
+  white-space:nowrap}
+.rtpill .dot{width:6px;height:6px;border-radius:50%;background:#2ca857;display:inline-block}
+.acctag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;
+  background:var(--soft);color:var(--ink);border:1px solid var(--hair);white-space:nowrap}
+.cntb{display:inline-block;padding:1px 8px;border-radius:9999px;font-size:11px;
+  background:var(--soft);color:var(--strong);font-weight:500;white-space:nowrap}
+.tagb{display:inline-block;padding:1px 7px;border-radius:9999px;font-size:11px;font-weight:600;
+  white-space:nowrap}
+.tagb.on{background:var(--greenbg);color:var(--greenink)}
+.tagb.end{background:var(--soft);color:var(--muted)}
+.tagb.wait{background:var(--amberbg);color:var(--amberink)}
+.vgrade{display:inline-block;padding:0 5px;border-radius:4px;font-size:10.5px;font-weight:700;
+  background:#fff1e6;color:#c25216;border:1px solid #f5cba7;margin-left:5px;vertical-align:middle}
+.cptag{display:inline-block;padding:0 5px;border-radius:4px;font-size:10.5px;font-weight:500;
+  background:#fff0f0;color:#c93b3b;border:1px solid #f5c6c6;margin:2px 4px 0 0;white-space:nowrap}
+.efflv{display:inline-block;padding:0 5px;border-radius:4px;font-size:10.5px;font-weight:500;
+  margin-left:4px;white-space:nowrap}
+.efflv.l2{background:var(--greenbg);color:var(--greenink)}
+.efflv.l1{background:var(--amberbg);color:var(--amberink)}
+.efflv.l0{background:var(--redbg);color:var(--redink)}
+.qoq{display:block;font-size:11px;color:var(--muted2);white-space:nowrap}
+.qoq.up{color:#267a44}
+.qoq.dn{color:#b84336}
+.daybar{display:inline-flex;align-items:center;gap:6px;min-width:90px;justify-content:flex-end}
+.daybar .bar{width:56px;height:6px;border-radius:4px;background:var(--soft);overflow:hidden;flex:none}
+.daybar .bar i{display:block;height:100%;background:var(--primary);border-radius:4px}
+
+/* 诊断页内次级切换（出单团长 & 商品 / 每日数据） */
+.diag-subtabs{display:inline-flex;gap:4px;background:var(--soft);padding:2px;border-radius:8px;
+  border:1px solid var(--hair)}
+.diag-subtabs button{border:none;background:transparent;padding:3px 10px;border-radius:6px;
+  font-size:12px;color:var(--muted);cursor:pointer;font-family:inherit}
+.diag-subtabs button.on{background:var(--canvas);color:var(--ink);font-weight:600;
+  box-shadow:0 1px 2px rgba(0,0,0,.06)}
+
+/* 活动详情面板（在「报名活动」Tab 顶部原地展开） */
+.act-detail{background:var(--canvas);border:1.5px solid var(--primary);border-radius:12px;
+  padding:14px 16px;margin-bottom:14px;box-shadow:0 4px 18px rgba(196,90,59,.08)}
+.act-detail-h{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  flex-wrap:wrap;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--hair2)}
+.act-detail-h h3{margin:0;font-size:15px;font-weight:600;color:var(--ink)}
+
+/* 报名统计紧凑摘要条 */
+.act-statbar{display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:12.5px;
+  color:var(--muted);padding:8px 14px;background:var(--soft);border:1px solid var(--hair);
+  border-radius:10px;margin-bottom:12px}
+.act-statbar b{color:var(--ink);font-weight:600}
+
+/* 日历两栏紧凑布局 */
+.cal-grid{display:grid;grid-template-columns:auto 1fr;gap:24px;align-items:start}
+.hm{display:grid;grid-template-columns:52px repeat(7,36px);gap:5px;align-items:center}
+.hmhd{text-align:center;font-size:11px;color:var(--muted)}
+.hmwk{display:flex;flex-direction:column;align-items:center;font-size:11px;font-weight:600;
+  color:var(--strong);line-height:1.2;white-space:nowrap}
+.hmwk span{font-weight:400;color:var(--muted2);font-size:9.5px}
+.hmcell{display:flex;justify-content:center;align-items:center;width:36px;height:36px;
+  border-radius:7px;border:1px solid var(--hair);text-decoration:none;color:var(--ink);
+  background:var(--soft);cursor:pointer;font-size:11px;transition:transform .12s}
+.hmcell.lv0{background:var(--soft);color:var(--muted2)}
+.hmcell.lv1{background:#dcece1;border-color:#c7e0cf}
+.hmcell.lv2{background:#cfe6d5;border-color:#b4d9bf}
+.hmcell.lv3{background:#9ed3ac;border-color:#86c898}
+.hmcell.lv4{background:#5db872;border-color:#4aa463;color:#fff}
+.hmcell.today{box-shadow:inset 0 0 0 2px var(--primary)}
+.hmcell.sel{outline:2px solid var(--primary);outline-offset:2px}
+.hmcell.future{border-style:dashed}
+.hmcell:hover{transform:translateY(-1px)}
+.hmchart{display:flex;align-items:flex-end;gap:4px;height:112px;padding-top:16px}
+.hmbar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;min-width:0}
+.hmbar i{display:block;width:100%;max-width:26px;border-radius:3px 3px 0 0;background:var(--soft);
+  border:1px solid var(--hair);border-bottom:none}
+.hmbar i.lv1{background:#dcece1;border-color:#c7e0cf}
+.hmbar i.lv2{background:#cfe6d5;border-color:#b4d9bf}
+.hmbar i.lv3{background:#9ed3ac;border-color:#86c898}
+.hmbar i.lv4{background:#5db872;border-color:#4aa463}
+.hmbar i.today{box-shadow:inset 0 0 0 2px var(--primary)}
+.hmbar b{font-size:9.5px;font-weight:400;color:var(--muted2);line-height:14px}
+.hmbar .hmv{font-size:10px;font-weight:600;color:var(--muted);height:13px;line-height:13px}
+.hmleg{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--muted)}
+.hmleg i{display:block;width:12px;height:12px;border-radius:3px;border:1px solid var(--hair)}
+.hmleg i.lv0{background:var(--soft)}.hmleg i.lv1{background:#dcece1}
+.hmleg i.lv2{background:#cfe6d5}.hmleg i.lv3{background:#9ed3ac}.hmleg i.lv4{background:#5db872}
+
+/* 可折叠说明 */
+.act-foot-note{margin-top:14px;background:var(--canvas);border:1px solid var(--hair);
+  border-radius:10px;padding:10px 14px;font-size:12px;color:var(--muted);line-height:1.7}
+.act-foot-note summary{cursor:pointer;font-weight:600;color:var(--ink);user-select:none}
+.act-foot-note p{margin:6px 0 0}
+
+/* 推广团长 / 活动 / 源 SPU 标签 */
+.cpbtn{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:600;
+  background:#f5ebe6;color:var(--primary);border:1px solid #ead2c3;text-decoration:none;
+  cursor:pointer;margin:0 4px 2px 0;white-space:nowrap}
+.cpbtn:hover{background:var(--primary);color:#fff;border-color:var(--primary)}
+.actlnk{color:var(--muted);text-decoration:none;cursor:pointer;font-size:11px}
+.actlnk:hover{color:var(--primary);text-decoration:underline}
+.sputag{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;
+  background:var(--soft);color:var(--muted);border:1px dashed var(--hair);margin-left:4px;
+  white-space:nowrap;text-decoration:none}
+a.sputag:hover{color:var(--primary);border-color:var(--primary)}
+.skulink{color:var(--muted2);text-decoration:none;border-bottom:1px dashed var(--hair);
+  font-family:var(--mono)}
+.skulink:hover{color:var(--primary);border-bottom-color:var(--primary)}
+.nmlink{color:var(--ink);text-decoration:none}
+.nmlink:hover{color:var(--primary);text-decoration:underline}
+.speccnt{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;
+  background:#eef4ff;color:#2b5ca8;border:1px solid #cfe0fc;margin-left:4px;white-space:nowrap;cursor:help}
+
+/* 抓取账号配置弹窗 */
+.cfg-list{display:flex;flex-direction:column;gap:8px;margin:10px 0 14px}
+.cfg-item{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:10px 12px;border:1px solid var(--hair);border-radius:10px;cursor:pointer;background:var(--canvas)}
+.cfg-item:hover{background:var(--soft)}
+.cfg-item input{width:16px;height:16px;accent-color:var(--primary);cursor:pointer}
+.cfg-item-l{display:flex;align-items:center;gap:10px}
+.cfg-item-nm{font-weight:600;font-size:13.5px;color:var(--ink)}
+.cfg-item-sub{font-size:11.5px;color:var(--muted)}
+.cfg-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding-top:12px;border-top:1px solid var(--hair2);flex-wrap:wrap}
+
+@media(max-width:1080px){
+  .act-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .cal-grid{grid-template-columns:1fr}
+}
+@media(max-width:720px){
+  .act-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .act-sticky{margin:0 -12px 12px;padding:8px 12px}
+  .act-wrap{padding:8px 12px 48px}
+}
+"""
+
+
+ACT_JS = r"""
+(function(){
+  var TIMER = null;
+  var CTX = window.ACT_CTX || {};
+
+  function showProgress(text, active){
+    var el = document.getElementById('actProgress');
+    var tx = document.getElementById('actProgressTxt');
+    if(!el || !tx) return;
+    tx.textContent = text || '';
+    el.classList.toggle('show', !!text);
+    var sp = el.querySelector('.spin');
+    if(sp) sp.style.display = active ? 'inline-block' : 'none';
+  }
+
+  function setBtns(disabled, activeMode){
+    var map = [
+      ['actRtBtn', 'realtime', '刷新今日实时'],
+      ['actRunBtn', 'incremental', '增量同步']
+    ];
+    map.forEach(function(item){
+      var b = document.getElementById(item[0]);
+      if(!b) return;
+      b.disabled = !!disabled;
+      b.textContent = (disabled && activeMode === item[1]) ? '抓取中…' : item[2];
+    });
+  }
+
+  function buildQS(over){
+    var p = {};
+    Object.keys(CTX).forEach(function(k){ p[k] = CTX[k]; });
+    Object.keys(over || {}).forEach(function(k){ p[k] = over[k]; });
+    var out = [];
+    ['tab','account','union','days','start','end','since','q','hm','day','act','sku'].forEach(function(k){
+      var v = p[k];
+      if(v !== '' && v !== null && v !== undefined){
+        out.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+      }
+    });
+    return out.join('&');
+  }
+
+  function syncToolbarUI(){
+    // 更新吸顶栏 Tab / 时间胶囊 / 下拉框 / 日期框状态
+    document.querySelectorAll('.act-seg button[data-tab]').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-tab') === (CTX.tab || 'diag'));
+    });
+    document.querySelectorAll('.act-chip[data-days]').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-days') === (CTX.days || ''));
+    });
+    var accEl = document.getElementById('barAccount');
+    if(accEl && accEl.value !== (CTX.account || '')) accEl.value = CTX.account || '';
+    var uniEl = document.getElementById('barUnion');
+    if(uniEl && uniEl.value !== (CTX.union || '')) uniEl.value = CTX.union || '';
+    var sEl = document.getElementById('barStart');
+    var eEl = document.getElementById('barEnd');
+    if(sEl && CTX.start) sEl.value = CTX.start;
+    if(eEl && CTX.end) eEl.value = CTX.end;
+  }
+
+  window.actNav = function(over, opts){
+    opts = opts || {};
+    var next = {};
+    Object.keys(CTX).forEach(function(k){ next[k] = CTX[k]; });
+    Object.keys(over || {}).forEach(function(k){ next[k] = over[k]; });
+    if('start' in (over || {}) || 'end' in (over || {})){
+      if(!('days' in (over || {}))) next.days = '';
+    } else if('days' in (over || {}) && over.days){
+      next.start = '';
+      next.end = '';
+    }
+    var qs = buildQS(next);
+    var body = document.getElementById('actBody');
+    if(!body) return;
+    body.style.opacity = '.45';
+    fetch('/api/activity/view?' + qs)
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        body.innerHTML = j.html || '';
+        body.style.opacity = '1';
+        if(j.ctx){
+          CTX = j.ctx;
+          window.ACT_CTX = CTX;
+        }
+        syncToolbarUI();
+        // 更新 Tab 徽标数字 & 顶部实时时间
+        if(j.counts){
+          var c1 = document.getElementById('tabCntAct');
+          if(c1) c1.textContent = j.counts.activities;
+          var c2 = document.getElementById('tabCntCal');
+          if(c2) c2.textContent = j.counts.calendar;
+        }
+        if(j.rtLabel !== undefined){
+          var rl = document.getElementById('headRtMeta');
+          if(rl) rl.innerHTML = j.rtLabel;
+        }
+        try{
+          var newQs = buildQS(CTX);
+          var url = window.location.pathname + (newQs ? '?' + newQs : '');
+          window.history.replaceState(null, '', url);
+        }catch(e){}
+        if(opts.scrollTop){
+          window.scrollTo({top: 0, behavior: 'smooth'});
+        }
+      })
+      .catch(function(){ body.style.opacity = '1'; });
+  };
+
+  window.actTab = function(tab){
+    window.actNav({tab: tab}, {scrollTop: true});
+  };
+  window.actRange = function(d){
+    window.actNav({days: String(d), start: '', end: ''});
+  };
+  window.actRangeCustom = function(){
+    var s = document.getElementById('barStart');
+    var e = document.getElementById('barEnd');
+    if(!s || !e || !s.value || !e.value) return;
+    window.actNav({start: s.value, end: e.value, days: ''});
+  };
+  window.actPickDay = function(day){
+    if(!day) return;
+    window.actNav({tab: 'diag', act: '', start: day, end: day, days: ''}, {scrollTop: true});
+  };
+  window.actFilterChange = function(){
+    var acc = document.getElementById('barAccount');
+    var uni = document.getElementById('barUnion');
+    window.actNav({
+      account: acc ? acc.value : '',
+      union: uni ? uni.value : ''
+    });
+  };
+  window.actOpenActivity = function(aid, s, e){
+    var over = {tab: 'signups', act: aid, sku: ''};
+    if(s && e){ over.start = s; over.end = e; over.days = ''; }
+    window.actNav(over, {scrollTop: true});
+  };
+  window.actCloseActivity = function(){
+    window.actNav({act: '', sku: ''});
+  };
+  window.actSeeCaptain = function(uid){
+    window.actNav({tab: 'signups', union: uid, act: ''}, {scrollTop: true});
+  };
+  window.actCalDay = function(d){
+    window.actNav({tab: 'calendar', day: (CTX.day === d ? '' : d)});
+  };
+  window.actCalMode = function(m){
+    window.actNav({tab: 'calendar', hm: m, day: ''});
+  };
+  window.actSinceChange = function(val){
+    if(!val) return;
+    window.actNav({since: val});
+  };
+
+  // 抓取控制
+  window.actRun = function(mode){
+    mode = mode || 'incremental';
+    var more = document.getElementById('actMoreMenu');
+    if(more) more.removeAttribute('open');
+    if(mode === 'full'){
+      if(!confirm('强制回刷将忽略本地缓存，重新拉取近 15 天全部订单明细与团长诊断（约数分钟）。确认继续？')){
+        return;
+      }
+    }
+    var qs = 'mode=' + encodeURIComponent(mode);
+    if(mode === 'full') qs += '&force=1';
+    if(mode === 'realtime' && CTX.account) qs += '&account=' + encodeURIComponent(CTX.account);
+    setBtns(true, mode);
+    showProgress(mode === 'realtime' ? '正在刷新今日实时团长诊断（约 5~20 秒）…' : '已提交增量同步任务…', true);
+    fetch('/api/activity/run?' + qs, {method:'POST'}).then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j.ok){
+          showProgress('启动失败：' + (j.error || '未知错误'), false);
+          setBtns(false, '');
+          return;
+        }
+        if(TIMER) clearInterval(TIMER);
+        TIMER = setInterval(poll, 2200);
+      }).catch(function(e){
+        showProgress('启动失败：' + e, false);
+        setBtns(false, '');
+      });
+  };
+  function poll(){
+    fetch('/api/activity/status').then(function(r){ return r.json(); }).then(function(s){
+      if(s.active){
+        setBtns(true, s.mode || 'incremental');
+        showProgress('抓取中：' + (s.progress || '执行中…'), true);
+        return;
+      }
+      if(TIMER){ clearInterval(TIMER); TIMER = null; }
+      setBtns(false, '');
+      if(s.error){ showProgress('抓取失败：' + s.error, false); return; }
+      showProgress('刷新完成，正在更新数据…', false);
+      window.actNav({});
+      setTimeout(function(){ showProgress('', false); }, 1800);
+    }).catch(function(){});
+  }
+  if(window.ACT_RUNNING){
+    setBtns(true, window.ACT_RUN_MODE || 'incremental');
+    TIMER = setInterval(poll, 2200);
+  }
+
+  // 前端即时文本搜索（支持「；」或、「：」与）
+  function matchTokens(hay, q){
+    if(!q) return true;
+    var t = String(hay || '').toLowerCase();
+    var groups = String(q).split(/[：:]/);
+    for(var g = 0; g < groups.length; g++){
+      var part = groups[g].trim();
+      if(!part) continue;
+      var words = part.split(/[；;]/).map(function(x){ return x.trim().toLowerCase(); })
+                    .filter(function(x){ return x; });
+      if(!words.length) continue;
+      var hit = false;
+      for(var w = 0; w < words.length; w++){
+        if(t.indexOf(words[w]) >= 0){ hit = true; break; }
+      }
+      if(!hit) return false;
+    }
+    return true;
+  }
+
+  window.actFilterRows = function(){
+    var box = document.getElementById('signupQ');
+    var tb = document.getElementById('signupBody');
+    if(!box || !tb) return;
+    var q = (box.value || '').trim().toLowerCase();
+    var rs = tb.querySelectorAll('tr[data-act]'), n = 0;
+    for(var i = 0; i < rs.length; i++){
+      var tr = rs[i];
+      var hay = (tr.getAttribute('data-search') || tr.innerText || '').toLowerCase();
+      var ok = matchTokens(hay, q);
+      tr.style.display = ok ? '' : 'none';
+      if(ok) n++;
+    }
+    var c = document.getElementById('signupCount');
+    if(c) c.textContent = n;
+    var empty = document.getElementById('signupNoMatch');
+    if(empty) empty.style.display = (rs.length > 0 && n === 0) ? '' : 'none';
+  };
+
+  window.actFilterSkuRows = function(){
+    var box = document.getElementById('skuEffectQ');
+    var ab = document.getElementById('skuAccFilter');
+    var tb = document.getElementById('skuEffectBody');
+    if(!tb) return;
+    var q = box ? (box.value || '').trim().toLowerCase() : '';
+    var acc = ab ? (ab.value || '').trim() : '';
+    var rs = tb.querySelectorAll('tr[data-sku-row="1"]');
+    var vis = 0, total = rs.length, sOrd = 0, sGmv = 0, sFee = 0;
+    for(var i = 0; i < rs.length; i++){
+      var tr = rs[i];
+      var rAcc = tr.getAttribute('data-acc') || '';
+      var hay = (tr.getAttribute('data-search') || tr.innerText || '').toLowerCase();
+      var ok = (!acc || rAcc === acc) && matchTokens(hay, q);
+      tr.style.display = ok ? '' : 'none';
+      if(ok){
+        vis++;
+        sOrd += parseFloat(tr.getAttribute('data-orders') || '0') || 0;
+        sGmv += parseFloat(tr.getAttribute('data-gmv') || '0') || 0;
+        sFee += parseFloat(tr.getAttribute('data-fee') || '0') || 0;
+      }
+    }
+    var c = document.getElementById('skuEffectCount');
+    if(c) c.textContent = (q || acc) ? (vis + ' / ' + total) : String(total);
+    var empty = document.getElementById('skuNoMatch');
+    if(empty) empty.style.display = (total > 0 && vis === 0) ? '' : 'none';
+    var sumEl = document.getElementById('skuFilterSum');
+    if(sumEl){
+      if((q || acc) && vis > 0){
+        var roi = sFee > 0 ? (sGmv / sFee).toFixed(2) : '—';
+        sumEl.textContent = '筛选合计：' + Math.round(sOrd).toLocaleString() + ' 单 · GMV '
+          + sGmv.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})
+          + ' · 费用 '
+          + sFee.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})
+          + ' · ROI ' + roi;
+        sumEl.style.display = '';
+      } else {
+        sumEl.textContent = '';
+        sumEl.style.display = 'none';
+      }
+    }
+  };
+
+  // 抓取账号配置弹窗
+  window.actOpenCfg = function(){
+    var m = document.getElementById('actCfgModal');
+    if(!m) return;
+    m.classList.add('open');
+    var list = document.getElementById('actCfgList');
+    if(list) list.innerHTML = '<div class="hint">加载账号列表…</div>';
+    fetch('/api/activity/config').then(function(r){ return r.json(); }).then(function(j){
+      if(!list || !j.ok) return;
+      var html = '';
+      (j.accounts || []).forEach(function(a){
+        var active = a.recentOrders > 0;
+        var badge = active
+          ? '<span class="tagb on">近15天 ' + a.recentOrders + ' 单</span>'
+          : '<span class="tagb end">近15天 0 单</span>';
+        var sub = '报名库存 ' + (a.signupRows || 0) + ' 条';
+        html += '<label class="cfg-item" data-orders="' + (a.recentOrders || 0) + '">'
+          + '<div class="cfg-item-l">'
+          + '<input type="checkbox" name="cfgAcc" value="' + a.key + '"' + (a.enabled ? ' checked' : '') + '>'
+          + '<div><div class="cfg-item-nm">' + a.label + '</div><div class="cfg-item-sub">' + sub + '</div></div>'
+          + '</div>' + badge + '</label>';
+      });
+      list.innerHTML = html || '<div class="hint">暂无可用账号</div>';
+    }).catch(function(){
+      if(list) list.innerHTML = '<div class="warn">加载失败，请重试</div>';
+    });
+  };
+  window.actCloseCfg = function(){
+    var m = document.getElementById('actCfgModal');
+    if(m) m.classList.remove('open');
+  };
+  window.actCfgSelectActive = function(){
+    var items = document.querySelectorAll('#actCfgList .cfg-item');
+    var any = false;
+    items.forEach(function(el){
+      var ord = parseInt(el.getAttribute('data-orders') || '0', 10);
+      if(ord > 0) any = true;
+    });
+    items.forEach(function(el){
+      var cb = el.querySelector('input[type="checkbox"]');
+      var ord = parseInt(el.getAttribute('data-orders') || '0', 10);
+      if(cb) cb.checked = any ? (ord > 0) : true;
+    });
+  };
+  window.actCfgSelectAll = function(){
+    document.querySelectorAll('#actCfgList input[type="checkbox"]').forEach(function(cb){ cb.checked = true; });
+  };
+  window.actSaveCfg = function(){
+    var keys = [];
+    document.querySelectorAll('#actCfgList input[type="checkbox"]:checked').forEach(function(cb){
+      keys.push(cb.value);
+    });
+    if(!keys.length){
+      alert('请至少选择 1 个抓取账号');
+      return;
+    }
+    var btn = document.getElementById('actCfgSaveBtn');
+    if(btn){ btn.disabled = true; btn.textContent = '保存中…'; }
+    fetch('/api/activity/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({accounts: keys})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(btn){ btn.disabled = false; btn.textContent = '保存配置'; }
+      if(!j.ok){ alert(j.error || '保存失败'); return; }
+      var cfgBtn = document.getElementById('actCfgBtn');
+      if(cfgBtn && j.total) cfgBtn.textContent = '抓取账号 ' + (j.accounts || []).length + '/' + j.total;
+      window.actCloseCfg();
+      showProgress('已保存抓取账号配置（共 ' + (j.accounts || []).length + ' 个账号），后续实时刷新与增量同步生效', false);
+      setTimeout(function(){ showProgress('', false); }, 3000);
+    }).catch(function(e){
+      if(btn){ btn.disabled = false; btn.textContent = '保存配置'; }
+      alert('保存失败：' + e);
+    });
+  };
+})();
+"""
+
+
+def _resolve_range(q_start: str, q_end: str, q_days: str, today_meta: dict) -> tuple[str, str, str]:
+    today = _today()
+    today_iso = today.isoformat()
+    yday_iso = _yesterday().isoformat()
+    if q_start and q_end:
+        s, e = ds.norm_day(q_start), ds.norm_day(q_end)
+        if s == today_iso and e == today_iso:
+            dp = "today"
+        elif s == yday_iso and e == yday_iso:
+            dp = "1"
+        else:
+            dp = ""
+        return s, e, dp
+    if q_days in ("today", "0"):
+        return today_iso, today_iso, "today"
+    if q_days:
+        n = max(int(q_days), 1)
+        e_d = _yesterday()
+        s_d = e_d - dt.timedelta(days=n - 1)
+        return s_d.isoformat(), e_d.isoformat(), str(n)
+    if today_meta.get("hasData"):
+        return today_iso, today_iso, "today"
+    return yday_iso, yday_iso, "1"
+
+
+def _pick_slot(cands: list, day: str):
+    if len(cands) == 1:
+        return cands[0]
+    for c in cands:
+        s0, e0 = c.get("start") or "", c.get("end") or ""
+        if s0 and e0 and s0 <= day <= e0:
+            return c
+    try:
+        d0 = dt.date.fromisoformat(day)
+    except ValueError:
+        return cands[0]
+
+    def _dist(c):
+        s0, e0 = c.get("start") or "", c.get("end") or ""
+        try:
+            ds0 = dt.date.fromisoformat(s0) if s0 else d0
+            de0 = dt.date.fromisoformat(e0) if e0 else ds0
+        except ValueError:
+            return (99999, 1)
+        if ds0 <= d0 <= de0:
+            return (0, 0)
+        if d0 > de0:
+            return ((d0 - de0).days, 0)
+        return ((ds0 - d0).days, 1)
+
+    return min(cands, key=_dist)
+
+
+def _compute(params: dict) -> dict:
+    keys = [a["key"] for a in settings.ad_accounts()]
+    labels = {a["key"]: (a.get("label") or a["key"]) for a in settings.ad_accounts()}
+    sel = (params.get("account") or "").strip()
+    acc_keys = [sel] if sel in keys else keys
+
+    today_iso = _today().isoformat()
+    yday_iso = _yesterday().isoformat()
+    today_meta = activity.today_perf_meta(acc_keys)
+
+    q_start = (params.get("start") or "").strip()
+    q_end = (params.get("end") or "").strip()
+    q_days = (params.get("days") or "").strip()
+    start, end, days_param = _resolve_range(q_start, q_end, q_days, today_meta)
+    single_day = (start == end)
+    is_today = (start == today_iso and end == today_iso)
+
+    tab = (params.get("tab") or "").strip()
+    act_sel = (params.get("act") or "").strip()
+    sku_sel = (params.get("sku") or "").strip()
+    if tab not in ("diag", "signups", "calendar"):
+        tab = "signups" if act_sel else "diag"
+
+    since = (params.get("since") or "").strip() or (_today() - dt.timedelta(days=90)).isoformat()
+    kw = (params.get("q") or "").strip()
+    union_sel = (params.get("union") or "").strip()
+    hm_mode = params.get("hm") if params.get("hm") in ("start", "signup") else "start"
+    day_sel = (params.get("day") or "").strip()
+
+    signups = activity.load_signups(acc_keys, since=since)
+    acts = activity.load_activities(acc_keys)
+    items, unions = acts.get("items") or {}, acts.get("unions") or {}
+    sku_names = _act_sku_names(acc_keys)
+
+    # 团长下拉选项
+    union_opts: dict = {}
+    for r in signups:
+        uid = str(r.get("cpUnionId") or "")
+        if uid:
+            union_opts[uid] = r.get("cpUnionName") or (unions.get(uid) or {}).get("name") or uid
+    for uid, u in unions.items():
+        union_opts.setdefault(uid, u.get("name") or uid)
+
+    # 过滤报名记录
+    filtered = []
+    for r in signups:
+        if union_sel and str(r.get("cpUnionId") or "") != union_sel:
+            continue
+        name = sku_names.get(str(r.get("skuId"))) or ""
+        hay = " ".join(str(r.get(x) or "") for x in
+                       ("skuId", "activityName", "activityId", "cpUnionName", "accountLabel"))
+        if kw and not pop_orders.match_query(hay + " " + name, kw):
+            continue
+        filtered.append((r, name))
+
+    def _hm_day(r) -> str:
+        return str(r.get("optTime") or "")[:10] if hm_mode == "signup" else str(r.get("startDate") or "")
+
+    hm_counts: dict = {}
+    for r, _n in filtered:
+        d = _hm_day(r)
+        if d:
+            hm_counts[d] = hm_counts.get(d, 0) + 1
+
+    # 聚合报名活动（一行一个活动）
+    def _group_signups(src_rows: list) -> list:
+        gmap: dict = {}
+        for idx, (r, name) in enumerate(src_rows):
+            aid = str(r.get("activityId") or "").strip() or f"_row_{idx}"
+            g = gmap.get(aid)
+            if g is None:
+                info = items.get(aid) or {}
+                uid = str(r.get("cpUnionId") or info.get("cpUnionId") or "").strip()
+                uname = (r.get("cpUnionName") or (unions.get(uid) or {}).get("name") or "").strip()
+                g = {
+                    "activityId": aid,
+                    "activityName": str(r.get("activityName") or info.get("title") or "").strip(),
+                    "official": bool(r.get("official")),
+                    "cpUnionId": uid, "cpUnionName": uname,
+                    "actStart": str(r.get("actStart") or info.get("startTime") or "").strip(),
+                    "actEnd": str(r.get("actEnd") or info.get("endTime") or "").strip(),
+                    "accounts": [], "skus": [], "skuSeen": set(),
+                    "rowCount": 0, "latestOpt": "",
+                    "starts": [], "ends": [], "commissions": [], "serviceFees": [],
+                }
+                gmap[aid] = g
+            g["rowCount"] += 1
+            if r.get("official"):
+                g["official"] = True
+            if not g["activityName"] and r.get("activityName"):
+                g["activityName"] = str(r.get("activityName")).strip()
+            if not g["cpUnionId"] and r.get("cpUnionId"):
+                g["cpUnionId"] = str(r.get("cpUnionId")).strip()
+            if not g["cpUnionName"]:
+                uid = g["cpUnionId"]
+                g["cpUnionName"] = (r.get("cpUnionName")
+                                    or (unions.get(uid) or {}).get("name") or "").strip()
+            acc_lab = str(r.get("accountLabel") or labels.get(r.get("account"), "") or "").strip()
+            if acc_lab and acc_lab not in g["accounts"]:
+                g["accounts"].append(acc_lab)
+            sid = str(r.get("skuId") or "").strip()
+            if sid and sid not in g["skuSeen"]:
+                g["skuSeen"].add(sid)
+                g["skus"].append((sid, name or str(r.get("skuName") or "").strip()))
+            opt = str(r.get("optTime") or "")
+            if opt > g["latestOpt"]:
+                g["latestOpt"] = opt
+            if r.get("startDate"):
+                g["starts"].append(str(r.get("startDate")))
+            if r.get("endDate"):
+                g["ends"].append(str(r.get("endDate")))
+            if r.get("commission") not in (None, ""):
+                g["commissions"].append(r.get("commission"))
+            if r.get("serviceFee") not in (None, ""):
+                g["serviceFees"].append(r.get("serviceFee"))
+        return sorted(gmap.values(), key=lambda x: x["latestOpt"], reverse=True)
+
+    act_groups = _group_signups(filtered)
+    cal_rows = [(r, n) for r, n in filtered if not day_sel or _hm_day(r) == day_sel]
+    cal_groups = _group_signups(cal_rows) if day_sel else []
+
+    # 最近状态
+    last_state = {}
+    for k in acc_keys:
+        st = activity._read(activity.acct_dir(k) / "state.json", {}) if k else {}
+        if st.get("lastRun") and (not last_state.get("lastRun") or st["lastRun"] > last_state["lastRun"]):
+            last_state = st
+
+    # ---- 构建各 Tab 内容 ----
+    body_html = ""
+    if tab == "diag":
+        body_html = _render_diag_tab(
+            acc_keys=acc_keys, labels=labels, unions=unions, signups=signups,
+            sku_names=sku_names, union_sel=union_sel,
+            start=start, end=end, single_day=single_day, is_today=is_today,
+            today_iso=today_iso, yday_iso=yday_iso,
+        )
+    elif tab == "signups":
+        body_html = _render_signups_tab(
+            acc_keys=acc_keys, labels=labels, items=items, unions=unions,
+            signups=signups, filtered=filtered, act_groups=act_groups,
+            sku_names=sku_names, act_sel=act_sel, sku_sel=sku_sel,
+            start=start, end=end, since=since, kw=kw, union_sel=union_sel,
+        )
+    else:
+        body_html = _render_calendar_tab(
+            filtered=filtered, hm_counts=hm_counts, hm_mode=hm_mode,
+            day_sel=day_sel, cal_groups=cal_groups, today_iso=today_iso,
+        )
+
+    tm_at = str(today_meta.get("fetchedAt") or "")
+    tm_hhmm = tm_at[11:16] if len(tm_at) >= 16 else ""
+    if today_meta.get("hasData"):
+        rt_label = (f'<span class="rtpill"><i class="dot"></i>今日实时'
+                    f'{(" · " + _e(tm_hhmm) + " 更新") if tm_hhmm else ""}</span>'
+                    f'<span>今日 {_an(today_meta["order"])} 单 · GMV {_amoney(today_meta["gmv"])}</span>')
+    elif tm_hhmm:
+        rt_label = f'<span class="rtpill"><i class="dot"></i>今日实时 · {_e(tm_hhmm)} 更新（暂未出单）</span>'
+    else:
+        rt_label = '<span>今日尚未刷新实时数据</span>'
+
+    ctx = {
+        "tab": tab, "account": sel, "union": union_sel,
+        "days": days_param, "start": start, "end": end,
+        "since": since, "q": kw, "hm": hm_mode, "day": day_sel,
+        "act": act_sel, "sku": sku_sel,
+    }
+    return {
+        "html": body_html,
+        "ctx": ctx,
+        "keys": keys,
+        "labels": labels,
+        "acc_keys": acc_keys,
+        "union_opts": union_opts,
+        "last_state": last_state,
+        "rt_label": rt_label,
+        "counts": {
+            "activities": len(act_groups),
+            "calendar": sum(hm_counts.values()),
+        },
+        "start": start,
+        "end": end,
+        "sel": sel,
+        "union_sel": union_sel,
+        "tab": tab,
+        "days_param": days_param,
+    }
+
+
+def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
+                     sku_names: dict, union_sel: str,
+                     start: str, end: str, single_day: bool, is_today: bool,
+                     today_iso: str, yday_iso: str) -> str:
+    perf = activity.load_perf(acc_keys, start, end)
+    days = perf.get("days") or []
+    tot = {"click": 0.0, "order": 0.0, "gmv": 0.0, "fee": 0.0, "promoters": 0}
+    cp_map: dict = {}
+    sku_map: dict = {}
+    daily: dict = {}
+    latest_at = ""
+    spu_captains: dict = {}  # (acct_k, spu_id) -> {uid: uname}
+    cap_spus: dict = {}      # (acct_k, uid) -> set[spu_id]
+
+    # 若筛了单个团长，反查该团长报名的 SKU 用于高亮/过滤商品
+    union_skus: set = set()
+    if union_sel:
+        for r in signups:
+            if str(r.get("cpUnionId") or "") == union_sel and r.get("skuId"):
+                union_skus.add(str(r["skuId"]))
+
+    for d in days:
+        s = d.get("summary") or {}
+        acct_k = str(d.get("account") or "")
+        day = str(d.get("date") or "")
+        fa = str(d.get("fetchedAt") or "")
+        if fa > latest_at:
+            latest_at = fa
+        cur = daily.setdefault(day, {
+            "click": 0.0, "order": 0.0, "gmv": 0.0, "fee": 0.0,
+            "cpCnt": 0, "skuCnt": 0, "unionCnt": 0, "fetchedAt": "",
+        })
+        if fa > cur["fetchedAt"]:
+            cur["fetchedAt"] = fa
+        if not union_sel:
+            tot["click"] += float(s.get("clickCnt") or 0)
+            tot["order"] += float(s.get("inOrderCnt") or 0)
+            tot["promoters"] += int(s.get("inOrderUnionCnt") or 0)
+            cur["click"] += float(s.get("clickCnt") or 0)
+            cur["order"] += float(s.get("inOrderCnt") or 0)
+            cur["cpCnt"] += int(s.get("inOrderCpUnionCnt") or 0)
+            cur["skuCnt"] += int(s.get("inOrderSkuCnt") or 0)
+            cur["unionCnt"] += int(s.get("inOrderUnionCnt") or 0)
+
+        for row in d.get("cp") or []:
+            uid = str(row.get("cpUnionId") or "")
+            if union_sel and uid != union_sel:
+                continue
+            k_au = (acct_k, uid)
+            uinfo = unions.get(uid) or {}
+            e = cp_map.setdefault(k_au, {
+                "uid": uid, "account": acct_k,
+                "accountLabel": labels.get(acct_k, acct_k),
+                "name": row.get("cpUnionName") or uinfo.get("name") or uid,
+                "grade": uinfo.get("unionGrade"), "tags": [],
+                "click": 0.0, "order": 0.0, "gmv": 0.0, "fee": 0.0,
+                "skus": set(), "skuCnt": 0, "promoters": 0, "qoq": {}, "rows": 0,
+            })
+            e["rows"] += 1
+            c_clk = float(row.get("clickCnt") or 0)
+            c_ord = float(row.get("estimateOrderCnt") or 0)
+            c_gmv = float(row.get("estimateGMV") or 0)
+            c_fee = float(row.get("estimateFee") or 0)
+            c_pro = int(row.get("inOrderUnionCnt") or 0)
+            e["click"] += c_clk
+            e["order"] += c_ord
+            e["gmv"] += c_gmv
+            e["fee"] += c_fee
+            e["promoters"] += c_pro
+            e["skuCnt"] = max(e["skuCnt"], int(row.get("inOrderSkuCnt") or 0))
+            for tg in row.get("tags") or []:
+                if tg and tg not in e["tags"]:
+                    e["tags"].append(str(tg))
+            for spu in row.get("spuList") or []:
+                sp_s = str(spu)
+                e["skus"].add(sp_s)
+                spu_captains.setdefault((acct_k, sp_s), {})[uid] = e["name"]
+                cap_spus.setdefault((acct_k, uid), set()).add(sp_s)
+                if union_sel:
+                    union_skus.add(sp_s)
+            if single_day and e["rows"] == 1:
+                e["qoq"] = {
+                    "click": row.get("clickCntQoq"),
+                    "order": row.get("estimateOrderCntQoq"),
+                    "gmv": row.get("estimateGMVQoq"),
+                    "fee": row.get("estimateFeeQoq"),
+                    "roi": row.get("roiQoq"),
+                }
+            elif e["rows"] > 1:
+                e["qoq"] = {}
+            if union_sel:
+                tot["click"] += c_clk
+                tot["order"] += c_ord
+                tot["gmv"] += c_gmv
+                tot["fee"] += c_fee
+                tot["promoters"] += c_pro
+                cur["click"] += c_clk
+                cur["order"] += c_ord
+                cur["gmv"] += c_gmv
+                cur["fee"] += c_fee
+                cur["cpCnt"] = 1
+                cur["skuCnt"] = max(cur["skuCnt"], int(row.get("inOrderSkuCnt") or 0))
+                cur["unionCnt"] += c_pro
+
+        day_gmv = 0.0
+        day_fee = 0.0
+        for row in d.get("sku") or []:
+            sid = str(row.get("skuId") or "")
+            spu = str(row.get("spuId") or "")
+            if union_sel and sid not in union_skus and spu not in union_skus:
+                continue
+            k_as = (acct_k, sid)
+            e = sku_map.setdefault(k_as, {
+                "account": acct_k,
+                "accountLabel": labels.get(acct_k, acct_k),
+                "skuId": sid,
+                "spuId": spu or sid,
+                "name": row.get("skuName") or sku_names.get(sid) or sid,
+                "click": 0.0, "order": 0.0, "gmv": 0.0, "fee": 0.0,
+                "unionCnt": 0, "effectLevel": None, "qoq": {}, "rows": 0,
+            })
+            e["rows"] += 1
+            e["click"] += float(row.get("clickCnt") or 0)
+            e["order"] += float(row.get("estimateOrderCnt") or 0)
+            gmv_v = float(row.get("estimateGMV") or 0)
+            fee_v = float(row.get("estimateFee") or 0)
+            e["gmv"] += gmv_v
+            e["fee"] += fee_v
+            day_gmv += gmv_v
+            day_fee += fee_v
+            e["unionCnt"] = max(e["unionCnt"], int(row.get("promoteCpUnionCnt") or 0))
+            if row.get("effectLevel") is not None:
+                e["effectLevel"] = row.get("effectLevel")
+            if single_day and e["rows"] == 1:
+                e["qoq"] = {
+                    "click": row.get("clickCntQoq"),
+                    "order": row.get("estimateOrderCntQoq"),
+                    "gmv": row.get("estimateGMVQoq"),
+                    "fee": row.get("estimateFeeQoq"),
+                    "roi": row.get("roiQoq"),
+                }
+            elif e["rows"] > 1:
+                e["qoq"] = {}
+        if not union_sel:
+            cur["gmv"] += day_gmv
+            cur["fee"] += day_fee
+            tot["gmv"] += day_gmv
+            tot["fee"] += day_fee
+
+    roi = (tot["gmv"] / tot["fee"]) if tot["fee"] else 0.0
+    n_order_union = len({k_au[1] for k_au, e in cp_map.items() if e["order"] > 0})
+    n_order_sku = len({k_as[1] for k_as, e in sku_map.items() if e["order"] > 0})
+    rt_hhmm = latest_at[11:16] if len(latest_at) >= 16 else ""
+
+    warn_html = ""
+    if not days:
+        if is_today:
+            warn_html = ('<div class="warn">今天还没有抓过实时团长诊断。点击右上角「刷新今日实时」'
+                         '（仅调 3 个轻量接口，约 5~20 秒完成）。</div>')
+        else:
+            warn_html = ('<div class="warn">本地暂无该区间的团长诊断数据，可点「增量同步」补齐。</div>')
+    elif union_sel:
+        unm = (unions.get(union_sel) or {}).get("name") or union_sel
+        warn_html = (f'<div class="act-statbar"><span>当前已筛选团长：<b>{_e(unm)}</b>'
+                     f'（概览与出单团长为该团长精确数据；商品表按该团长关联商品过滤）</span>'
+                     '<button class="btn ghost mini" type="button" '
+                     'onclick="actNav({union:\'\'})">清除团长筛选</button></div>')
+
+    # 5 KPI 卡片
+    kpi_cls = "act-kpi accent" if is_today else "act-kpi"
+    period_sub = (f"今日实时 · {rt_hhmm} 更新" if (is_today and rt_hhmm)
+                  else (f"{start} 单日（含环比）" if single_day else f"{start} ~ {end}"))
+    rt_badge = '<span class="rtpill"><i class="dot"></i>实时</span>' if is_today else ""
+    kpis_html = (
+        '<div class="act-kpis">'
+        f'<div class="{kpi_cls}"><div class="lbl">点击量{rt_badge}</div>'
+        f'<div class="val">{_an(tot["click"])}</div>'
+        f'<div class="sub">出单团长 {n_order_union} · 出单推客 {_an(tot["promoters"])}</div></div>'
+        f'<div class="{kpi_cls}"><div class="lbl">引入订单量</div>'
+        f'<div class="val">{_an(tot["order"])}</div>'
+        f'<div class="sub">出单商品 {n_order_sku}</div></div>'
+        f'<div class="{kpi_cls}"><div class="lbl">预估 GMV</div>'
+        f'<div class="val">{_amoney(tot["gmv"])}</div>'
+        f'<div class="sub">{_e(period_sub)}</div></div>'
+        f'<div class="{kpi_cls}"><div class="lbl">预估总费用</div>'
+        f'<div class="val">{_amoney(tot["fee"])}</div>'
+        '<div class="sub">佣金 + 团长服务费</div></div>'
+        f'<div class="{kpi_cls}"><div class="lbl">ROI</div>'
+        f'<div class="val">{_an(roi, 2) if tot["fee"] else "—"}</div>'
+        '<div class="sub">GMV ÷ 预估费用</div></div>'
+        '</div>')
+
+    # 出单团长表
+    cp_rows = sorted(cp_map.items(), key=lambda kv: (-kv[1]["gmv"], -kv[1]["order"]))
+    cp_trs = []
+    for (_ak, uid), e in cp_rows:
+        qoq = e.get("qoq") or {}
+        show_q = single_day and bool(qoq)
+        grade_n = e.get("grade")
+        g_html = (f'<span class="vgrade">V{int(grade_n)} '
+                  f'{_GRADE_CN.get(int(grade_n), "")}</span>') if grade_n else ""
+        t_html = ('<div>' + "".join(f'<span class="cptag">{_e(t)}</span>' for t in e["tags"]) + '</div>'
+                  if e.get("tags") else "")
+        c_roi = (e["gmv"] / e["fee"]) if e["fee"] else 0.0
+        sku_n = max(e["skuCnt"], len(e["skus"]))
+        cp_trs.append(
+            f'<tr class="rowlink" onclick="actSeeCaptain(\'{_e(uid)}\')" title="点击查看该团长的报名活动">'
+            f'<td class="l union"><b>{_e(e["name"])}</b>{g_html}{t_html}'
+            f'<span class="sub">ID {_e(uid)}</span></td>'
+            f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
+            f'<td class="n">{_an(e["click"])}{_qoq_html(qoq.get("click"), show_q)}</td>'
+            f'<td class="n">{_an(e["order"])}{_qoq_html(qoq.get("order"), show_q)}</td>'
+            f'<td class="n">{_amoney(e["gmv"])}{_qoq_html(qoq.get("gmv"), show_q)}</td>'
+            f'<td class="n">{_amoney(e["fee"])}{_qoq_html(qoq.get("fee"), show_q)}</td>'
+            f'<td class="n"><b>{_an(c_roi, 2) if e["fee"] else "—"}</b>'
+            f'{_qoq_html(qoq.get("roi"), show_q)}</td>'
+            f'<td class="n">{sku_n}</td>'
+            f'<td class="n">{_an(e["promoters"])}</td></tr>')
+    cp_body = "".join(cp_trs) or (
+        '<tr><td colspan="9" class="l hint" style="padding:18px">当前区间暂无出单团长数据</td></tr>')
+    cp_card = (
+        '<div class="act-card">'
+        '<div class="act-card-h">'
+        f'<h3>出单团长 <span class="cntb">{len(cp_rows)}</span></h3>'
+        '<span class="meta">点击任意团长行 → 直接查看该团长报名活动'
+        + (' · 单日展示京东原生环比' if single_day else '') + '</span>'
+        '</div>'
+        '<div class="act-tblwrap"><table><thead><tr>'
+        '<th class="l">团长信息</th><th class="l">账号</th><th class="n">点击量</th>'
+        '<th class="n">预估订单量</th><th class="n">预估 GMV</th><th class="n">预估总费用</th>'
+        '<th class="n">ROI</th><th class="n">出单商品</th><th class="n">调动推客数</th>'
+        f'</tr></thead><tbody>{cp_body}</tbody></table></div></div>')
+
+    # ---- 商品效果表：整合 SPU→实际报名SKU映射 + 推广团长(cp.spuList) + 活动/佣金/生效期 ----
+    spu_map = activity.load_spu_map(acc_keys)
+    # 补充全量商品名词典（商智 + SPU 成员表 + 历史订单明细）
+    rich_names = dict(sku_names)
+    for info in spu_map.values():
+        for sid, nm in (info.get("names") or {}).items():
+            if sid and nm:
+                rich_names.setdefault(str(sid), str(nm))
+
+    # 索引报名记录：按 (account, skuId) 和 (account, cpUnionId)
+    signup_by_as: dict = {}
+    signup_by_au: dict = {}
+    for r in signups:
+        ak = str(r.get("account") or "").strip()
+        sid = str(r.get("skuId") or "").strip()
+        uid = str(r.get("cpUnionId") or "").strip()
+        if sid:
+            signup_by_as.setdefault((ak, sid), []).append(r)
+        if uid:
+            signup_by_au.setdefault((ak, uid), []).append(r)
+
+    def _is_active_rec(r: dict) -> bool:
+        s0 = str(r.get("startDate") or "")
+        e0 = str(r.get("endDate") or "")
+        if not (s0 or e0):
+            return False
+        return (s0 <= end) and ((e0 or "9999-99-99") >= start)
+
+    sku_rows = sorted(sku_map.values(), key=lambda e: (-e["gmv"], -e["order"]))
+
+    # Pass 1：基于 SPU 成员表（spu_map.json / spu_skus.json / 直接 ID）精确关联实际报名 SKU
+    matched_recs: dict = {}        # (ak, spu) -> list[signup_rec]
+    claimed_skus: set = set()      # (ak, uid, skuId)
+    for e in sku_rows:
+        ak = e["account"]
+        spu = e.get("spuId") or e["skuId"]
+        prom_uids = set((spu_captains.get((ak, spu)) or {}).keys())
+        members = set((spu_map.get(spu) or {}).get("skus") or set()) | {spu, e["skuId"]}
+        cands = []
+        for msid in members:
+            cands.extend(signup_by_as.get((ak, msid)) or [])
+        if not cands:
+            continue
+        active_c = [r for r in cands if _is_active_rec(r)]
+        pool = active_c or cands
+        if prom_uids:
+            by_prom = [r for r in pool if str(r.get("cpUnionId") or "") in prom_uids]
+            if by_prom:
+                pool = by_prom
+        matched_recs[(ak, spu)] = pool
+        for r in pool:
+            claimed_skus.add((ak, str(r.get("cpUnionId") or ""), str(r.get("skuId") or "")))
+
+    # Pass 2：本地 SPU 成员表尚未覆盖到的 SPU，用「同账号 × 同推广团长」的在期报名做唯一/兜底反推
+    # （如大东客仅推 1 个 SPU 对应三色彩椒、买手妈妈仅推 1 个 SPU 对应红彩椒、牧羊人剩余 1 个 SPU 对应皂角米）
+    for (ak, uid), spus_set in cap_spus.items():
+        unmatched_spus = [sp for sp in spus_set
+                          if (ak, sp) in sku_map and (ak, sp) not in matched_recs]
+        if not unmatched_spus:
+            continue
+        cap_active = [
+            r for r in (signup_by_au.get((ak, uid)) or [])
+            if _is_active_rec(r)
+            and (ak, uid, str(r.get("skuId") or "")) not in claimed_skus
+        ]
+        if not cap_active:
+            continue
+        if len(unmatched_spus) == 1:
+            sp = unmatched_spus[0]
+            matched_recs[(ak, sp)] = cap_active
+            for r in cap_active:
+                claimed_skus.add((ak, uid, str(r.get("skuId") or "")))
+        else:
+            # 多个未匹配 SPU 时，用标题共有中文词做辅助唯一匹配
+            still_sp = []
+            used_sids: set = set()
+            for sp in unmatched_spus:
+                orig_nm = str((sku_map.get((ak, sp)) or {}).get("name") or "")
+                hits = []
+                for r in cap_active:
+                    rsid = str(r.get("skuId") or "")
+                    if rsid in used_sids:
+                        continue
+                    rnm = rich_names.get(rsid, "")
+                    # 匹配商品核心词（如 彩椒/花生/西兰苔/雪燕/皂角/黄芪/番茄/娃娃菜）
+                    tokens = [t for t in ("彩椒", "圆椒", "西兰苔", "花生", "皂角", "桃胶",
+                                          "雪燕", "黄芪", "番茄", "娃娃菜", "玉米", "菌", "土豆")
+                              if t in orig_nm and t in rnm]
+                    if tokens:
+                        hits.append(r)
+                if hits:
+                    matched_recs[(ak, sp)] = hits
+                    for r in hits:
+                        used_sids.add(str(r.get("skuId") or ""))
+                        claimed_skus.add((ak, uid, str(r.get("skuId") or "")))
+                else:
+                    still_sp.append(sp)
+            rem_recs = [r for r in cap_active if str(r.get("skuId") or "") not in used_sids]
+            if len(still_sp) == 1 and rem_recs:
+                matched_recs[(ak, still_sp[0])] = rem_recs
+
+    sku_accs: list = []
+    sku_trs = []
+    for e in sku_rows:
+        ak = e["account"]
+        spu = e.get("spuId") or e["skuId"]
+        orig_name = e["name"]
+        if e["accountLabel"] and e["accountLabel"] not in sku_accs:
+            sku_accs.append(e["accountLabel"])
+
+        recs = matched_recs.get((ak, spu)) or []
+        # 排序：若源 SPU 本身也在报名中优先排第一（避免多规格同 SPU 时误用另一个品作主标题），其次按最新报名时间
+        recs_sorted = sorted(
+            recs,
+            key=lambda r: (1 if str(r.get("skuId") or "") == spu else 0, str(r.get("optTime") or "")),
+            reverse=True,
+        )
+        enrolled_skus: list = []
+        seen_esku: set = set()
+        for r in recs_sorted:
+            rsid = str(r.get("skuId") or "").strip()
+            if not rsid or rsid in seen_esku:
+                continue
+            seen_esku.add(rsid)
+            rnm = rich_names.get(rsid) or str(r.get("skuName") or "").strip() or orig_name
+            enrolled_skus.append((rsid, rnm, r))
+
+        if enrolled_skus:
+            primary_sid, primary_name, _pr = enrolled_skus[0]
+            disp_name = primary_name
+            disp_sid = primary_sid
+            ss = sorted({str(r.get("startDate")) for r in recs if r.get("startDate")})
+            ee = sorted({str(r.get("endDate")) for r in recs if r.get("endDate")})
+            s0, e0 = (ss[0] if ss else ""), (ee[-1] if ee else "")
+        else:
+            disp_name = orig_name
+            disp_sid = e["skuId"]
+            s0, e0 = "", ""
+
+        # 推广团长（优先团长诊断 cp.spuList 精确关联，其次报名记录里的团长）
+        cap_dict = dict(spu_captains.get((ak, spu)) or {})
+        for r in recs_sorted:
+            ruid = str(r.get("cpUnionId") or "").strip()
+            if ruid and ruid not in cap_dict:
+                cap_dict[ruid] = (r.get("cpUnionName")
+                                  or (unions.get(ruid) or {}).get("name") or ruid)
+        cap_pills = "".join(
+            f'<a class="cpbtn" href="javascript:void(0)" '
+            f'onclick="actSeeCaptain(\'{_e(uid)}\');return false;" '
+            f'title="点击查看 {_e(unm)} 的报名活动">{_e(unm)}</a>'
+            for uid, unm in cap_dict.items()
+        )
+        # 关联活动（带佣金+服务费，点击直接展开该活动订单明细）
+        act_links = []
+        seen_aid: set = set()
+        for r in recs_sorted:
+            aid = str(r.get("activityId") or "").strip()
+            if not aid or aid in seen_aid:
+                continue
+            seen_aid.add(aid)
+            anm = str(r.get("activityName") or aid).strip()
+            cm = r.get("commission")
+            sf = r.get("serviceFee")
+            rate_s = ""
+            if cm not in (None, ""):
+                rate_s = f" · {cm:g}%" + (f"+{sf:g}%" if sf not in (None, "") else "")
+            rs0, re0 = str(r.get("startDate") or ""), str(r.get("endDate") or "")
+            act_links.append(
+                f'<a class="actlnk" href="javascript:void(0)" '
+                f'onclick="actOpenActivity(\'{_e(aid)}\',\'{_e(rs0)}\',\'{_e(re0)}\');return false;" '
+                f'title="点击查看活动「{_e(anm)}」精确订单明细">{_e(anm)}{_e(rate_s)}</a>')
+        if not cap_pills:
+            cap_pills = f'<span class="hint" style="margin:0">{e["unionCnt"]} 个团长</span>'
+        prom_sub = ('<span class="sub">' + " / ".join(act_links[:2]) + '</span>') if act_links else ""
+        prom_cell = f'<div>{cap_pills}</div>{prom_sub}'
+
+        # 商品列：真实报名 SKU + 同 SPU 多报名 SKU 明细提示 + 源 SPU 溯源 + 效果评级
+        extra_html = ""
+        other_sub = ""
+        if len(enrolled_skus) > 1:
+            tip_specs = "；".join(
+                f"SKU {sid} {nm}（{r.get('commission', '')}%+{r.get('serviceFee', '')}%）"
+                for sid, nm, r in enrolled_skus
+            )
+            extra_html = f'<span class="speccnt" title="{_e(tip_specs)}">同SPU共 {len(enrolled_skus)} 个报名SKU</span>'
+            others = []
+            for sid, nm, _r in enrolled_skus[1:3]:
+                short_nm = nm.replace("京鲜生", "").replace("甄选", "").replace("精选", "").strip()[:14]
+                others.append(
+                    f'{_e(short_nm)}({_sku_link(sid, title=f"打开京东商品页：{nm}")})'
+                )
+            if len(enrolled_skus) > 3:
+                others.append(f"等{len(enrolled_skus)}个")
+            other_sub = f'<span class="sub" title="{_e(tip_specs)}">含：{" · ".join(others)}</span>'
+        spu_note = ""
+        if disp_sid != spu:
+            spu_tip = f"京东团长诊断按 SPU 汇总，点击打开源主品：{orig_name}（SPU {spu}）"
+            spu_note = _sku_link(spu, label=f"源SPU {spu}", cls="sputag", title=spu_tip)
+        lv = e.get("effectLevel")
+        lv_html = (f'<span class="efflv {_EFF_LV[lv][0]}">{_EFF_LV[lv][1]}</span>'
+                   if lv in _EFF_LV else "")
+
+        anames_txt = " / ".join(dict.fromkeys(str(r.get("activityName") or "") for r in recs if r.get("activityName")))
+        eff_html = f'<span title="{_e(anames_txt)}">{_fmt_period(s0, e0)}</span>' if (s0 or e0) else '—'
+        qoq = e.get("qoq") or {}
+        show_q = single_day and bool(qoq)
+        s_txt = " ".join(p for p in (
+            disp_name, orig_name, disp_sid, spu, e["accountLabel"], s0, e0, anames_txt,
+            " ".join(cap_dict.values()),
+            " ".join(f"{sid} {nm}" for sid, nm, _r in enrolled_skus),
+        ) if p).lower()
+        name_lnk = _sku_link(disp_sid, label=disp_name, cls="nmlink", title=f"打开京东商品页：{disp_name}")
+        sid_lnk = _sku_link(disp_sid)
+        sku_trs.append(
+            f'<tr data-sku-row="1" data-acc="{_e(e["accountLabel"])}"'
+            f' data-search="{_e(s_txt)}"'
+            f' data-orders="{e["order"]:.0f}" data-gmv="{e["gmv"]:.2f}" data-fee="{e["fee"]:.2f}">'
+            f'<td class="l sku"><span class="nm" title="{_e(disp_name)}">{name_lnk}</span>'
+            f'<span class="sub">SKU {sid_lnk}{extra_html}{spu_note}{lv_html}</span>{other_sub}</td>'
+            f'<td class="l" style="max-width:210px">{prom_cell}</td>'
+            f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
+            f'<td class="l eff">{eff_html}</td>'
+            f'<td class="n">{_an(e["click"])}{_qoq_html(qoq.get("click"), show_q)}</td>'
+            f'<td class="n">{_an(e["order"])}{_qoq_html(qoq.get("order"), show_q)}</td>'
+            f'<td class="n">{_amoney(e["gmv"])}{_qoq_html(qoq.get("gmv"), show_q)}</td>'
+            f'<td class="n">{_amoney(e["fee"])}{_qoq_html(qoq.get("fee"), show_q)}</td>'
+            f'<td class="n"><b>{_an(e["gmv"] / e["fee"], 2) if e["fee"] else "—"}</b>'
+            f'{_qoq_html(qoq.get("roi"), show_q)}</td></tr>')
+    if sku_trs:
+        sku_trs.append('<tr id="skuNoMatch" style="display:none"><td colspan="9" class="l hint" '
+                       'style="padding:18px">没有匹配的商品</td></tr>')
+        sku_body = "".join(sku_trs)
+    else:
+        sku_body = '<tr><td colspan="9" class="l hint" style="padding:18px">当前区间暂无商品出单数据</td></tr>'
+    sku_acc_sel = (
+        '<select id="skuAccFilter" class="act-sel" onchange="actFilterSkuRows()">'
+        '<option value="">全部账号</option>'
+        + "".join(f'<option value="{_e(a)}">{_e(a)}</option>' for a in sku_accs)
+        + '</select>'
+    ) if len(sku_accs) > 1 else ""
+    sku_card = (
+        '<div class="act-card">'
+        '<div class="act-card-h">'
+        f'<h3>商品效果 <span class="cntb" id="skuEffectCount">{len(sku_rows)}</span>'
+        '<span class="meta">已自动关联实际报名 SKU 与推广团长/活动</span>'
+        '<span class="meta" id="skuFilterSum" style="color:var(--primary);display:none"></span></h3>'
+        f'<div style="display:flex;gap:8px;align-items:center">{sku_acc_sel}'
+        '<input id="skuEffectQ" class="act-inp" style="width:240px" placeholder="搜商品 / SKU / 团长 / 活动…" '
+        'oninput="actFilterSkuRows()"></div>'
+        '</div>'
+        '<div class="act-tblwrap"><table><thead><tr>'
+        '<th class="l">实际报名商品</th><th class="l">推广团长 / 活动</th><th class="l">账号</th>'
+        '<th class="l">生效时间</th><th class="n">点击量</th><th class="n">预估订单</th>'
+        '<th class="n">预估 GMV</th><th class="n">预估费用</th><th class="n">ROI</th>'
+        f'</tr></thead><tbody id="skuEffectBody">{sku_body}</tbody></table></div></div>')
+
+    # 每日数据表（单日视图自动附带近 7 天含今日，点击任意天直接切到当天团长诊断）
+    if single_day and not union_sel:
+        tbl_end = max(end, today_iso)
+        tbl_start = (dt.date.fromisoformat(tbl_end) - dt.timedelta(days=6)).isoformat()
+        extra_perf = activity.load_perf(acc_keys, tbl_start, tbl_end)
+        tbl_daily: dict = {}
+        for d in extra_perf.get("days") or []:
+            s = d.get("summary") or {}
+            day = str(d.get("date") or "")
+            fa = str(d.get("fetchedAt") or "")
+            c = tbl_daily.setdefault(day, {
+                "click": 0.0, "order": 0.0, "gmv": 0.0, "fee": 0.0,
+                "cpCnt": 0, "skuCnt": 0, "unionCnt": 0, "fetchedAt": "",
+            })
+            c["click"] += float(s.get("clickCnt") or 0)
+            c["order"] += float(s.get("inOrderCnt") or 0)
+            c["cpCnt"] += int(s.get("inOrderCpUnionCnt") or 0)
+            c["skuCnt"] += int(s.get("inOrderSkuCnt") or 0)
+            c["unionCnt"] += int(s.get("inOrderUnionCnt") or 0)
+            c["gmv"] += sum(float(r.get("estimateGMV") or 0) for r in d.get("sku") or [])
+            c["fee"] += sum(float(r.get("estimateFee") or 0) for r in d.get("sku") or [])
+            if fa > c["fetchedAt"]:
+                c["fetchedAt"] = fa
+        tbl_span = list(reversed(ds.day_span(tbl_start, tbl_end)))
+        tbl_title = "每日数据（近 7 天含今日）"
+    else:
+        tbl_daily = daily
+        tbl_span = list(reversed(ds.day_span(start, end)))
+        tbl_title = f"每日数据（{start} ~ {end}）"
+
+    max_od = max([v.get("order", 0) for v in tbl_daily.values()] or [0]) or 1
+    d_trs = []
+    for day in tbl_span:
+        v = tbl_daily.get(day) or {}
+        od = float(v.get("order") or 0)
+        clk = float(v.get("click") or 0)
+        gmv = float(v.get("gmv") or 0)
+        fee = float(v.get("fee") or 0)
+        d_roi = (gmv / fee) if fee else 0.0
+        w = 0 if not od else max(int(round(od / max_od * 100)), 4)
+        fa = str(v.get("fetchedAt") or "")
+        is_sel = (single_day and day == start)
+        tag = ""
+        if day == today_iso:
+            hhmm = fa[11:16] if len(fa) >= 16 else ""
+            tag = f' <span class="rtpill"><i class="dot"></i>实时{(" " + hhmm) if hhmm else ""}</span>'
+        elif day == yday_iso:
+            tag = ' <span class="tagb on">昨天</span>'
+        upd = _e(fa[5:16].replace("T", " ")) if fa else "未抓取"
+        meta = f'{int(v.get("cpCnt") or 0)} 团长 · {int(v.get("skuCnt") or 0)} 品 · {int(v.get("unionCnt") or 0)} 推客'
+        d_trs.append(
+            f'<tr class="rowlink{" selrow" if is_sel else ""}" onclick="actPickDay(\'{_e(day)}\')">'
+            f'<td class="l mono">{_e(day)}{tag}</td>'
+            f'<td class="n">{_an(clk)}</td>'
+            f'<td class="n"><span class="daybar"><span>{_an(od)}</span>'
+            f'<span class="bar"><i style="width:{w}%"></i></span></span></td>'
+            f'<td class="n">{_amoney(gmv)}</td>'
+            f'<td class="n">{_amoney(fee)}</td>'
+            f'<td class="n"><b>{_an(d_roi, 2) if fee else "—"}</b></td>'
+            f'<td class="n" style="white-space:nowrap">{meta}</td>'
+            f'<td class="n" style="white-space:nowrap;color:var(--muted2)">{upd}</td></tr>')
+    daily_card = (
+        '<div class="act-card">'
+        f'<div class="act-card-h"><h3>{tbl_title}</h3>'
+        '<span class="meta">点击任意日期行 → 立即切换查看当天团长诊断与环比</span></div>'
+        '<div class="act-tblwrap"><table><thead><tr>'
+        '<th class="l">日期</th><th class="n">点击量</th><th class="n">引入订单</th>'
+        '<th class="n">预估 GMV</th><th class="n">预估总费用</th><th class="n">ROI</th>'
+        '<th class="n">团长 / 商品 / 推客</th><th class="n">数据时间</th>'
+        f'</tr></thead><tbody>{"".join(d_trs)}</tbody></table></div></div>')
+
+    return warn_html + kpis_html + cp_card + sku_card + daily_card
+
+
+def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
+                            items: dict, unions: dict, signups: list,
+                            sku_names: dict, start: str, end: str) -> str:
+    act_all = [r for r in signups if str(r.get("activityId")) == act_sel]
+    act_info = items.get(act_sel) or {}
+    act_title = act_info.get("title") or (act_all[0].get("activityName") if act_all else "") or act_sel
+    act_union_ids = {str(r.get("cpUnionId")) for r in act_all if r.get("cpUnionId")}
+    if act_info.get("cpUnionId"):
+        act_union_ids.add(str(act_info["cpUnionId"]))
+    unames = "、".join((unions.get(u) or {}).get("name") or u for u in sorted(act_union_ids)) or "—"
+    period = ""
+    if act_info.get("startTime") or act_info.get("endTime"):
+        period = f" · 活动期 {act_info.get('startTime') or '?'} ~ {act_info.get('endTime') or '?'}"
+
+    odata = activity.load_orders(acc_keys, start, end)
+    order_cov = len({x.get("date") for x in odata.get("days") or []})
+    tot = {"orders": 0, "qty": 0, "gmv": 0.0, "fee": 0.0, "cosFee": 0.0, "cpFee": 0.0}
+    entries: list = []
+    if order_cov:
+        for x in odata["days"]:
+            a = (x.get("acts") or {}).get(act_sel)
+            if not a:
+                continue
+            acct_k = str(x.get("account") or "")
+            day = str(x.get("date") or "")
+            day_fee = float(a.get("cosFee") or 0) + float(a.get("cpFee") or 0)
+            tot["orders"] += int(a.get("orders") or 0)
+            tot["qty"] += int(a.get("qty") or 0)
+            tot["gmv"] += float(a.get("gmv") or 0)
+            tot["fee"] += day_fee
+            tot["cosFee"] += float(a.get("cosFee") or 0)
+            tot["cpFee"] += float(a.get("cpFee") or 0)
+            for sid, sk in (a.get("skus") or {}).items():
+                sid = str(sid)
+                o_cos = float(sk.get("cosFee") or 0)
+                o_cp = float(sk.get("cpFee") or 0)
+                entries.append({
+                    "account": acct_k, "day": day, "skuId": sid,
+                    "name": sk.get("name") or sku_names.get(sid) or sid,
+                    "orders": int(sk.get("orders") or 0), "qty": int(sk.get("qty") or 0),
+                    "gmv": float(sk.get("gmv") or 0), "cosFee": o_cos, "cpFee": o_cp,
+                    "fee": o_cos + o_cp,
+                })
+
+    # 按「账号 × SKU × 生效时间」归集
+    slot_map: dict = {}
+    slots_by_as: dict = {}
+    for r in act_all:
+        sid = str(r.get("skuId") or "").strip()
+        if not sid:
+            continue
+        ak = str(r.get("account") or "").strip()
+        s0, e0 = str(r.get("startDate") or "").strip(), str(r.get("endDate") or "").strip()
+        sk = (ak, sid, s0, e0)
+        row = slot_map.get(sk)
+        if row is None:
+            row = {
+                "account": ak, "accountLabel": str(r.get("accountLabel") or labels.get(ak, ak) or "—"),
+                "skuId": sid, "name": sku_names.get(sid) or str(r.get("skuName") or "").strip() or sid,
+                "start": s0, "end": e0, "commissions": [], "serviceFees": [],
+                "orders": 0, "qty": 0, "gmv": 0.0, "cosFee": 0.0, "cpFee": 0.0, "fee": 0.0,
+            }
+            slot_map[sk] = row
+            slots_by_as.setdefault((ak, sid), []).append(row)
+        if r.get("commission") not in (None, ""):
+            row["commissions"].append(r.get("commission"))
+        if r.get("serviceFee") not in (None, ""):
+            row["serviceFees"].append(r.get("serviceFee"))
+
+    for oe in entries:
+        k_as = (oe["account"], oe["skuId"])
+        cands = slots_by_as.get(k_as)
+        if cands:
+            target = _pick_slot(cands, oe["day"])
+        else:
+            sk = (oe["account"], oe["skuId"], "", "")
+            target = slot_map.get(sk)
+            if target is None:
+                target = {
+                    "account": oe["account"],
+                    "accountLabel": labels.get(oe["account"], oe["account"]) or "—",
+                    "skuId": oe["skuId"],
+                    "name": oe["name"] or sku_names.get(oe["skuId"]) or oe["skuId"],
+                    "start": "", "end": "", "commissions": [], "serviceFees": [],
+                    "orders": 0, "qty": 0, "gmv": 0.0, "cosFee": 0.0, "cpFee": 0.0, "fee": 0.0,
+                }
+                slot_map[sk] = target
+                slots_by_as.setdefault(k_as, []).append(target)
+        if oe["name"] and (target["name"] == target["skuId"] or not target["name"]):
+            target["name"] = oe["name"]
+        target["orders"] += oe["orders"]
+        target["qty"] += oe["qty"]
+        target["gmv"] += oe["gmv"]
+        target["cosFee"] += oe["cosFee"]
+        target["cpFee"] += oe["cpFee"]
+        target["fee"] += oe["fee"]
+
+    srows = sorted(slot_map.values(), key=lambda e: (-e["gmv"], -e["orders"], e["start"] or ""))
+    act_roi = (tot["gmv"] / tot["fee"]) if tot["fee"] else 0.0
+    out_skus = sum(1 for e in srows if e["orders"] > 0)
+
+    trs = []
+    for e in srows:
+        nm_lnk = _sku_link(e["skuId"], label=e["name"], cls="nmlink", title=f'打开京东商品页：{e["name"]}')
+        id_lnk = _sku_link(e["skuId"])
+        trs.append(
+            '<tr>'
+            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{nm_lnk}</span>'
+            f'<span class="sub">SKU {id_lnk}</span></td>'
+            f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
+            f'<td class="l eff">{_fmt_period(e["start"], e["end"])}</td>'
+            f'<td class="n fee">{_e(_fmt_rate_range(e["commissions"]))}'
+            f'<span class="sub">服 {_e(_fmt_rate_range(e["serviceFees"]))}</span></td>'
+            f'<td class="n">{_an(e["orders"])}</td>'
+            f'<td class="n">{_an(e["qty"])}</td>'
+            f'<td class="n">{_amoney(e["gmv"])}</td>'
+            f'<td class="n fee">{_amoney(e["fee"])}'
+            f'<span class="sub">佣 {_amoney(e["cosFee"])} · 服 {_amoney(e["cpFee"])}</span></td>'
+            f'<td class="n"><b>{_an(e["gmv"] / e["fee"], 2) if e["fee"] else "—"}</b></td></tr>')
+    body = "".join(trs) or '<tr><td colspan="9" class="l hint" style="padding:16px">该区间暂无订单明细记录</td></tr>'
+    cov_note = (f"订单明细按活动 ID 精确归集（{start} ~ {end}，覆盖 {order_cov} 天；可直接通过顶部吸顶栏切换区间）"
+                if order_cov else
+                f"当前区间 {start} ~ {end} 暂无订单明细缓存（今日订单次日结算，可切「昨天 / 近 7 天 / 近 15 天」查看）")
+
+    return (
+        '<div class="act-detail">'
+        '<div class="act-detail-h">'
+        f'<div><h3>{_e(act_title)}</h3>'
+        f'<div class="meta" style="margin-top:2px">活动 ID {_e(act_sel)} · 团长 {_e(unames)}{_e(period)} · {_e(cov_note)}</div></div>'
+        '<button class="btn sec mini" type="button" onclick="actCloseActivity()">× 关闭详情</button>'
+        '</div>'
+        '<div class="act-kpis" style="margin-bottom:10px">'
+        f'<div class="act-kpi"><div class="lbl">出单商品</div><div class="val">{out_skus} / {len(srows)}</div>'
+        '<div class="sub">有效出单 / 报名商品</div></div>'
+        f'<div class="act-kpi"><div class="lbl">有效订单</div><div class="val">{_an(tot["orders"])}</div>'
+        f'<div class="sub">件数 {_an(tot["qty"])}</div></div>'
+        f'<div class="act-kpi"><div class="lbl">预估 GMV</div><div class="val">{_amoney(tot["gmv"])}</div>'
+        '<div class="sub">计佣成交额 cosPrice</div></div>'
+        f'<div class="act-kpi"><div class="lbl">预估费用</div><div class="val">{_amoney(tot["fee"])}</div>'
+        f'<div class="sub">佣 {_amoney(tot["cosFee"])} · 服 {_amoney(tot["cpFee"])}</div></div>'
+        f'<div class="act-kpi"><div class="lbl">活动 ROI</div><div class="val">{_an(act_roi, 2) if tot["fee"] else "—"}</div>'
+        '<div class="sub">GMV ÷ 预估费用</div></div>'
+        '</div>'
+        '<div class="act-tblwrap" style="max-height:320px"><table><thead><tr>'
+        '<th class="l">商品</th><th class="l">账号</th><th class="l">生效时间</th>'
+        '<th class="n">佣金 / 服务费</th><th class="n">订单量</th><th class="n">件数</th>'
+        '<th class="n">预估 GMV</th><th class="n">预估费用</th><th class="n">ROI</th>'
+        f'</tr></thead><tbody>{body}</tbody></table></div></div>')
+
+
+def _render_signup_rows(act_groups: list, act_sel: str) -> str:
+    trs = []
+    for g in act_groups[:500]:
+        aid = g["activityId"]
+        min_s = min(g["starts"]) if g["starts"] else ""
+        max_e = max(g["ends"]) if g["ends"] else ""
+        st_txt, st_cls = _act_status(min_s or g["actStart"], max_e or g["actEnd"])
+        if g["official"] and not g["cpUnionName"]:
+            union_cell = '<span class="nm">官方活动</span>'
+        else:
+            uid_sub = f'<span class="sub">ID {_e(g["cpUnionId"])}</span>' if g["cpUnionId"] else ""
+            union_cell = f'<span class="nm">{_e(g["cpUnionName"] or "—")}</span>{uid_sub}'
+        acc_html = " ".join(f'<span class="acctag">{_e(a)}</span>' for a in g["accounts"]) or "—"
+        sku_cnt = len(g["skus"]) or g["rowCount"]
+        sku_tip = "；".join(f"{nm or sid} ({sid})" for sid, nm in g["skus"][:12])
+        opt_short = g["latestOpt"][5:16] if len(g["latestOpt"]) >= 16 else (g["latestOpt"] or "—")
+        search_txt = " ".join(p for p in (
+            g["cpUnionName"], g["cpUnionId"], g["activityName"], aid,
+            " ".join(g["accounts"]), min_s, max_e,
+            " ".join(f"{sid} {nm}" for sid, nm in g["skus"]),
+        ) if p).lower()
+        trs.append(
+            f'<tr class="rowlink{" selrow" if aid == act_sel else ""}"'
+            f' data-act="{_e(aid)}" data-search="{_e(search_txt)}"'
+            f' onclick="actOpenActivity(\'{_e(aid)}\',\'{_e(min_s)}\',\'{_e(max_e)}\')">'
+            f'<td class="l union">{union_cell}</td>'
+            f'<td class="l act"><span class="nm" title="{_e(g["activityName"] or "—")}">'
+            f'{_e(g["activityName"] or "—")}</span>'
+            f'<span class="sub">ID {_e(aid)}{" · 官方" if g["official"] else ""}</span></td>'
+            f'<td class="l acc">{acc_html}</td>'
+            f'<td class="n cnt"><span class="cntb" title="{_e(sku_tip)}">{sku_cnt} 个商品</span></td>'
+            f'<td class="n eff">{_fmt_period(min_s, max_e)}</td>'
+            f'<td class="n fee">{_e(_fmt_rate_range(g["commissions"]))}'
+            f'<span class="sub">服 {_e(_fmt_rate_range(g["serviceFees"]))}</span></td>'
+            f'<td class="n mono">{_e(opt_short)}</td>'
+            f'<td class="n"><span class="tagb {st_cls}">{st_txt}</span></td></tr>')
+    if trs:
+        trs.append('<tr id="signupNoMatch" style="display:none"><td colspan="8" class="l hint" '
+                   'style="padding:18px">没有匹配的活动</td></tr>')
+        return "".join(trs)
+    return '<tr><td colspan="8" class="l hint" style="padding:18px">暂无报名记录，可点顶部「增量同步」拉取。</td></tr>'
+
+
+def _render_signups_tab(acc_keys: list, labels: dict, items: dict, unions: dict,
+                        signups: list, filtered: list, act_groups: list,
+                        sku_names: dict, act_sel: str, sku_sel: str,
+                        start: str, end: str, since: str, kw: str, union_sel: str) -> str:
+    n_sku = len({r.get("skuId") for r, _ in filtered})
+    n_union = len({r.get("cpUnionId") for r, _ in filtered if r.get("cpUnionId")})
+    n_on = sum(1 for g in act_groups
+               if _act_status(min(g["starts"]) if g["starts"] else g["actStart"],
+                              max(g["ends"]) if g["ends"] else g["actEnd"])[1] == "on")
+
+    detail_html = ""
+    if act_sel:
+        detail_html = _render_activity_detail(
+            act_sel=act_sel, acc_keys=acc_keys, labels=labels, items=items,
+            unions=unions, signups=signups, sku_names=sku_names, start=start, end=end,
+        )
+
+    statbar = (
+        '<div class="act-statbar">'
+        f'<span>参与活动 <b>{len(act_groups)}</b>（进行中 <b>{n_on}</b>）</span>'
+        f'<span>报名记录 <b>{len(filtered)}</b> 条</span>'
+        f'<span>去重商品 <b>{n_sku}</b></span>'
+        f'<span>合作团长 <b>{n_union}</b></span>'
+        '<span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px">'
+        f'报名起始 <input type="date" class="act-date" value="{_e(since)}" '
+        'onchange="actSinceChange(this.value)"></span>'
+        '</div>')
+
+    table_card = (
+        '<div class="act-card">'
+        '<div class="act-card-h">'
+        f'<h3>报名活动列表 <span class="cntb" id="signupCount">{len(act_groups)}</span></h3>'
+        '<div style="display:flex;gap:8px;align-items:center">'
+        '<input id="signupQ" class="act-inp" style="width:240px" placeholder="搜团长 / 活动 / 商品 / SKU…" '
+        'title="多词筛选：「；」任一命中，「：」同时命中" oninput="actFilterRows()">'
+        '<span class="meta">点击任意活动 → 在上方原地展开订单精确明细</span>'
+        '</div></div>'
+        '<div class="act-tblwrap tall"><table><thead><tr>'
+        '<th class="l">团长</th><th class="l">活动</th><th class="l">账号</th>'
+        '<th class="n">报名商品</th><th class="n">生效时间</th>'
+        '<th class="n">佣金 / 服务费</th><th class="n">最近报名</th><th class="n">状态</th>'
+        f'</tr></thead><tbody id="signupBody">{_render_signup_rows(act_groups, act_sel)}</tbody></table></div></div>')
+
+    return detail_html + statbar + table_card
+
+
+def _render_calendar_tab(filtered: list, hm_counts: dict, hm_mode: str,
+                         day_sel: str, cal_groups: list, today_iso: str) -> str:
+    monday = _today() - dt.timedelta(days=_today().weekday())
+    weeks = [monday - dt.timedelta(days=7), monday, monday + dt.timedelta(days=7)]
+    wk_labels = ["上周", "本周", "下周"]
+    wd_names = ["一", "二", "三", "四", "五", "六", "日"]
+
+    max_c = max([hm_counts.get((ws + dt.timedelta(days=i)).isoformat(), 0)
+                 for ws in weeks for i in range(7)] or [0]) or 1
+    hm_head = '<div class="hmhd"></div>' + "".join(f'<div class="hmhd">周{w}</div>' for w in wd_names)
+    hm_cells = ""
+    for lab, ws in zip(wk_labels, weeks):
+        hm_cells += f'<div class="hmwk">{lab}<span>{ws.month:02d}/{ws.day:02d}</span></div>'
+        for i in range(7):
+            d = ws + dt.timedelta(days=i)
+            ds_iso = d.isoformat()
+            c = hm_counts.get(ds_iso, 0)
+            lv = 0 if not c else max(1, min(4, int(round(c / max_c * 4)) or 1))
+            cls = f"lv{lv}"
+            if ds_iso == today_iso:
+                cls += " today"
+            if ds_iso == day_sel:
+                cls += " sel"
+            if ds_iso > today_iso:
+                cls += " future"
+            tip = f"{ds_iso} · {c} 条报名" + ("（预报名）" if ds_iso > today_iso else "")
+            hm_cells += (f'<button type="button" class="hmcell {cls}" title="{_e(tip)}" '
+                         f'onclick="actCalDay(\'{ds_iso}\')">{d.day}</button>')
+
+    days_all = [weeks[0] + dt.timedelta(days=i) for i in range(21)]
+    bars = []
+    for d in days_all:
+        ds_iso = d.isoformat()
+        c = hm_counts.get(ds_iso, 0)
+        lv = 0 if not c else max(1, min(4, int(round(c / max_c * 4)) or 1))
+        cls = f"lv{lv}" if c else "lv0"
+        if ds_iso == today_iso:
+            cls += " today"
+        hpx = max(3, round(c / max_c * 76)) if c else 3
+        bars.append(
+            f'<div class="hmbar" title="{ds_iso} · {c} 条" onclick="actCalDay(\'{ds_iso}\')" style="cursor:pointer">'
+            f'<b class="hmv">{c if c else ""}</b>'
+            f'<i class="{cls}" style="height:{hpx}px"></i>'
+            f'<b>{d.day}</b></div>')
+
+    week_cnt = sum(hm_counts.get((monday + dt.timedelta(days=i)).isoformat(), 0) for i in range(7))
+    future_cnt = (sum(1 for r, _n in filtered if str(r.get("startDate") or "") > today_iso)
+                  if hm_mode == "start" else 0)
+    mode_btns = (
+        '<div class="diag-subtabs">'
+        f'<button type="button" class="{"on" if hm_mode == "start" else ""}" '
+        'onclick="actCalMode(\'start\')">按活动开始日（含预报名）</button>'
+        f'<button type="button" class="{"on" if hm_mode == "signup" else ""}" '
+        'onclick="actCalMode(\'signup\')">按报名操作时间</button>'
+        '</div>')
+
+    future_note = f' <span class="meta">含未来预报名 {future_cnt} 条</span>' if future_cnt else ""
+    cal_card = (
+        '<div class="act-card">'
+        '<div class="act-card-h">'
+        f'<h3>近 21 天报名排期 <span class="cntb">本周 {week_cnt} 条</span>{future_note}</h3>'
+        f'{mode_btns}</div>'
+        '<div class="cal-grid">'
+        f'<div><div class="hm">{hm_head}{hm_cells}</div>'
+        '<div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;gap:10px">'
+        '<span class="meta">点击格子筛当天活动；虚线 = 未来预报名</span>'
+        '<span class="hmleg">少 <i class="lv0"></i><i class="lv1"></i><i class="lv2"></i>'
+        '<i class="lv3"></i><i class="lv4"></i> 多</span></div></div>'
+        f'<div><div class="meta" style="margin-bottom:4px">每日报名分布（点击柱条同样可筛选）</div>'
+        f'<div class="hmchart">{"".join(bars)}</div></div>'
+        '</div></div>')
+
+    day_list = ""
+    if day_sel:
+        day_list = (
+            '<div class="act-card">'
+            '<div class="act-card-h">'
+            f'<h3>{_e(day_sel)} 报名活动 <span class="cntb">{len(cal_groups)}</span></h3>'
+            '<button class="btn ghost mini" type="button" onclick="actCalDay(\'\')">清除日期筛选</button>'
+            '</div>'
+            '<div class="act-tblwrap"><table><thead><tr>'
+            '<th class="l">团长</th><th class="l">活动</th><th class="l">账号</th>'
+            '<th class="n">报名商品</th><th class="n">生效时间</th>'
+            '<th class="n">佣金 / 服务费</th><th class="n">最近报名</th><th class="n">状态</th>'
+            f'</tr></thead><tbody>{_render_signup_rows(cal_groups, "")}</tbody></table></div></div>')
+    return cal_card + day_list
+
+
+def render_view_json(params: dict) -> dict:
+    """AJAX 局部刷新接口返回的数据包。"""
+    data = _compute(params)
+    return {
+        "ok": True,
+        "html": data["html"],
+        "ctx": data["ctx"],
+        "counts": data["counts"],
+        "rtLabel": data["rt_label"],
+    }
+
+
+def render_page(params: dict, dash_css: str) -> str:
+    data = _compute(params)
+    run_state = activity.runtime_status()
+    last_run = str((data["last_state"] or {}).get("lastRun") or "")
+    last_short = last_run[5:16].replace("T", " ") if len(last_run) >= 16 else (last_run or "尚未同步")
+
+    acc_opts = '<option value="">全部账号</option>' + "".join(
+        f'<option value="{_e(k)}"{" selected" if k == data["sel"] else ""}>{_e(data["labels"][k])}</option>'
+        for k in data["keys"])
+    union_opts = '<option value="">全部团长</option>' + "".join(
+        f'<option value="{_e(uid)}"{" selected" if uid == data["union_sel"] else ""}>{_e(nm)}</option>'
+        for uid, nm in sorted(data["union_opts"].items(), key=lambda kv: kv[1]))
+
+    tab = data["tab"]
+    dp = data["days_param"]
+    chips_html = ""
+    for d, lab, cls in (
+        ("today", '<i class="rtdot"></i>今日实时', "rt"),
+        ("1", "昨天", ""),
+        ("7", "近 7 天", ""),
+        ("15", "近 15 天", ""),
+        ("30", "近 30 天", ""),
+    ):
+        on = " on" if str(dp) == d else ""
+        chips_html += (f'<button type="button" class="act-chip {cls}{on}" data-days="{d}" '
+                       f'onclick="actRange(\'{d}\')">{lab}</button>')
+
+    ctx_json = json.dumps(data["ctx"], ensure_ascii=False).replace("</", "<\\/")
+    rt_min = max(settings.ACTIVITY_RT_INTERVAL // 60, 1)
+    prog_cls = " show" if run_state.get("active") else ""
+    prog_txt = f"抓取中：{run_state.get('progress') or '执行中…'}" if run_state.get("active") else ""
+    cfg_enabled = len(activity.get_scrape_account_keys())
+    cfg_total = len(data["keys"])
+
+    return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>团长招商活动 · 京东广告运营</title>
+<style>{dash_css}</style><style>{report2.UI_CSS}</style><style>{ACTIVITY_CSS}</style>
+</head><body>
+{report2.navtop("/activity")}
+<div class="act-wrap">
+
+  <div class="act-head">
+    <div class="act-head-l">
+      <h1>团长招商活动</h1>
+      <div class="act-meta" id="headRtMeta">{data["rt_label"]}</div>
+      <div class="act-meta">· 上次同步 {_e(last_short)}</div>
+    </div>
+    <div class="act-head-r">
+      <button class="btn" id="actRtBtn" type="button" onclick="actRun('realtime')">刷新今日实时</button>
+      <button class="btn sec" id="actRunBtn" type="button" onclick="actRun('incremental')">增量同步</button>
+      <button class="btn ghost mini" id="actCfgBtn" type="button" onclick="actOpenCfg()" title="配置参与团长活动抓取的账号">抓取账号 {cfg_enabled}/{cfg_total}</button>
+      <details class="act-more" id="actMoreMenu">
+        <summary>更多 ▾</summary>
+        <div class="act-more-menu">
+          <button type="button" onclick="actOpenCfg()">配置抓取账号 <span>⚙</span></button>
+          <a href="/profit?account={_e(data['sel'] or 'all')}&start={_e(data['start'])}&end={_e(data['end'])}">月度利润（复用 CPS）<span>→</span></a>
+          <a href="https://jzt.jd.com/jtk/#/activity-cp" target="_blank">京东团长招商页 <span>↗</span></a>
+          <div class="sep"></div>
+          <button type="button" class="danger" onclick="actRun('full')">强制回刷 15 天</button>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <div class="act-sticky">
+    <div class="act-bar">
+      <div class="act-bar-l">
+        <div class="act-seg">
+          <button type="button" data-tab="diag" class="{'on' if tab == 'diag' else ''}" onclick="actTab('diag')">团长诊断</button>
+          <button type="button" data-tab="signups" class="{'on' if tab == 'signups' else ''}" onclick="actTab('signups')">报名活动 <span class="cnt" id="tabCntAct">{data['counts']['activities']}</span></button>
+          <button type="button" data-tab="calendar" class="{'on' if tab == 'calendar' else ''}" onclick="actTab('calendar')">报名日历 <span class="cnt" id="tabCntCal">{data['counts']['calendar']}</span></button>
+        </div>
+        <div class="act-chips">{chips_html}</div>
+        <div class="act-daterange">
+          <input id="barStart" type="date" class="act-date" value="{_e(data['start'])}" onchange="actRangeCustom()">
+          <span class="sep">~</span>
+          <input id="barEnd" type="date" class="act-date" value="{_e(data['end'])}" onchange="actRangeCustom()">
+        </div>
+      </div>
+      <div class="act-bar-r">
+        <select id="barAccount" class="act-sel" onchange="actFilterChange()" title="切换账号">{acc_opts}</select>
+        <select id="barUnion" class="act-sel" onchange="actFilterChange()" title="筛选团长">{union_opts}</select>
+      </div>
+    </div>
+  </div>
+
+  <div class="act-progress{prog_cls}" id="actProgress">
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="spin"></span>
+      <span id="actProgressTxt">{_e(prog_txt)}</span>
+    </div>
+  </div>
+
+  <div id="actBody">{data["html"]}</div>
+
+  <details class="act-foot-note">
+    <summary>数据口径与智能缓存说明</summary>
+    <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
+    <p><b>SPU → 实际报名 SKU 智能纠偏</b>：京东团长诊断接口按 SPU 主品汇总（例如报了同 SPU 下的皂角米，京东源数据仍返回主品黄芪）；系统结合 SPU 成员表、团长推广列表与报名明细自动还原为您实际报名的 SKU、活动与生效期，悬停「源SPU」标签可查看京东原始主品。</p>
+    <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细每单的 <code>cpActId</code> 精确归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）。</p>
+    <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号约 5~8 秒，白天每 {rt_min} 分钟自动刷新）；不跑团长活动的账号可在右上角「抓取账号」里取消勾选，避免白跑。</p>
+  </details>
+
+</div>
+
+<div class="modal" id="actCfgModal" onclick="if(event.target===this)actCloseCfg()">
+  <div class="modal-card" style="max-width:520px">
+    <div class="modal-head">
+      <h2>配置团长活动抓取账号</h2>
+      <button class="btn ghost mini" type="button" onclick="actCloseCfg()">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="hint" style="margin-top:0">勾选需要参与团长活动抓取的账号（同时作用于「刷新今日实时」「增量同步」与定时任务）。取消不跑团长活动的账号可显著提速。</div>
+      <div id="actCfgList" class="cfg-list"></div>
+      <div class="cfg-foot">
+        <div style="display:flex;gap:6px">
+          <button class="btn ghost mini" type="button" onclick="actCfgSelectActive()">只选有出单账号</button>
+          <button class="btn ghost mini" type="button" onclick="actCfgSelectAll()">全选</button>
+        </div>
+        <button class="btn" id="actCfgSaveBtn" type="button" onclick="actSaveCfg()">保存配置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+window.ACT_RUNNING = {'true' if run_state.get('active') else 'false'};
+window.ACT_RUN_MODE = {json.dumps(run_state.get('mode') or 'incremental')};
+window.ACT_CTX = {ctx_json};
+</script>
+<script>{ACT_JS}</script>
+</body></html>"""

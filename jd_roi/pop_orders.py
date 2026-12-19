@@ -502,23 +502,16 @@ def status() -> dict:
 
 def _fetch_days(acc: dict, days: list, log: Callable[[str], None]) -> list:
     """同步抓取若干天并落盘；返回每天的结果摘要。"""
+    from . import profile_lock
+
     key = acc["key"]
     label = acc.get("label") or key
+    if not profile_lock.acquire(account=key, timeout=300, name="pop-orders"):
+        raise RuntimeError(profile_lock.busy_reason(key))
     pw = ctx = None
-    last_err: Exception | None = None
-    for attempt in range(3):
-        try:
-            pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
-            break
-        except Exception as exc:  # noqa: BLE001  Profile 可能正被保活线程占用
-            last_err = exc
-            log(f"[{label}] 打开浏览器失败（{type(exc).__name__}），"
-                f"{20 * (attempt + 1)} 秒后重试…")
-            time.sleep(20 * (attempt + 1))
-    if ctx is None:
-        raise RuntimeError(f"无法打开浏览器：{type(last_err).__name__}: {last_err}")
     saved = []
     try:
+        pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         scraper = Scraper(page, log=log)
         for idx, day in enumerate(days, 1):
@@ -540,6 +533,7 @@ def _fetch_days(acc: dict, days: list, log: Callable[[str], None]) -> list:
             pw and pw.stop()
         except Exception:  # noqa: BLE001
             pass
+        profile_lock.release(key)
     return saved
 
 
@@ -905,22 +899,16 @@ def fetch_consignees(acc: dict, order_ids: list[str],
     if not missing:
         return {"ok": True, "fetched": 0, "cached": len(order_ids), "consignees": cached, "warning": ""}
 
-    pw = ctx = None
-    last_err: Exception | None = None
-    for attempt in range(2):
-        try:
-            pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
-            break
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            log(f"[{label}] 打开浏览器失败（{type(exc).__name__}），稍后重试…")
-            time.sleep(5 * (attempt + 1))
-    if ctx is None:
-        raise RuntimeError(f"无法打开浏览器：{type(last_err).__name__}: {last_err}")
+    from . import profile_lock
 
+    if not profile_lock.acquire(account=key, timeout=180, name="pop-consignees"):
+        raise RuntimeError(profile_lock.busy_reason(key))
+
+    pw = ctx = None
     fetched: dict = {}
     warning = ""
     try:
+        pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         cap_hdrs: dict = {}
 
@@ -1063,6 +1051,7 @@ def fetch_consignees(acc: dict, order_ids: list[str],
             pw and pw.stop()
         except Exception:  # noqa: BLE001
             pass
+        profile_lock.release(key)
 
     if fetched:
         cached = save_consignees(key, fetched)
@@ -1133,10 +1122,15 @@ def create_jd_export_and_send_sms(acc: dict, start_dt: str, end_dt: str,
     """走京东官方「订单导出」创建加密导出任务，等待完成并触发发送短信密码。
     返回 taskId 和接收手机号提示（smsSendTip），供用户输入短信密码后解密。
     """
+    from . import profile_lock
+
     key = acc["key"]
     label = acc.get("label") or key
-    pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
+    if not profile_lock.acquire(account=key, timeout=180, name="pop-export"):
+        raise RuntimeError(profile_lock.busy_reason(key))
+    pw = ctx = None
     try:
+        pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
         page, cap_hdrs = _open_export_page(ctx)
         # 查已有任务列表
         before = _call_export_api(
@@ -1240,6 +1234,7 @@ def create_jd_export_and_send_sms(acc: dict, start_dt: str, end_dt: str,
             pw and pw.stop()
         except Exception:  # noqa: BLE001
             pass
+        profile_lock.release(key)
 
 
 def _decrypt_office_bytes(file_bytes: bytes, password: str) -> bytes:
@@ -1344,8 +1339,13 @@ def download_and_decrypt_jd_export(acc: dict, task_id: str, password: str,
     if not task_id or not pwd:
         raise RuntimeError("缺少导出任务 ID 或短信密码")
 
-    pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
+    from . import profile_lock
+
+    if not profile_lock.acquire(account=key, timeout=180, name="pop-export-dl"):
+        raise RuntimeError(profile_lock.busy_reason(key))
+    pw = ctx = None
     try:
+        pw, ctx = browser.launch_persistent(headless=settings.HEADLESS, account=key)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(EXPORT_PAGE_URL, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(2000)
@@ -1369,6 +1369,7 @@ def download_and_decrypt_jd_export(acc: dict, task_id: str, password: str,
             pw and pw.stop()
         except Exception:  # noqa: BLE001
             pass
+        profile_lock.release(key)
 
     parsed: dict = {}
     if zipfile.is_zipfile(io.BytesIO(raw)):

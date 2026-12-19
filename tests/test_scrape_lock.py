@@ -55,7 +55,7 @@ def wait(pred, timeout=20.0):
 def make_stub(body):
     """模拟 scrape：占/放锁的语义与真实实现一致。"""
     def _f(accounts=None, start=None, end=None, force=False, kinds=None,
-           log=None, acquire_lock=True, trigger="cli", name=None):
+           log=None, acquire_lock=True, trigger="cli", name=None, after=None):
         if acquire_lock and not scrape_day.acquire(name="stub"):
             raise RuntimeError("已有抓取任务在运行")
         scrape_day._RUNNING.update({"active": True, "progress": "starting",

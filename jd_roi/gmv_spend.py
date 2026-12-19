@@ -35,8 +35,8 @@ DEFAULT_PRESET = "steady"
 SWA_HISTORY = {
     "b": [
         ("2026-11-01", "2026-11-17", ("100066081615", "100063434620")),  # 毛豆、青豆
-        ("2026-11-18", "9999-12-31",
-         ("100006799721", "100234746567", "100304983034", "100012397626")),  # 什锦/薯条/纳豆/冻甜玉米粒
+        ("2026-11-18", "2026-11-30",
+         ("100006799721", "100234746567", "100304983034", "100012397626")),  # 11/18-11/30：什锦/薯条/纳豆/冻甜玉米粒
     ],
 }
 
@@ -172,13 +172,24 @@ def _spu_members(spu: str, spu_maps: dict, wh: dict) -> set[str]:
     return {s for s in members if s in wh}
 
 
+def _spu_is_warehouse(spu: str, spu_maps: dict, swa_maps: dict, wh: dict) -> bool:
+    """SPU 是否至少有一个入仓 SKU；用来把非入仓商品的广告费直接排除，而不是记成“未归集”。"""
+    if _spu_members(spu, spu_maps, wh):
+        return True
+    for mp in swa_maps.values():
+        info = mp.get(str(spu)) or {}
+        if any(str(s) in wh for s in info.get("skus") or []):
+            return True
+    return False
+
+
 def _split_spu_cost(spu: str, cost: float, spu_maps: dict, wh: dict,
                     sz_day: dict[str, float], plan_skus: list | None = None) -> dict[str, float]:
     """全站智能 153 等 SPU 级花费 → SKU。同温层直接按成员平分；跨温层按当日成交占比。
 
     plan_skus 是计划行的在投 SKU（已扣「设置SKU黑名单」），优先用它；拿不到才退回 SPU 全量。
     """
-    members = {str(s) for s in (plan_skus or [])} & wh
+    members = {str(s) for s in (plan_skus or [])} & set(wh)
     if not members:
         members = _spu_members(spu, spu_maps, wh)
     if not members or cost <= 0:
@@ -240,6 +251,8 @@ def _collect(a_start: str, a_end: str, accounts, wh: dict,
                     continue
                 spu = str(r.get("spuId") or "")
                 cost = _f(r.get("cost"))
+                if not _spu_members(spu, spu_maps, wh):
+                    continue
                 psk = ((plan_maps or {}).get(key) or {}).get(str(r.get("campaignId"))) or {}
                 split = _split_spu_cost(spu, cost, spu_maps, wh, sz_day,
                                         plan_skus=psk.get("skus"))
@@ -256,7 +269,7 @@ def _collect(a_start: str, a_end: str, accounts, wh: dict,
                 if targets:
                     for sid in targets:
                         swa[sid] += cost / len(targets)
-                else:
+                elif _spu_is_warehouse(spu, spu_maps, swa_maps, wh):
                     unallocated += cost
 
             for sid, v in _cps_day(key, day).items():
@@ -348,6 +361,8 @@ def _daily_series(start: str, end: str, accounts, wh: dict,
                     continue
                 spu = str(r.get("spuId") or "")
                 cost = _f(r.get("cost"))
+                if not _spu_members(spu, spu_maps, wh):
+                    continue
                 psk = ((plan_maps or {}).get(key) or {}).get(str(r.get("campaignId"))) or {}
                 split = _split_spu_cost(spu, cost, spu_maps, wh, sz_day,
                                         plan_skus=psk.get("skus"))
@@ -588,6 +603,7 @@ def _sku_table(d: dict) -> str:
             f"<td class='l'>{_e(labels.get(r.get('account'), r.get('account') or '—'))}</td>"
             f"<td class='gs-num'>{_ab(av('gmv'), bv('gmv'), _money_v)}</td>"
             f"<td class='gs-num'>{_ab(av('spend'), bv('spend'), _money_v, True)}</td>"
+            f"<td class='gs-num'>{_ab(av('other'), bv('other'), _money_v, True)}</td>"
             f"<td class='gs-num'>{_ab(av('gross'), bv('gross'), _money_v)}</td>"
             f"<td class='gs-num'>{_ab(av('gross') - av('spend') - av('cps'), bv('gross') - bv('spend') - bv('cps'), _money_v)}</td>"
             "</tr>"
@@ -599,8 +615,8 @@ def _sku_table(d: dict) -> str:
         more = f"<p class='hint'>只显示成交前 24 个 SKU（共 {len(d['skuRows'])} 个）。</p>"
     return f"""<div class="tblwrap short"><table class="gs-table">
 <thead><tr><th class="l noSort">商品</th><th class="l noSort">温层</th><th class="l noSort">店铺</th>
-<th class="noSort">日均成交</th><th class="noSort">日均总广告</th><th class="noSort">日均毛利</th>
-<th class="noSort">日均净利</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>{more}"""
+<th class="noSort">日均成交</th><th class="noSort">日均总广告</th><th class="noSort">其中直接广告</th>
+<th class="noSort">日均毛利</th><th class="noSort">日均净利</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>{more}"""
 
 
 def render(d: dict, accounts_all=None, preset: str = "") -> str:
@@ -793,7 +809,7 @@ def render(d: dict, accounts_all=None, preset: str = "") -> str:
 
 <div class="card">
   <h2>单品结构 <span class="tagline">SKU · A → B · 日均值</span></h2>
-  <div class="hint">按 B 期成交额排序。全站营销 SKU 级为估算，温层汇总不受影响。</div>
+  <div class="hint">按 B 期成交额排序。『日均总广告』含全站营销按 SPU 均摊；『其中直接广告』才是该 SKU 自己的快车/智能/153 花费。温层汇总不受分摊方式影响。</div>
   {_sku_table(d)}
 </div>
 

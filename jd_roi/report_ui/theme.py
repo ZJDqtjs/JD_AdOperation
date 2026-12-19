@@ -27,11 +27,12 @@ _NAV_ITEMS = [
         ("/paycomm/spend", "京准通花费"),
         ("/cashflow", "广告费流水"),
         ("/profit", "月度利润"),
+        ("/midmonth", "月中复盘"),
         ("/maobao", "毛保诊断"),
     ]),
     ("/price", "SKU前台价"),
-    ("/pop", "pop店订单"),
     ("/activity", "团长活动"),
+    ("/pop", "pop店订单"),
 ]
 
 

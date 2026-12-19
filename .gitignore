@@ -97,3 +97,5 @@ account_b_plan_review.html
 /*.html
 # HTML 分享包（.trae-html-share-packages 导出的 zip）
 .trae-html-share-packages/
+# 手动/定时导出的报表（月度利润 xlsx、月中复盘 html 等）
+/reports/

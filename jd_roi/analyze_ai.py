@@ -210,7 +210,8 @@ def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
         })
 
     skus = [s for s in data.get("skus", [])
-            if not account or any(a in keys for a in (s.get("adAccounts") or []))]
+            if not str(s.get("skuId") or "").startswith("spu:")
+            and (not account or any(a in keys for a in (s.get("adAccounts") or [])))]
     skus.sort(key=lambda s: -((s.get("wins", {}).get("w2") or {}).get("cost") or 0))
     for s in skus[:max_skus]:
         w2 = (s.get("wins", {}).get("w2") or {})

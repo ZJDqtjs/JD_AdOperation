@@ -37,40 +37,10 @@ def _sku_link(sid, title: str = "") -> str:
 
 
 _SN_BRANDS = ("京鲜生", "京地达", "沛沛佳")
-_SN_PRODUCTS = (
-    "普罗旺斯西红柿", "紫罗兰车厘番茄", "红宝石沙瓤番茄", "车厘番茄", "草莓番茄",
-    "双色水果五彩椒", "双色五彩椒", "双色彩椒", "五彩椒", "荔浦芋头",
-    "紫拇指小玉米", "拇指小玉米", "拇指玉米",
-    "花糯小玉米", "脱皮甜糯玉米粒", "水果甜玉米段", "水果玉米段", "水果玉米粒", "甜玉米粒", "水果玉米",
-    "铁棍山药片", "牛奶小芋头", "黑紫土豆", "天山雪莲果", "哈斯牛油果", "磨皮去芯莲子",
-    "黑牛肝菌片", "黑牛肝菌", "黑牛肝", "紫皮独头蒜", "独头蒜", "蒜独头蒜",
-    "冻干黑花生", "七彩冻干花生", "干七彩花生", "黑花生粒", "晒干黑花生", "黑花生", "七彩花生",
-    "文玩小南瓜", "水果西芹", "包浆豆腐", "五指毛桃", "速冻毛豆粒", "速冻甜青豆粒", "蔬菜礼包",
-    "毛豆粒", "甜青豆粒", "什锦蔬菜", "冷冻细薯条", "细薯条", "椴木小银耳", "小银耳",
-    "松茸干片", "鹿茸菇", "羊肚菌", "虫草花", "鸡油菌", "金耳菌", "黑木耳", "鲜百合",
-    "娃娃菜", "佛手柑", "冰糖橙", "西兰苔", "彩椒", "天麻", "党参", "茯苓", "黄芪", "香菇", "葫芦",
-)
-_SN_ALIAS = {
-    "普罗旺斯西红柿": "普罗旺斯番茄",
-    "紫罗兰车厘番茄": "车厘番茄",
-    "红宝石沙瓤番茄": "红宝石番茄",
-    "双色水果五彩椒": "双色五彩椒",
-    "脱皮甜糯玉米粒": "脱皮玉米粒",
-    "水果甜玉米段": "甜玉米段",
-    "磨皮去芯莲子": "去芯莲子",
-    "蒜独头蒜": "独头蒜",
-    "晒干黑花生": "黑花生",
-    "干七彩花生": "七彩花生",
-    "速冻毛豆粒": "毛豆粒",
-    "速冻甜青豆粒": "甜青豆粒",
-    "冷冻细薯条": "细薯条",
-    "椴木小银耳": "小银耳",
-    "黑牛肝": "黑牛肝菌",
-}
 
 
 def _short_name(raw) -> str:
-    """分词精简商品名：品牌名 + 商品 + 规格（如「京鲜生 天麻 1斤 60g+」）。"""
+    """分词精简商品名：品牌名 + 商品 + 规格（品牌后、首个规格前为品名，规格后关键词忽略）。"""
     s = str("" if raw is None else raw).strip()
     if not s:
         return ""
@@ -105,10 +75,10 @@ def _short_name(raw) -> str:
         _grab_single, masked, flags=re.I)
 
     m_wt = re.search(
-        r"(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g)(?:\s*[*×x]\s*\d+\s*[盒袋包罐瓶]|\s*/\s*[袋盒包])?)",
+        r"(?:净重\s*)?(\d+(?:\.\d+)?\s*(?:斤|kg|g|克)(?:\s*[*×x]\s*\d+\s*(?:礼盒|盒|袋|包|罐|瓶)|\s*/\s*[袋盒包])?)",
         masked, flags=re.I)
     if m_wt:
-        specs.append(re.sub(r"\s+", "", m_wt.group(1)))
+        specs.append(re.sub(r"\s+", "", m_wt.group(1)).replace("克", "g"))
 
     m_cnt = re.search(r"(\d+\s*[粒个包])(?:装)?", masked)
     if m_cnt:
@@ -125,20 +95,25 @@ def _short_name(raw) -> str:
         if m_grade:
             specs.append(m_grade.group(1))
 
-    best_idx, best_len, prod = 10**9, 0, ""
-    for p in _SN_PRODUCTS:
-        idx = rest.find(p)
-        if idx >= 0 and (idx < best_idx or (idx == best_idx and len(p) > best_len)):
-            best_idx, best_len = idx, len(p)
-            prod = _SN_ALIAS.get(p, p)
-    if not prod:
-        tmp = re.sub(
-            r"^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|安徽|河南焦作|四川|山东|福建|广西|贵州|东北)+",
-            "", rest.strip())
-        tmp = re.sub(r"^(?:当季|新鲜|鲜|干货|1/4|原味|精选|甄选|惠选)+", "", tmp.strip())
-        tmp = re.split(r"(?:净重|\d+(?:\.\d+)?\s*(?:斤|kg|g|个|粒|包)|\s+)", tmp, maxsplit=1)[0].strip()
-        prod = (tmp or rest)[:8]
-
+    head_src = re.sub(r"^\s*1/4\s*", "", rest)
+    m_cut = re.search(
+        r"(?:净重|单果径?|果径|特大果|超大果|大果|中果|小果|加冰|\d+(?:\.\d+)?\s*(?:斤|kg|g|克|粒|个|包|cm|mm))",
+        head_src, flags=re.I)
+    head = (head_src[:m_cut.start()] if m_cut else head_src).strip()
+    if " " in head:
+        head = head.split()[0]
+    head = re.sub(
+        r"^(?:云南昭通小草坝|云南西双版纳|西双版纳|云南版纳|云南高原|云南石屏|云南|山东|广西|东北|安徽|河南焦作|四川|福建|贵州)+",
+        "", head)
+    head = re.sub(r"^(?:当季|新鲜|晒干|精选|甄选|惠选|老味珍珠|老味|速冻|冷冻|野生|原味)+", "", head)
+    if head.startswith("鲜") and len(head) >= 4:
+        head = head[1:]
+    if head.startswith("干") and len(head) >= 4 and not head.startswith("干货"):
+        head = head[1:]
+    head = re.sub(r"(?:精选干货|油炸半成品|干货|精选|装)+$", "", head)
+    head = re.sub(r"^蒜(?=独头蒜)", "", head)
+    head = re.sub(r"(?:长杆西兰苔|清甜脆嫩).*$", "", head)
+    prod = head.strip() or rest.strip()[:10]
     return " ".join(x for x in [brand, prod] + specs if x)
 
 
@@ -499,6 +474,8 @@ def sku_chart_payload(d) -> dict:
     """
     rows = []
     for s in d["skus"]:
+        if str(s.get("skuId") or "").startswith("spu:"):
+            continue   # SPU 级记账行不进 SKU 图，避免被当成单个商品比较
         ba = s.get("byAcctWins") or {}
         if not ba:
             continue
@@ -849,12 +826,18 @@ def _sku_row(i, s, labels) -> str:
                    '最近 1~2 天属正常滞后，2~3 天后自动补齐"')
         net_attr = ' title="商智成交未出全，净利按广告成交兜底估算，会偏低；等商智回补后再看"'
         mark = "*"
+    tid = str(s.get("skuId") or "")
+    if tid.startswith("spu:"):
+        sid_html = ('<span class="mini" title="平台已删/不返回该计划的在投 SKU，只能按 SPU 记账；'
+                    '这笔钱在账号总额里，但不参与 SKU 级利润结论">SPU级·未拆分</span>')
+    else:
+        sid_html = _sku_link(s["skuId"], s.get("name") or "")
     return (
         f'<tr data-tier="{_e(tier)}" data-acct="{_e(accts)}" data-full="{_e(s["name"])}" '
         f'data-sum-cost="{_n(cur["cost"]):.2f}" data-sum-amt="{_n(cur["amt"]):.2f}">'
         f'<td class="mono">{i}</td>'
         f'<td class="l"><div class="prod">{img}<div><div class="nm" title="{_e(s["name"])}｜{_e(shops)}">'
-        f'{_e(_short_name(s["name"]) or s["name"])}</div><div class="sid">{_sku_link(s["skuId"], s.get("name") or "")}{_cost_flag(s)}</div></div></div></td>'
+        f'{_e(_short_name(s["name"]) or s["name"])}</div><div class="sid">{sid_html}{_cost_flag(s)}</div></div></div></td>'
         f'<td class="l">{pills or "—"}</td>'
         f'<td class="mono" data-v="{_n(cur["cost"])}" title="{_e(_cost_split_tip(s, cur))}">'
         f'{_money(cur["cost"])}</td>'
@@ -925,6 +908,12 @@ def page_sku(d) -> str:
     sz_mark = '<span class="gapmark" title="该列有账号数据不全">*</span>' if sz_gap else ""
     empty_row = ('<tr><td colspan="18" class="l">所选区间没有任何广告花费（可换日期或账号）</td></tr>'
                  if not rows else "")
+    n_spu = sum(1 for s in skus if str(s.get("skuId") or "").startswith("spu:"))
+    spu_cost = sum(_n(s["wins"]["w2"]["cost"]) for s in skus
+                   if str(s.get("skuId") or "").startswith("spu:"))
+    spu_note = (f'<br><b>{n_spu} 条按 SPU 记账</b>（¥{_money(spu_cost)}）：这些 153 计划平台已删/'
+                f'不返回在投 SKU 名单，花费只到 SPU 级，<b>不参与 SKU 级利润结论</b>。'
+                if n_spu else "")
     return f"""
 <div class="card">
   <h2>商品 ROI 交叉表 <span class="tagline">按 SKU 合并账号广告 · 商智成交分店展示</span></h2>
@@ -934,7 +923,7 @@ def page_sku(d) -> str:
     {cost_label}合计 <b>¥{_money(tot_cost)}</b> · 广告成交 <b>¥{_money(tot_amt)}</b>
     （ROI <b>{_n(tot_amt) / max(tot_cost, 1):.2f}</b>）· 商智总成交 <b>¥{_money(tot_sz)}</b> ·
     估算净利 <b>¥{_money(tot_net)}</b>。
-    <span style="margin-left:6px">全站营销为独立口径，请到「⑤ 全站营销」页单独看。</span>
+    <span style="margin-left:6px">全站营销为独立口径，请到「⑤ 全站营销」页单独看。</span>{spu_note}
   </p>
   <details class="caliber-note">
     <summary>口径与公式说明（ROI / 保本线 / 商智滞后 / 关键词归因）</summary>

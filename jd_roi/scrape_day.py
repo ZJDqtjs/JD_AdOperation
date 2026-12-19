@@ -23,7 +23,7 @@ import time
 import traceback
 
 from . import dailystore as ds
-from . import settings, store
+from . import profile_lock, settings, store
 from .browser import has_login, launch_profile, session_ok
 from .scrape_jst_report import API as JST_API, COLS_ACCOUNT, COLS_SW
 from .scrape_jzt import CAMPAIGN_API, CUSTOM_COLUMNS
@@ -68,6 +68,7 @@ def is_running() -> bool:
 def runtime_status() -> dict:
     d = dict(_RUNNING)
     d["lock"] = lock_info()
+    d["profileLocks"] = profile_lock.lock_info()
     d["cancelRequested"] = _CANCEL.is_set()
     d["taskId"] = (_CURRENT or {}).get("id")
     return d
@@ -803,8 +804,14 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                 continue
             log(f"[{label}] 需要抓取 {len(todo)} 天：{todo[0]} ~ {todo[-1]}")
             _RUNNING["account"] = label
-            pw, context = launch_profile(headless=settings.HEADLESS, account=key)
+            if not profile_lock.acquire(account=key, timeout=1800, name=name or "scrape"):
+                err_msg = profile_lock.busy_reason(key)
+                acc_sum["errors"].append(err_msg)
+                log(f"[{label}] {err_msg}")
+                continue
+            pw = context = None
             try:
+                pw, context = launch_profile(headless=settings.HEADLESS, account=key)
                 p_jzt = context.new_page()
                 p_kw = context.new_page()
                 p_tgt = context.new_page()   # 人群/地域等定向类报表
@@ -903,7 +910,7 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                             from .paycomm import fetch_swa_delivery
                             mp = fetch_swa_delivery(p_jzt, start, end)
                             if mp:
-                                store.save("swa_skus", {
+                                store.save_merge_map("swa_skus", {
                                     "fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
                                     "map": {str(k): {
                                         "skus": [int(x) for x in (v.get("skus") or [])],
@@ -1018,7 +1025,7 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                                 p_jzt.wait_for_timeout(6000)
                                 plans = fetch_msa_plan_skus(p_jzt)
                                 if plans:
-                                    store.save("spu_plan_skus",
+                                    store.save_merge_map("spu_plan_skus",
                                                {"fetchedAt": settings.now_str("%Y-%m-%d %H:%M:%S"),
                                                 "map": {str(cid): {"skus": v.get("skus") or [],
                                                                    "spu": v.get("spu") or 0}
@@ -1085,13 +1092,16 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                         log(f"[{label}] {kind} 失败：{exc}")
             finally:
                 try:
-                    context.close()
+                    if context is not None:
+                        context.close()
                 except Exception:  # noqa: BLE001
                     pass
                 try:
-                    pw.stop()
+                    if pw is not None:
+                        pw.stop()
                 except Exception:  # noqa: BLE001
                     pass
+                profile_lock.release(key)
             ds.invalidate_cache(key)
     except BaseException as exc:
         err = f"{type(exc).__name__}: {exc}"
@@ -1181,8 +1191,8 @@ def default_range(days: int | None = None):
 
 
 def newest_day(accounts=None) -> str | None:
-    """所有账号里最新一天的数据日期。"""
-    accounts = accounts or settings.ACCOUNTS
+    """所有参与报表账号里最新一天的数据日期。"""
+    accounts = accounts or settings.ad_accounts() or settings.ACCOUNTS
     newest = None
     for a in accounts:
         for kind in ("jzt_campaign", "jst_campaign", "sz_product", "kw"):
@@ -1199,7 +1209,7 @@ def catchup_range(accounts=None, max_days: int | None = None):
     这里从库里最新一天的下一天开始补，并用 max_days 兜住上限。
     返回 (start, end)；已经是最新且无需回刷时返回 None。
     """
-    accounts = accounts or settings.ACCOUNTS
+    accounts = accounts or settings.ad_accounts() or settings.ACCOUNTS
     end = ds.today() - dt.timedelta(days=1)
     refresh_start = end - dt.timedelta(days=max(settings.REFRESH_DAYS - 1, 0))
     cap = max_days if max_days is not None else settings.MAX_BACKFILL_DAYS
@@ -1234,7 +1244,7 @@ def main() -> int:
             kinds = [k.strip() for k in a.split("=", 1)[1].split(",") if k.strip()]
         else:
             rest.append(a)
-    accs = [settings.get_account(account)] if account else settings.ACCOUNTS
+    accs = [settings.get_account(account)] if account else settings.ad_accounts()
     if rest and len(rest) >= 2:
         start, end = rest[0], rest[1]
     else:

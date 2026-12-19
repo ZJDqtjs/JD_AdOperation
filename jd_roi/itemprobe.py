@@ -20,25 +20,34 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import threading
 import time
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import dailystore as ds, settings
 
 PROBE_SUBDIR = "price"
-# 一次最多探寻多少个 SKU：每个要开一次商品页，太多会把浏览器占太久
+# 单次入队上限：避免误选上百个 SKU 把浏览器占太久
 PROBE_MAX = 40
 # 同一 SKU 在这个时间内重复请求直接复用上次结果（手动「重新探寻」可绕过）
 PROBE_FRESH_SECONDS = 15 * 60
+# 队列清空后浏览器热保活时长（秒）：期间再点探寻 0 秒复用同浏览器，有其它任务争抢锁则立即让出
+IDLE_KEEPALIVE = 30.0
 
 _FILE_LOCK = threading.Lock()
 _RUN_LOCK = threading.Lock()
+_RUN_COND = threading.Condition(_RUN_LOCK)
+_QUEUE: deque = deque()
+_QUEUED_SKUS: set = set()
+_WORKER_ALIVE = False
+_WARM = False
 _RUN: dict = {"active": False, "total": 0, "done": 0, "ok": 0, "fail": 0,
-              "current": "", "day": "", "message": "",
-              "startedAt": None, "finishedAt": None, "error": None}
+              "current": "", "day": "", "message": "", "queue": [], "queueLen": 0,
+              "warm": False, "startedAt": None, "finishedAt": None, "error": None}
 
 
 # ---------------------------------------------------------------- 页面提取
@@ -161,10 +170,13 @@ def _seckill_from_biz(texts: list) -> dict:
                          "remainSeconds": ms.get("miaoshaRemainTime")})
         gather = data.get("warePriceGatherVO") or {}
         for p in gather.get("priceItemList") or []:
-            if p.get("priceType") == "finalPrice":
+            pt = p.get("priceType")
+            if pt == "finalPrice":
                 info["finalPrice"] = _f(p.get("price"))
-            elif p.get("priceType") == "seckillPrice":
+            elif pt == "seckillPrice":
                 info["seckillPrice"] = _f(p.get("price"))
+            elif pt == "jdPrice":
+                info["jdPrice"] = _f(p.get("price"))
         if info.get("on"):
             break
     return info
@@ -238,11 +250,18 @@ def _probe_one(page, sku: str) -> dict:
     price = _parse_price(raw.get("priceText") or "")
     if price is None:
         price = _parse_price(scope)
+    biz_final = _f(ms.get("finalPrice"))
+    if biz_final and (price is None or biz_final < price):
+        price = biz_final
     if price is None:
         rec["error"] = "未取到商品页价格（可能已下柜或触发验证）"
         return rec
     rec["price"] = round(price, 2)
+    jd_p = _f(ms.get("jdPrice"))
+    rec["listPrice"] = round(jd_p, 2) if (jd_p and jd_p >= price) else round(price, 2)
     rec["priceText"] = (raw.get("priceText") or "")[:120]
+    m_cpn = re.search(r"满\s*\d+(?:\.\d+)?\s*减\s*\d+(?:\.\d+)?", hay)
+    rec["couponLabel"] = re.sub(r"\s+", "", m_cpn.group(0)) if m_cpn else ""
     if not rec["name"]:
         rec["name"] = rec["title"][:200]
     return rec
@@ -331,6 +350,7 @@ def attach(rows: list, day: str | None = None,
         r["probeBadges"] = only
         r["probeReason"] = "、".join(b.get("label") or "" for b in only)
         r["probeSeckill"] = rec.get("seckill") or {"on": False}
+        r["probeCoupon"] = rec.get("couponLabel") or ""
         r["probeError"] = rec.get("error") or ""
         r["probeName"] = rec.get("name") or ""
         r["probeUrl"] = rec.get("finalUrl") or rec.get("url") or ""
@@ -339,10 +359,14 @@ def attach(rows: list, day: str | None = None,
             "updatedAt": data.get("updatedAt") or ""}
 
 
-# ---------------------------------------------------------------- 后台任务
+# ---------------------------------------------------------------- 后台任务（队列 + 浏览器会话热复用）
 def status() -> dict:
     with _RUN_LOCK:
-        return dict(_RUN)
+        st = dict(_RUN)
+        st["queue"] = [it["sku"] for it in _QUEUE]
+        st["queueLen"] = len(_QUEUE)
+        st["warm"] = _WARM
+        return st
 
 
 def _say(msg: str) -> None:
@@ -351,44 +375,164 @@ def _say(msg: str) -> None:
     print(f"[itemprobe] {msg}", flush=True)
 
 
-def _work(skus: list, day: str, account: str, log=None) -> None:
-    from . import scrape_day
+def _pick_idle_account(preferred: str) -> str:
+    """商品页探寻只需任一已登录账号：首选账号正被抓取占用时，自动挑一个空闲账号，避免干等。"""
+    from . import profile_lock
+    if not profile_lock.is_locked(preferred):
+        return preferred
+    candidates = [a.get("key") for a in settings.ad_accounts() if a.get("key")]
+    for extra in ("acct4", settings.MAIN_ACCOUNT):
+        if extra and extra not in candidates:
+            candidates.append(extra)
+    for k in candidates:
+        if k == preferred or profile_lock.is_locked(k):
+            continue
+        pdir = Path(settings.default_profile_dir(k))
+        if pdir.exists():
+            return k
+    return preferred
+
+
+def _worker_loop(account: str, log=None) -> None:
+    """持久化商品页探寻 Worker：单浏览器单 Tab 连续消费队列，清空后热保活 30s。"""
+    global _WORKER_ALIVE, _WARM
+    from . import profile_lock, unionprice
     from .browser import launch_persistent
 
     say = log or _say
     got_lock = False
-    pw = ctx = None
+    run_acc = account
+    pw = ctx = page = None
     try:
-        if not scrape_day.acquire(timeout=2, name="itemprobe"):
-            raise RuntimeError("正在执行其它抓取任务，等它结束后再探寻")
-        got_lock = True
-        say(f"打开浏览器，准备探寻 {len(skus)} 个商品页…")
-        pw, ctx = launch_persistent(headless=True, account=account)
-        page = ctx.new_page()
-        page.route("**/*", _block_heavy)
-        for i, sku in enumerate(skus):
+        while True:
+            # 先取一个待处理项（若队列已空，直接退出）
             with _RUN_LOCK:
-                _RUN.update({"current": sku, "done": i})
-            say(f"商品页探寻 {sku}（{i + 1}/{len(skus)}）…")
-            rec = _probe_one(page, sku)
-            _save_record(rec, day)
-            with _RUN_LOCK:
+                if not _QUEUE:
+                    break
+            # 按需申请账号锁并启动浏览器（若首选账号忙，自动挑一个空闲已登录账号，不干等）
+            if not got_lock:
+                run_acc = _pick_idle_account(account)
+                say(f"等待浏览器空闲（{run_acc}）…")
+                if not profile_lock.acquire(account=run_acc, timeout=30, name="itemprobe"):
+                    raise RuntimeError(profile_lock.busy_reason(run_acc))
+                got_lock = True
+                say("打开浏览器，开始商品页队列探寻…")
+                pw, ctx = launch_persistent(headless=True, account=run_acc)
+                page = ctx.new_page()
+                page.route("**/*", _block_heavy)
+
+            # 连续消费当前队列（复用同一个已打开的浏览器 Tab，不重复启停）
+            while True:
+                with _RUN_LOCK:
+                    if not _QUEUE:
+                        _RUN.update({
+                            "active": False,
+                            "current": "",
+                            "finishedAt": settings.now_iso(),
+                            "queue": [],
+                            "queueLen": 0,
+                        })
+                        done_ok, done_fail = _RUN["ok"], _RUN["fail"]
+                        _WARM = True
+                        break
+                    item = _QUEUE.popleft()
+                    sku = item["sku"]
+                    _QUEUED_SKUS.discard(sku)
+                    _RUN.update({
+                        "active": True,
+                        "current": sku,
+                        "queue": [it["sku"] for it in _QUEUE],
+                        "queueLen": len(_QUEUE),
+                    })
+                    cur_done = _RUN["done"]
+                    cur_tot = _RUN["total"]
+
+                day = item["day"]
+                say(f"商品页探寻 {sku}（{cur_done + 1}/{max(cur_tot, cur_done + 1)}）…")
+                rec = _probe_one(page, sku)
+                _save_record(rec, day)
+
+                # 若由观察池兜底触发（sync_union=True），同步回写 union_<day>.json
+                if item.get("syncUnion") and not rec.get("error") and rec.get("price"):
+                    fp = float(rec["price"])
+                    lp = float(rec.get("listPrice") or fp)
+                    u_rec = {
+                        "skuId": sku,
+                        "name": str(rec.get("name") or "")[:200],
+                        "finalPrice": round(fp, 2),
+                        "listPrice": round(lp, 2),
+                        "lowestPrice": round(fp, 2),
+                        "coupons": ([{"label": rec["couponLabel"]}]
+                                    if rec.get("couponLabel") else []),
+                        "couponLabel": rec.get("couponLabel") or "",
+                        "seckill": rec.get("seckill") or {"on": False},
+                        "source": "item_page",
+                        "at": settings.now_iso(),
+                    }
+                    unionprice.save_records({sku: u_rec}, day=day, source="item_page")
+                    cb = item.get("onResult")
+                    if cb:
+                        try:
+                            cb(sku, u_rec, "")
+                        except Exception:  # noqa: BLE001
+                            pass
+                elif item.get("syncUnion") and item.get("onResult"):
+                    try:
+                        item["onResult"](sku, None, rec.get("error") or "商品页未取到价格")
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                with _RUN_LOCK:
+                    if rec.get("error"):
+                        _RUN["fail"] += 1
+                    else:
+                        _RUN["ok"] += 1
+                    _RUN["done"] += 1
                 if rec.get("error"):
-                    _RUN["fail"] += 1
+                    say(f"{sku} 探寻失败：{rec['error']}")
                 else:
-                    _RUN["ok"] += 1
-                _RUN["done"] = i + 1
-            if rec.get("error"):
-                say(f"{sku} 探寻失败：{rec['error']}")
-            else:
-                say(f"{sku} 商品页 ¥{rec['price']:.2f}"
-                    f"（{rec.get('reason') or '无活动标识'}）")
-            time.sleep(0.6)
-        say(f"探寻完成：成功 {_RUN['ok']} / 失败 {_RUN['fail']}")
+                    say(f"{sku} 商品页 ¥{rec['price']:.2f}"
+                        f"（{rec.get('reason') or rec.get('couponLabel') or '无活动标识'}）")
+                time.sleep(0.5)
+
+            say(f"探寻完成：成功 {done_ok} / 失败 {done_fail}")
+
+            # 队列已清空：保持当前浏览器热保活最多 IDLE_KEEPALIVE 秒；
+            # 期间如有新 SKU 入队则 0 秒复用，如有其它任务等待账号锁或槽位则立即让出！
+            deadline = time.monotonic() + IDLE_KEEPALIVE
+            woke_with_work = False
+            while time.monotonic() < deadline:
+                if profile_lock.should_yield(run_acc):
+                    break
+                with _RUN_LOCK:
+                    if _QUEUE:
+                        woke_with_work = True
+                        _WARM = False
+                        break
+                    _RUN_COND.wait(timeout=0.3)
+                    if _QUEUE:
+                        woke_with_work = True
+                        _WARM = False
+                        break
+            if not woke_with_work:
+                break
     except Exception as exc:  # noqa: BLE001
+        err_msg = f"{type(exc).__name__}: {exc}"[:300]
         with _RUN_LOCK:
-            _RUN["error"] = f"{type(exc).__name__}: {exc}"[:300]
-        say(f"探寻任务失败：{type(exc).__name__}: {exc}")
+            _RUN["error"] = err_msg
+            # 清空未能执行的队列并通知兜底回调
+            while _QUEUE:
+                it = _QUEUE.popleft()
+                _QUEUED_SKUS.discard(it["sku"])
+                cb = it.get("onResult")
+                if cb:
+                    try:
+                        cb(it["sku"], None, err_msg)
+                    except Exception:  # noqa: BLE001
+                        pass
+            _RUN["queue"] = []
+            _RUN["queueLen"] = 0
+        say(f"探寻任务失败：{err_msg}")
     finally:
         try:
             if ctx is not None:
@@ -399,15 +543,36 @@ def _work(skus: list, day: str, account: str, log=None) -> None:
                     pw.stop()
             finally:
                 if got_lock:
-                    scrape_day.release()
+                    profile_lock.release(run_acc)
                 with _RUN_LOCK:
-                    _RUN.update({"active": False, "current": "",
-                                 "finishedAt": settings.now_iso()})
+                    _WORKER_ALIVE = False
+                    _WARM = False
+                    _RUN.update({
+                        "active": False,
+                        "current": "",
+                        "warm": False,
+                        "queue": [it["sku"] for it in _QUEUE],
+                        "queueLen": len(_QUEUE),
+                        "finishedAt": _RUN.get("finishedAt") or settings.now_iso(),
+                    })
+                    # 若释放瞬间恰好又有新 SKU 入队，自动补起一个 Worker
+                    if _QUEUE:
+                        _WORKER_ALIVE = True
+                        _RUN["active"] = True
+                        threading.Thread(
+                            target=_worker_loop, args=(account,),
+                            kwargs={"log": log}, name="itemprobe", daemon=True,
+                        ).start()
 
 
 def start(skus, day: str | None = None, account: str | None = None,
-          force: bool = False, log=None) -> dict:
-    """起一个后台探寻任务。force=False 时跳过 15 分钟内刚抓过的 SKU。"""
+          force: bool = False, log=None, sync_union: bool = False,
+          on_result=None) -> dict:
+    """将 SKU 入队进行商品页探寻（支持热会话复用与队列无缝追加，不报冲突）。
+
+    force=False 时跳过 15 分钟内刚抓过的 SKU。
+    """
+    global _WORKER_ALIVE
     day = ds.norm_day(day or ds.today())
     ids: list = []
     for s in skus or []:
@@ -423,15 +588,685 @@ def start(skus, day: str | None = None, account: str | None = None,
         return {"ok": True, "total": 0, "skipped": True,
                 "message": "这些 SKU 刚探寻过（15 分钟内），无需重复"}
     ids = ids[:PROBE_MAX]
-    with _RUN_LOCK:
-        if _RUN.get("active"):
-            return {"ok": False, "error": "已有探寻任务在运行，请等它结束"}
-        _RUN.update({"active": True, "total": len(ids), "done": 0, "ok": 0,
-                     "fail": 0, "current": "", "day": day, "message": "",
-                     "startedAt": settings.now_iso(), "finishedAt": None,
-                     "error": None})
     acc = account if account and str(account).lower() != "all" else settings.MAIN_ACCOUNT
-    th = threading.Thread(target=_work, args=(ids, day, acc), kwargs={"log": log},
-                          name="itemprobe", daemon=True)
+
+    with _RUN_LOCK:
+        was_active = bool(_RUN.get("active"))
+        reused = bool(_WORKER_ALIVE)
+        added: list[str] = []
+        for s in ids:
+            if s in _QUEUED_SKUS or (was_active and _RUN.get("current") == s):
+                # 已在队列中：若本次要求 sync_union，补上标记
+                if sync_union:
+                    for it in _QUEUE:
+                        if it["sku"] == s:
+                            it["syncUnion"] = True
+                            if on_result and not it.get("onResult"):
+                                it["onResult"] = on_result
+                continue
+            _QUEUE.append({
+                "sku": s, "day": day, "force": bool(force),
+                "syncUnion": bool(sync_union), "onResult": on_result,
+            })
+            _QUEUED_SKUS.add(s)
+            added.append(s)
+
+        if not added and was_active:
+            return {
+                "ok": True, "queued": True, "added": 0,
+                "total": _RUN["total"], "queueLen": len(_QUEUE),
+                "day": day, "skus": [],
+                "message": "所选 SKU 已在探寻队列中",
+            }
+        if not was_active:
+            _RUN.update({
+                "active": True, "total": len(added), "done": 0, "ok": 0, "fail": 0,
+                "current": "", "day": day, "message": "", "error": None,
+                "startedAt": settings.now_iso(), "finishedAt": None,
+            })
+        else:
+            _RUN["total"] = int(_RUN.get("total") or 0) + len(added)
+        _RUN["queue"] = [it["sku"] for it in _QUEUE]
+        _RUN["queueLen"] = len(_QUEUE)
+
+        if not _WORKER_ALIVE:
+            _WORKER_ALIVE = True
+            th = threading.Thread(
+                target=_worker_loop, args=(acc,), kwargs={"log": log},
+                name="itemprobe", daemon=True,
+            )
+            th.start()
+        else:
+            _RUN_COND.notify_all()
+
+    return {
+        "ok": True,
+        "queued": was_active,
+        "reusedSession": reused,
+        "added": len(added),
+        "total": _RUN["total"],
+        "queueLen": len(_QUEUE),
+        "day": day,
+        "skus": added,
+    }
+
+
+# ---------------------------------------------------------------- 按天分批多账号查全店商品页
+_SHARD_LOCK = threading.RLock()
+_SHARD_STOP = threading.Event()
+_POOL_CACHE: dict = {"day": "", "at": 0.0, "skus": [], "staleSkipped": 0, "staleCutoff": ""}
+_SHARD_STATE: dict = {
+    "active": False,
+    "stopping": False,
+    "batchSize": 30,
+    "perAccount": 6,
+    "rankStart": 0,
+    "rankEnd": 0,
+    "total": 0,
+    "done": 0,
+    "ok": 0,
+    "fail": 0,
+    "skipped": 0,
+    "nextRunAt": "",
+    "startedAt": None,
+    "finishedAt": None,
+    "error": None,
+    "message": "",
+    "shards": [],
+}
+
+
+def top_config_path() -> Path:
+    settings.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    return settings.CONFIG_DIR / "top_probe.json"
+
+
+def load_top_config() -> dict:
+    """读取按天分批多账号查价配置（默认：凌晨 2 点后抖动起步，每 ~60 分钟顺延查 30 个，早上 9 点前全店查完）。"""
+    fp = top_config_path()
+    raw: dict = {}
+    if fp.exists():
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                raw = d
+        except (OSError, ValueError):
+            pass
+    batch_size = max(6, min(int(raw.get("batchSize") or raw.get("topN") or 30), 60))
+    per_acc = max(2, min(int(raw.get("perAccount") or 6), 10))
+    # 兼容旧配置：如果以前存的是 intervalMin>=360，迁移默认成 60 分钟顺延一批
+    raw_int = raw.get("batchIntervalMin")
+    if raw_int is None:
+        old_int = raw.get("intervalMin")
+        raw_int = 60 if (old_int is None or int(old_int or 0) > 240) else int(old_int)
+    batch_int = max(30, min(int(raw_int or 60), 240))
+    start_hour = max(0, min(int(raw.get("startHour", 2) if raw.get("startHour") is not None else 2), 23))
+    max_daily = max(0, min(int(raw.get("maxDailySkus", 0) or 0), 500))
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "batchSize": batch_size,
+        "perAccount": per_acc,
+        "batchIntervalMin": batch_int,
+        "startHour": start_hour,
+        "maxDailySkus": max_daily,
+        "updatedAt": str(raw.get("updatedAt") or ""),
+    }
+
+
+def save_top_config(enabled: bool | None = None, batch_size: int | None = None,
+                    per_account: int | None = None,
+                    batch_interval_min: int | None = None,
+                    start_hour: int | None = None,
+                    max_daily_skus: int | None = None) -> dict:
+    cur = load_top_config()
+    if enabled is not None:
+        cur["enabled"] = bool(enabled)
+    if batch_size is not None:
+        cur["batchSize"] = max(6, min(int(batch_size), 60))
+    if per_account is not None:
+        cur["perAccount"] = max(2, min(int(per_account), 10))
+    if batch_interval_min is not None:
+        cur["batchIntervalMin"] = max(30, min(int(batch_interval_min), 240))
+    if start_hour is not None:
+        cur["startHour"] = max(0, min(int(start_hour), 23))
+    if max_daily_skus is not None:
+        cur["maxDailySkus"] = max(0, min(int(max_daily_skus), 500))
+    cur["updatedAt"] = settings.now_iso()
+    fp = top_config_path()
+    with _FILE_LOCK:
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(fp)
+    return cur
+
+
+def _probe_pool_accounts() -> list[tuple[str, str]]:
+    """返回可用于商品页分片查价的已配置账号列表 [(key, label), ...]（排除纯联盟专用账号）。"""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    try:
+        accts = settings.load_accounts() or []
+    except Exception:  # noqa: BLE001
+        accts = []
+    for a in accts:
+        k = str(a.get("key") or "").strip()
+        lbl = str(a.get("label") or k).strip()
+        if not k or k in seen:
+            continue
+        if "联盟" in lbl:
+            continue
+        pdir = Path(a.get("user_data_dir") or settings.default_profile_dir(k))
+        if not pdir.exists():
+            continue
+        seen.add(k)
+        out.append((k, lbl))
+    return out
+
+
+def all_skus_by_amt(max_skus: int = 0, lookback_days: int = 30,
+                    use_cache: bool = True) -> list[str]:
+    """按「观察池优先 → 商智最新有价日降序 → 近 N 天商智成交额降序」返回活跃 SKU 列表。
+
+    自动过滤连续 2 天以上无商智数据的旧链接（latestDay < anchor_day - 1天，极大可能已被采销转给
+    其它商家，不再浪费查价额度；手动加入观察池的 SKU 仍保留）。
+    """
+    from datetime import date
+    from . import pricewatch, unionprice
+
+    today = ds.today()
+    today_s = today.isoformat()
+    if (use_cache and _POOL_CACHE.get("day") == today_s
+            and time.time() - float(_POOL_CACHE.get("at") or 0) < 300
+            and _POOL_CACHE.get("skus")):
+        skus = list(_POOL_CACHE["skus"])
+        return skus[:max_skus] if max_skus > 0 else skus
+
+    start = (today - timedelta(days=max(lookback_days - 1, 1))).isoformat()
+    pw = pricewatch.build("all", start, today_s)
+    rows = list(pw.get("rows") or [])
+    # 以全店最新的商智有价日为锚点（兼容凌晨 2 点尚未产生当天实时数据的场景）
+    anchor = max((str(r.get("latestDay") or "") for r in rows), default=today_s) or today_s
+    try:
+        stale_cutoff = (date.fromisoformat(anchor) - timedelta(days=1)).isoformat()
+    except ValueError:
+        stale_cutoff = (today - timedelta(days=1)).isoformat()
+
+    active_rows = [r for r in rows if str(r.get("latestDay") or "") >= stale_cutoff]
+    stale_skipped = len(rows) - len(active_rows)
+    # 严格与「价格变化」默认排序一致：先按商智价格更新时间降序，再按成交金额降序
+    active_rows.sort(
+        key=lambda r: (str(r.get("latestDay") or ""), float(r.get("amt") or 0.0)),
+        reverse=True,
+    )
+
+    picked: list[str] = []
+    seen: set[str] = set()
+    wl = (unionprice.load_watchlist() or {}).get("skus") or []
+    for s in wl:
+        sid = str(s or "").strip()
+        if sid.isdigit() and sid not in seen:
+            seen.add(sid)
+            picked.append(sid)
+    for r in active_rows:
+        sid = str(r.get("skuId") or "").strip()
+        if sid.isdigit() and sid not in seen:
+            seen.add(sid)
+            picked.append(sid)
+    _POOL_CACHE.update({
+        "day": today_s,
+        "at": time.time(),
+        "skus": picked,
+        "staleSkipped": stale_skipped,
+        "staleCutoff": stale_cutoff,
+    })
+    return picked[:max_skus] if max_skus > 0 else picked
+
+
+def daily_coverage(max_skus: int | None = None, use_cache: bool = True) -> dict:
+    """统计今日活跃 SKU（已排除连着 2 天无商智数据的旧链接）的商品页查价进度。"""
+    cfg = load_top_config()
+    cap = cfg["maxDailySkus"] if max_skus is None else max_skus
+    day = ds.today().isoformat()
+    pool = all_skus_by_amt(max_skus=cap, use_cache=use_cache)
+    have = load_day(day).get("rows") or {}
+    done_today = 0
+    ok_today = 0
+    rem_skus: list[str] = []
+    for s in pool:
+        rec = have.get(s)
+        if rec is not None:
+            done_today += 1
+            if not rec.get("error") and rec.get("price"):
+                ok_today += 1
+        else:
+            rem_skus.append(s)
+    return {
+        "day": day,
+        "totalPool": len(pool),
+        "doneToday": done_today,
+        "okToday": ok_today,
+        "remaining": len(rem_skus),
+        "staleSkipped": int(_POOL_CACHE.get("staleSkipped") or 0),
+        "staleCutoff": str(_POOL_CACHE.get("staleCutoff") or ""),
+        "allDone": bool(pool and not rem_skus),
+    }
+
+
+def set_next_run_at(ts_iso: str) -> None:
+    with _SHARD_LOCK:
+        _SHARD_STATE["nextRunAt"] = str(ts_iso or "")
+
+
+def shard_status() -> dict:
+    with _SHARD_LOCK:
+        st = dict(_SHARD_STATE)
+        st["shards"] = [dict(x) for x in (_SHARD_STATE.get("shards") or [])]
+    cfg = load_top_config()
+    st["config"] = cfg
+    st["accounts"] = [{"key": k, "label": lbl} for k, lbl in _probe_pool_accounts()]
+    try:
+        st["coverage"] = daily_coverage(cfg["maxDailySkus"], use_cache=True)
+    except Exception:  # noqa: BLE001
+        st["coverage"] = {"day": ds.today().isoformat(), "totalPool": 0,
+                          "doneToday": 0, "okToday": 0, "remaining": 0, "allDone": False}
+    return st
+
+
+def _shard_say(msg: str, log=None) -> None:
+    with _SHARD_LOCK:
+        _SHARD_STATE["message"] = msg
+    if log:
+        try:
+            log(f"[Top分账号查价] {msg}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _work_sharded(plan: list[tuple[str, str, list[str]]], day: str, log=None) -> None:
+    """多账号分片执行器：最多 2 个浏览器并发，每个账号单 Tab 连续查完自己分到的 SKU。"""
+    from . import profile_lock, unionprice
+    from .browser import launch_persistent
+
+    # 出口同 IP，严格限制最多 2 个浏览器并发，既快又防风控，同时留出槽位给商智抓取
+    sem = threading.Semaphore(2)
+    failover_lock = threading.Lock()
+    failover_skus: list[str] = []
+    healthy_accounts: list[tuple[str, str]] = []
+
+    def _run_one_shard(idx: int, acc: str, lbl: str, skus: list[str]) -> None:
+        if _SHARD_STOP.is_set():
+            with _SHARD_LOCK:
+                _SHARD_STATE["shards"][idx]["state"] = "stopped"
+            return
+        sem.acquire()
+        got_lock = False
+        pw = ctx = None
+        try:
+            if _SHARD_STOP.is_set():
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["state"] = "stopped"
+                return
+            with _SHARD_LOCK:
+                _SHARD_STATE["shards"][idx]["state"] = "waiting"
+            # 分段等待账号锁，确保点「停止」时 0.5 秒内可中断等待
+            lock_deadline = time.monotonic() + 45.0
+            while not _SHARD_STOP.is_set():
+                if profile_lock.acquire(account=acc, timeout=0.5, name="top-probe"):
+                    got_lock = True
+                    break
+                if time.monotonic() >= lock_deadline:
+                    break
+            if _SHARD_STOP.is_set():
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["state"] = "stopped"
+                return
+            if not got_lock:
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["state"] = "skipped"
+                    _SHARD_STATE["shards"][idx]["error"] = "账号繁忙，转其它账号"
+                with failover_lock:
+                    failover_skus.extend(skus)
+                return
+            with _SHARD_LOCK:
+                _SHARD_STATE["shards"][idx]["state"] = "running"
+
+            pw, ctx = launch_persistent(headless=True, account=acc)
+            page = ctx.new_page()
+            page.route("**/*", _block_heavy)
+            login_broken = False
+            stopped_early = False
+
+            for i, sku in enumerate(skus):
+                if _SHARD_STOP.is_set():
+                    stopped_early = True
+                    break
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["current"] = sku
+                rec = _probe_one(page, sku)
+                err = rec.get("error") or ""
+
+                # 若该账号登录态失效，立刻停用该分片并把剩余 SKU 转给健康账号
+                if "登录页" in err or "passport.jd.com" in (rec.get("finalUrl") or ""):
+                    login_broken = True
+                    with _SHARD_LOCK:
+                        _SHARD_STATE["shards"][idx]["state"] = "expired"
+                        _SHARD_STATE["shards"][idx]["error"] = "登录态失效，已转其它账号"
+                    with failover_lock:
+                        failover_skus.extend(skus[i:])
+                    break
+
+                _save_record(rec, day)
+                if not err and rec.get("price"):
+                    fp = float(rec["price"])
+                    lp = float(rec.get("listPrice") or fp)
+                    u_rec = {
+                        "skuId": sku,
+                        "name": str(rec.get("name") or "")[:200],
+                        "finalPrice": round(fp, 2),
+                        "listPrice": round(lp, 2),
+                        "lowestPrice": round(fp, 2),
+                        "coupons": ([{"label": rec["couponLabel"]}]
+                                    if rec.get("couponLabel") else []),
+                        "couponLabel": rec.get("couponLabel") or "",
+                        "seckill": rec.get("seckill") or {"on": False},
+                        "source": "item_page",
+                        "probeAccount": lbl,
+                        "at": settings.now_iso(),
+                    }
+                    unionprice.save_records({sku: u_rec}, day=day, source="item_page")
+                    with _SHARD_LOCK:
+                        _SHARD_STATE["ok"] += 1
+                        _SHARD_STATE["done"] += 1
+                        _SHARD_STATE["shards"][idx]["ok"] += 1
+                        _SHARD_STATE["shards"][idx]["done"] += 1
+                        d_now, t_now = _SHARD_STATE["done"], _SHARD_STATE["total"]
+                    cpn = f" · {rec['couponLabel']}" if rec.get("couponLabel") else ""
+                    _shard_say(f"进度 {d_now}/{t_now} · [{lbl}] SKU {sku} ¥{fp:.2f}{cpn}", log)
+                else:
+                    with _SHARD_LOCK:
+                        _SHARD_STATE["fail"] += 1
+                        _SHARD_STATE["done"] += 1
+                        _SHARD_STATE["shards"][idx]["fail"] += 1
+                        _SHARD_STATE["shards"][idx]["done"] += 1
+
+                # 同账号相邻商品礼貌随机间隔，同时响应即时停止信号
+                if i + 1 < len(skus):
+                    if _SHARD_STOP.wait(timeout=random.uniform(1.8, 3.2)):
+                        stopped_early = True
+                        break
+
+            if stopped_early:
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["state"] = "stopped"
+                    _SHARD_STATE["shards"][idx]["current"] = ""
+            elif not login_broken:
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["state"] = "done"
+                    _SHARD_STATE["shards"][idx]["current"] = ""
+                with failover_lock:
+                    healthy_accounts.append((acc, lbl))
+        except Exception as exc:  # noqa: BLE001
+            with _SHARD_LOCK:
+                _SHARD_STATE["shards"][idx]["state"] = "error"
+                _SHARD_STATE["shards"][idx]["error"] = f"{type(exc).__name__}: {exc}"[:120]
+        finally:
+            try:
+                if ctx is not None:
+                    ctx.close()
+            finally:
+                try:
+                    if pw is not None:
+                        pw.stop()
+                finally:
+                    if got_lock:
+                        profile_lock.release(acc)
+                    sem.release()
+
+    try:
+        threads = []
+        for idx, (acc, lbl, skus) in enumerate(plan):
+            if _SHARD_STOP.is_set():
+                with _SHARD_LOCK:
+                    _SHARD_STATE["shards"][idx]["state"] = "stopped"
+                continue
+            th = threading.Thread(
+                target=_run_one_shard, args=(idx, acc, lbl, skus),
+                name=f"top-probe-{acc}", daemon=True,
+            )
+            th.start()
+            threads.append(th)
+            # 错峰启动 1.2 秒，响应即时停止信号
+            if _SHARD_STOP.wait(timeout=1.2):
+                break
+        for th in threads:
+            th.join()
+
+        # 若有某个分片因账号繁忙/失效未跑完（且未被手动停止），用第一个健康账号单 Tab 补跑剩余 SKU
+        if not _SHARD_STOP.is_set() and failover_skus and healthy_accounts:
+            fb_acc, fb_lbl = healthy_accounts[0]
+            _shard_say(f"用空闲账号「{fb_lbl}」补查 {len(failover_skus)} 个 SKU…", log)
+            if profile_lock.acquire(account=fb_acc, timeout=30, name="top-probe-fb"):
+                pw = ctx = None
+                try:
+                    pw, ctx = launch_persistent(headless=True, account=fb_acc)
+                    page = ctx.new_page()
+                    page.route("**/*", _block_heavy)
+                    for i, sku in enumerate(failover_skus):
+                        if _SHARD_STOP.is_set():
+                            break
+                        rec = _probe_one(page, sku)
+                        _save_record(rec, day)
+                        if not rec.get("error") and rec.get("price"):
+                            fp = float(rec["price"])
+                            lp = float(rec.get("listPrice") or fp)
+                            u_rec = {
+                                "skuId": sku,
+                                "name": str(rec.get("name") or "")[:200],
+                                "finalPrice": round(fp, 2),
+                                "listPrice": round(lp, 2),
+                                "lowestPrice": round(fp, 2),
+                                "coupons": ([{"label": rec["couponLabel"]}]
+                                            if rec.get("couponLabel") else []),
+                                "couponLabel": rec.get("couponLabel") or "",
+                                "seckill": rec.get("seckill") or {"on": False},
+                                "source": "item_page",
+                                "probeAccount": fb_lbl,
+                                "at": settings.now_iso(),
+                            }
+                            unionprice.save_records({sku: u_rec}, day=day, source="item_page")
+                            with _SHARD_LOCK:
+                                _SHARD_STATE["ok"] += 1
+                                _SHARD_STATE["done"] += 1
+                        else:
+                            with _SHARD_LOCK:
+                                _SHARD_STATE["fail"] += 1
+                                _SHARD_STATE["done"] += 1
+                        if i + 1 < len(failover_skus):
+                            if _SHARD_STOP.wait(timeout=random.uniform(1.8, 3.0)):
+                                break
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+                    if pw is not None:
+                        pw.stop()
+                    profile_lock.release(fb_acc)
+
+        with _SHARD_LOCK:
+            ok_n, fail_n = _SHARD_STATE["ok"], _SHARD_STATE["fail"]
+            rs, re_ = _SHARD_STATE.get("rankStart") or 0, _SHARD_STATE.get("rankEnd") or 0
+            span_txt = f"（第 {rs}~{re_} 位）" if rs and re_ else ""
+            if _SHARD_STOP.is_set():
+                msg = f"已手动停止本批查价{span_txt}（已成功 {ok_n} 个" + (f"，失败 {fail_n} 个）" if fail_n else "）")
+            else:
+                msg = (f"本批查价完成{span_txt}：成功 {ok_n} 个"
+                       + (f"，失败 {fail_n} 个" if fail_n else ""))
+            _SHARD_STATE.update({
+                "active": False,
+                "stopping": False,
+                "finishedAt": settings.now_iso(),
+                "message": msg,
+            })
+        if log:
+            try:
+                log(f"[Top分账号查价] {msg}")
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"{type(exc).__name__}: {exc}"[:240]
+        with _SHARD_LOCK:
+            _SHARD_STATE.update({
+                "active": False,
+                "stopping": False,
+                "finishedAt": settings.now_iso(),
+                "error": err_msg,
+                "message": f"Top 分账号查价失败：{err_msg}",
+            })
+
+
+def stop_top_sharded(log=None) -> dict:
+    """立即请求停止正在运行的 Top 分账号查价任务（各分片在当前页面结束后立刻关闭浏览器退出）。"""
+    _SHARD_STOP.set()
+    with _SHARD_LOCK:
+        was_active = bool(_SHARD_STATE.get("active"))
+        if was_active:
+            _SHARD_STATE["stopping"] = True
+            _SHARD_STATE["message"] = "正在停止 Top 分账号查价（等待当前商品页结束，几秒内关闭浏览器）…"
+    if was_active and log:
+        try:
+            log("[Top分账号查价] 收到手动停止指令，正在中断剩余分片…")
+        except Exception:  # noqa: BLE001
+            pass
+    st = shard_status()
+    st["okCount"] = st.pop("ok", 0)
+    st["failCount"] = st.pop("fail", 0)
+    return {"ok": True, "wasActive": was_active, **st}
+
+
+def start_top_sharded(batch_size: int | None = None, per_account: int | None = None,
+                      force_reset: bool = False, log=None) -> dict:
+    """按天顺延分批查全店：从今日尚未查过的 SKU 里取下一批（默认 30 个），均匀分给多账号查商品页真实到手价。"""
+    # 先快速检查是否已在运行（绝不在持锁时调用 shard_status，避免自死锁！）
+    with _SHARD_LOCK:
+        already = bool(_SHARD_STATE.get("active"))
+    if already:
+        st = shard_status()
+        st["okCount"] = st.pop("ok", 0)
+        st["failCount"] = st.pop("fail", 0)
+        return {"ok": True, "alreadyRunning": True, **st}
+
+    cfg = load_top_config()
+    bs = max(6, min(int(batch_size or cfg["batchSize"]), 60))
+    per = max(2, min(int(per_account or cfg["perAccount"]), 10))
+
+    accts = _probe_pool_accounts()
+    if not accts:
+        return {"ok": False, "error": "没有可用的已登录京东账号"}
+
+    day = ds.today().isoformat()
+    pool = all_skus_by_amt(max_skus=cfg["maxDailySkus"], lookback_days=30, use_cache=False)
+    if not pool:
+        return {"ok": False, "error": "本地商智暂无有成交的 SKU"}
+
+    have = load_day(day).get("rows") or {}
+    if force_reset:
+        todo_all = list(pool)
+        done_before = 0
+    else:
+        todo_all = [s for s in pool if s not in have]
+        done_before = len(pool) - len(todo_all)
+
+    if not todo_all:
+        msg = f"今日全店 {len(pool)}/{len(pool)} 个有成交 SKU 已全部查完，明日自动新一轮"
+        with _SHARD_LOCK:
+            _SHARD_STATE["message"] = msg
+        return {
+            "ok": True,
+            "allDoneToday": True,
+            "total": 0,
+            "doneToday": done_before,
+            "totalPool": len(pool),
+            "message": msg,
+        }
+
+    # 本批只取下一批 batchSize（且 <= 账号数 * perAccount），均匀分给各账号
+    max_total = min(bs, len(accts) * per)
+    todo = todo_all[:max_total]
+    rank_start = done_before + 1
+    rank_end = done_before + len(todo)
+    use_cnt = min(len(accts), max(1, (len(todo) + per - 1) // per))
+    if len(todo) >= len(accts):
+        use_cnt = len(accts)
+    chosen = accts[:use_cnt]
+
+    buckets: list[list[str]] = [[] for _ in range(use_cnt)]
+    for i, sku in enumerate(todo):
+        buckets[i % use_cnt].append(sku)
+
+    plan: list[tuple[str, str, list[str]]] = []
+    shard_meta: list[dict] = []
+    for (k, lbl), skus in zip(chosen, buckets):
+        if not skus:
+            continue
+        plan.append((k, lbl, skus))
+        shard_meta.append({
+            "account": k,
+            "label": lbl,
+            "total": len(skus),
+            "done": 0,
+            "ok": 0,
+            "fail": 0,
+            "current": "",
+            "state": "queued",
+            "error": "",
+        })
+
+    with _SHARD_LOCK:
+        if _SHARD_STATE.get("active"):
+            already_now = True
+        else:
+            already_now = False
+            _SHARD_STOP.clear()
+            _SHARD_STATE.update({
+                "active": True,
+                "stopping": False,
+                "batchSize": bs,
+                "perAccount": per,
+                "rankStart": rank_start,
+                "rankEnd": rank_end,
+                "total": len(todo),
+                "done": 0,
+                "ok": 0,
+                "fail": 0,
+                "skipped": done_before,
+                "startedAt": settings.now_iso(),
+                "finishedAt": None,
+                "error": None,
+                "message": (f"第 {rank_start}~{rank_end} 位（共 {len(todo)} 个）已分给 {len(plan)} 个账号，"
+                            f"每账号约 {max(len(x[2]) for x in plan)} 个…"),
+                "shards": shard_meta,
+            })
+    if already_now:
+        st = shard_status()
+        st["okCount"] = st.pop("ok", 0)
+        st["failCount"] = st.pop("fail", 0)
+        return {"ok": True, "alreadyRunning": True, **st}
+
+    th = threading.Thread(
+        target=_work_sharded,
+        args=(plan, day),
+        kwargs={"log": log},
+        name="top-probe-master",
+        daemon=True,
+    )
     th.start()
-    return {"ok": True, "total": len(ids), "day": day, "skus": ids}
+    return {
+        "ok": True,
+        "started": True,
+        "rankStart": rank_start,
+        "rankEnd": rank_end,
+        "total": len(todo),
+        "doneToday": done_before,
+        "totalPool": len(pool),
+        "accountsUsed": len(plan),
+        "shards": shard_meta,
+    }

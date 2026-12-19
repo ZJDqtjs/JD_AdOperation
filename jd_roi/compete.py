@@ -22,8 +22,10 @@ import datetime as dt
 import gzip
 import json
 import re
+import threading
 import time
 import urllib.parse
+from collections import deque
 from pathlib import Path
 
 from . import settings
@@ -142,34 +144,167 @@ def _resolve_cid(sku, account: str) -> tuple[int, str]:
     return 0, ""
 
 
-# ---------------------------------------------------------------- 浏览器
+# ---------------------------------------------------------------- 浏览器（按账号队列 + 双 Tab 热会话复用）
+_IDLE_KEEPALIVE = 30.0
+_POOL_LOCK = threading.Lock()
+_WORKERS: dict[str, "_CompeteWorker"] = {}
+
+
+class _CompeteWorker:
+    """单个账号的竞品抓取队列 Worker：复用同一浏览器 + 常驻 jzt.jd.com/msa/ Tab。"""
+
+    def __init__(self, account: str):
+        self.account = account
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queue: deque = deque()
+        self._alive = False
+
+    def submit(self, fn, log=None):
+        ev = threading.Event()
+        box: dict = {}
+        with self._lock:
+            q_before = len(self._queue)
+            reused = self._alive
+            self._queue.append((fn, log, ev, box))
+            if not self._alive:
+                self._alive = True
+                threading.Thread(
+                    target=self._loop, name=f"compete-{self.account}", daemon=True,
+                ).start()
+            else:
+                self._cond.notify_all()
+        if log:
+            if q_before > 0:
+                log(f"已入队（前方 {q_before} 个，将复用同一浏览器会话）…")
+            elif reused:
+                log("复用已打开的浏览器会话…")
+        ev.wait()
+        if "exc" in box:
+            raise box["exc"]
+        return box.get("res")
+
+    def _loop(self) -> None:
+        from . import profile_lock
+        from .browser import launch_persistent
+
+        got_lock = False
+        pw = ctx = jzt_page = search_page = None
+        try:
+            while True:
+                with self._lock:
+                    if not self._queue:
+                        break
+                    first_log = self._queue[0][1]
+
+                if not got_lock:
+                    if first_log:
+                        first_log("等待浏览器登录态空闲…")
+                    if not profile_lock.acquire(account=self.account, timeout=45.0, name="compete"):
+                        err = profile_lock.ProfileBusyError(profile_lock.busy_reason(self.account))
+                        with self._lock:
+                            while self._queue:
+                                _fn, _lg, ev, box = self._queue.popleft()
+                                box["exc"] = err
+                                ev.set()
+                        return
+                    got_lock = True
+                    if first_log:
+                        first_log("打开浏览器并进入京准通（后续竞品查询将复用此会话）…")
+                    pw, ctx = launch_persistent(headless=True, account=self.account)
+                    jzt_page = ctx.new_page()
+                    # jzt_page 常驻 jzt.jd.com/msa/，连续查多个 SKU 时不再重复打开加载
+                    jzt_page.goto("https://jzt.jd.com/msa/", wait_until="domcontentloaded", timeout=45000)
+                    jzt_page.wait_for_timeout(3000)
+                    search_page = ctx.new_page()
+
+                # 连续消费当前队列
+                while True:
+                    with self._lock:
+                        if not self._queue:
+                            break
+                        fn, _lg, ev, box = self._queue.popleft()
+                    try:
+                        box["res"] = fn(jzt_page, search_page)
+                    except Exception as exc:  # noqa: BLE001
+                        box["exc"] = exc
+                    finally:
+                        ev.set()
+
+                # 队列清空：热保活 30s；期间再点看竞品 0 秒复用，有其它任务争抢锁则立即让出
+                deadline = time.monotonic() + _IDLE_KEEPALIVE
+                woke = False
+                while time.monotonic() < deadline:
+                    if profile_lock.should_yield(self.account):
+                        break
+                    with self._lock:
+                        if self._queue:
+                            woke = True
+                            break
+                        self._cond.wait(timeout=0.3)
+                        if self._queue:
+                            woke = True
+                            break
+                if not woke:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                while self._queue:
+                    _fn, _lg, ev, box = self._queue.popleft()
+                    box["exc"] = exc
+                    ev.set()
+        finally:
+            try:
+                if ctx is not None:
+                    ctx.close()
+            finally:
+                try:
+                    if pw is not None:
+                        pw.stop()
+                finally:
+                    if got_lock:
+                        profile_lock.release(self.account)
+                    with self._lock:
+                        self._alive = False
+                        if self._queue:
+                            self._alive = True
+                            threading.Thread(
+                                target=self._loop, name=f"compete-{self.account}", daemon=True,
+                            ).start()
+
+
+def _get_worker(account: str) -> _CompeteWorker:
+    with _POOL_LOCK:
+        w = _WORKERS.get(account)
+        if w is None:
+            w = _CompeteWorker(account)
+            _WORKERS[account] = w
+        return w
+
+
 @contextlib.contextmanager
 def _session(account: str, wait: float = 45.0, log=None):
-    from . import scrape_day
+    from . import profile_lock
     from .browser import launch_persistent
 
     if log:
         log("等待浏览器登录态空闲…")
-    if not scrape_day.acquire(timeout=wait, name="compete"):
-        raise RuntimeError("系统正在执行抓取任务（补齐历史数据），等它结束后再点「重新抓取」")
-    pw = ctx = None
-    try:
-        pw, ctx = launch_persistent(headless=True, account=account)
-        page = ctx.new_page()
-        # 必须落在 jd.com 域名下再发 fetch：about:blank 跨域会被浏览器拦掉
-        page.goto("https://jzt.jd.com/msa/", wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(3000)
-        yield page
-    finally:
+    with profile_lock.hold(account, timeout=wait, name="compete"):
+        pw = ctx = None
         try:
-            if ctx is not None:
-                ctx.close()
+            pw, ctx = launch_persistent(headless=True, account=account)
+            page = ctx.new_page()
+            # 必须落在 jd.com 域名下再发 fetch：about:blank 跨域会被浏览器拦掉
+            page.goto("https://jzt.jd.com/msa/", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(3000)
+            yield page
         finally:
             try:
+                if ctx is not None:
+                    ctx.close()
+            finally:
                 if pw is not None:
                     pw.stop()
-            finally:
-                scrape_day.release()
 
 
 def _post(page, url: str, payload: dict) -> dict:
@@ -421,14 +556,14 @@ def collect(sku, account: str | None = None, keyword: str | None = None,
     say = log or (lambda _m: None)
 
     cid, cid_src = _resolve_cid(sku, acc)
-    say(f"类目 {'/'.join(filter(None, [str(cid) if cid else '', cid_src]))}，打开浏览器…")
+    say(f"类目 {'/'.join(filter(None, [str(cid) if cid else '', cid_src]))}，准备抓取…")
 
-    with _session(acc, log=say) as page:
+    def _run_in_browser(jzt_page, search_page):
         say("读取京东相关词…")
-        related = _related_words(page, sku)
+        related = _related_words(jzt_page, sku)
         kw = _pick_keyword(name or "", related, keyword)
         say(f"按「{kw}」抓取前台同款…")
-        cards = _search_cards(page, kw, pages=1)
+        cards = _search_cards(search_page, kw, pages=1)
         competitors = _pick_competitors(cards, kw, sku, own_title=name or "")
 
         say("读取行业关键词效率…")
@@ -436,7 +571,7 @@ def collect(sku, account: str | None = None, keyword: str | None = None,
                         if x["word"] != kw and kw[:2] in x["word"]][:3]
         trends = []
         for w in words[:4]:
-            t = _trend(page, w, cid)
+            t = _trend(jzt_page, w, cid)
             if t:
                 trends.append(t)
             time.sleep(0.8)
@@ -444,8 +579,11 @@ def collect(sku, account: str | None = None, keyword: str | None = None,
         say("读取京东推词（热搜/潜力/竞品/争夺）…")
         recs = {}
         for tname in KW_TYPES:
-            recs[tname] = _recs(page, sku, tname)
+            recs[tname] = _recs(jzt_page, sku, tname)
             time.sleep(0.5)
+        return related, kw, competitors, trends, recs
+
+    related, kw, competitors, trends, recs = _get_worker(acc).submit(_run_in_browser, log=say)
 
     say("读取本店近 30 天搜索词…")
     own = _own_terms(acc, kw[:2])

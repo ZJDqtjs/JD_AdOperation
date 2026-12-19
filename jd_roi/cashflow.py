@@ -946,9 +946,9 @@ class Runner:
     与扫码登录 / 保活 / 其它抓取任务互斥，避免两个 Chromium 抢同一个 Profile。
     """
 
-    def __init__(self, profile_lock: threading.Lock | None = None):
+    def __init__(self, profile_lock=None):
         self._lock = threading.Lock()
-        self._profile_lock = profile_lock or threading.Lock()
+        self._profile_lock = profile_lock
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
         b, e = default_range(30)
@@ -1001,36 +1001,38 @@ class Runner:
 
     def _run(self, begin: str, end: str,
              plan: dict[str, list[tuple[str, str]]]) -> None:
+        from . import profile_lock as plock
+
         keys = list(plan)
         try:
-            if not self._profile_lock.acquire(timeout=300):
-                raise RuntimeError("浏览器登录态被其它任务占用（登录/保活/抓取），稍后再试")
-            try:
-                for i, key in enumerate(keys):
-                    if self._cancel.is_set():
-                        break
-                    label = settings.get_account(key).get("label") or key
-                    spans = plan[key]
-                    with self._lock:
-                        self._state.update({"account": label,
-                                            "message": f"正在补「{label}」缺的 {span_text(spans)}…"})
-                    try:
+            for i, key in enumerate(keys):
+                if self._cancel.is_set():
+                    break
+                label = settings.get_account(key).get("label") or key
+                spans = plan[key]
+                with self._lock:
+                    self._state.update({"account": label,
+                                        "message": f"等待「{label}」浏览器空闲…"})
+                try:
+                    with plock.hold_compat(self._profile_lock, account=key,
+                                           timeout=300, name="cashflow"):
+                        with self._lock:
+                            self._state.update({"account": label,
+                                                "message": f"正在补「{label}」缺的 {span_text(spans)}…"})
                         for raw in fetch_spans(key, spans, begin, end):
                             save(raw)                 # 先按小段落盘
-                        merged = _merge_account(key, begin, end)
-                        if merged:
-                            merged["fetched_at"] = settings.now_iso()
-                            save(merged)              # 再拼成整段，下次查询直接命中
-                            _cleanup_contained(key, begin, end)
-                    except Exception as e:  # noqa: BLE001
-                        with self._lock:
-                            self._state["failed"].append(f"{label}：{type(e).__name__}: {e}")
+                    merged = _merge_account(key, begin, end)
+                    if merged:
+                        merged["fetched_at"] = settings.now_iso()
+                        save(merged)              # 再拼成整段，下次查询直接命中
+                        _cleanup_contained(key, begin, end)
+                except Exception as e:  # noqa: BLE001
                     with self._lock:
-                        self._state["done"] = i + 1
-                    if i < len(keys) - 1:
-                        time.sleep(6 + random.random() * 4)
-            finally:
-                self._profile_lock.release()
+                        self._state["failed"].append(f"{label}：{type(e).__name__}: {e}")
+                with self._lock:
+                    self._state["done"] = i + 1
+                if i < len(keys) - 1:
+                    time.sleep(6 + random.random() * 4)
             with self._lock:
                 failed = self._state["failed"]
                 self._state.update({
@@ -1048,7 +1050,7 @@ class Runner:
 _runner: Runner | None = None
 
 
-def runner(profile_lock: threading.Lock | None = None) -> Runner:
+def runner(profile_lock=None) -> Runner:
     global _runner
     if _runner is None:
         _runner = Runner(profile_lock=profile_lock)

@@ -183,11 +183,21 @@ MAX_BACKFILL_DAYS = _env_int("JD_MAX_BACKFILL_DAYS", 120)
 # 商智「昨天」的商品明细凌晨 1 点还没出，接口会「成功但 0 行」。白天定时只补商智：
 # 只在 08:00~23:00 之间、最近 3 天仍有 0 行天时尝试，两次尝试至少间隔 1 小时。
 SZ_RETRY_ENABLED = _env_bool("JD_SZ_RETRY", True)
+# 月中利润复盘：每月 N 号统计「本月 1 号 ~ 昨天」的全部账号利润 + 毛保诊断，
+# 落 data/reports/midmonth_<end>.json/.html，页面 /midmonth。
+MIDMONTH_ENABLED = _env_bool("JD_MIDMONTH", True)
+MIDMONTH_DAY = _env_int("JD_MIDMONTH_DAY", 15)
+MIDMONTH_HOUR = _env_int("JD_MIDMONTH_HOUR", 9)
+MIDMONTH_MINUTE = _env_int("JD_MIDMONTH_MINUTE", 10)
 # 团长诊断（出单团长）D-1 数据要次日早上才更新，凌晨抓只能拿到空包。
 # 默认早上 09:40 补抓最近 2 天，保证页面「出单团长」表不缺最新一天。
 ACTIVITY_PERF_ENABLED = _env_bool("JD_ACTIVITY_PERF_REFRESH", True)
 ACTIVITY_PERF_HOUR = _env_int("JD_ACTIVITY_PERF_HOUR", 9)
 ACTIVITY_PERF_MINUTE = _env_int("JD_ACTIVITY_PERF_MINUTE", 40)
+# 团长诊断今日实时：白天定时只拉「今日实时」（每账号 3 个轻量接口，不翻订单明细），
+# 配合页面「刷新今日实时」按钮，打开页面即可看到当天团长诊断数据。
+ACTIVITY_RT_ENABLED = _env_bool("JD_ACTIVITY_RT", True)
+ACTIVITY_RT_INTERVAL = _env_int("JD_ACTIVITY_RT_INTERVAL", 3600)  # 秒（默认 60 分钟）
 SZ_RETRY_START_HOUR = _env_int("JD_SZ_RETRY_START_HOUR", 8)
 SZ_RETRY_END_HOUR = _env_int("JD_SZ_RETRY_END_HOUR", 23)
 SZ_RETRY_INTERVAL = _env_int("JD_SZ_RETRY_INTERVAL", 3600)      # 秒
@@ -203,6 +213,8 @@ SZ_RT_INTERVAL = _env_int("JD_SZ_RT_INTERVAL", 1800)            # 秒（默认 3
 POP_ORDER_ENABLED = _env_bool("JD_POP_ORDER", True)
 POP_ORDER_REFRESH_DAYS = _env_int("JD_POP_ORDER_REFRESH_DAYS", 7)     # 每晚回刷最近 N 天
 POP_ORDER_BACKFILL_DAYS = _env_int("JD_POP_ORDER_BACKFILL_DAYS", 30)  # 首次补多少天
+POP_ORDER_CUTOFF_HOUR = _env_int("JD_POP_ORDER_CUTOFF_HOUR", 15)      # 每天截单前自动拉取（小时）
+POP_ORDER_CUTOFF_MINUTE = _env_int("JD_POP_ORDER_CUTOFF_MINUTE", 59)  # 每天截单前自动拉取（分钟）
 
 # ---------------- CPS 按天缓存 ----------------
 # 京准通「订单明细」按**完成日**查询，逐单 totalCosFee（佣金+团长服务费+平台服务费）
@@ -212,6 +224,8 @@ CPS_DAYS_ENABLED = _env_bool("JD_CPS_DAYS", True)
 
 # ---------------- 抓取 ----------------
 HEADLESS = _env_bool("JD_HEADLESS", True)
+# 同时存活的无头 Chromium 进程上限（多账号并发时的内存/风控护栏，8G 内存建议 3）
+MAX_BROWSERS = max(_env_int("JD_MAX_BROWSERS", 3), 1)
 SW_MAX_ROWS = _env_int("JD_SW_MAX_ROWS", 2000)
 # 商智页面要等它自己发请求才能捕获动态签名头，等多久
 SZ_CAPTURE_WAIT = _env_int("JD_SZ_CAPTURE_WAIT", 13000)
@@ -249,6 +263,23 @@ DEFAULT_ACCOUNTS = [
 ]
 
 
+LOGIN_TYPES = ("jzt", "pop", "union")
+LOGIN_TYPE_LABELS = {
+    "jzt": "京准通商家",
+    "pop": "POP订单店",
+    "union": "普通京东/联盟",
+}
+
+
+def _infer_login_type(a: dict) -> str:
+    raw = str(a.get("login_type") or "").strip().lower()
+    if raw in LOGIN_TYPES:
+        return raw
+    if bool(a.get("orders_only")) or "pop" in str(a.get("label") or "").lower():
+        return "pop"
+    return "jzt"
+
+
 def _normalize(accs: list) -> list:
     out = []
     for a in accs:
@@ -258,12 +289,26 @@ def _normalize(accs: list) -> list:
         acc = dict(a)
         acc["key"] = key
         acc["label"] = a.get("label") or key
-        acc["account_id"] = a.get("account_id") or 0
+        login_type = _infer_login_type(acc)
+        acc["login_type"] = login_type
+        acc["account_id"] = 0 if login_type == "union" else int(a.get("account_id") or 0)
         acc["user_data_dir"] = a.get("user_data_dir") or default_profile_dir(key)
         # 「主账号」用显式标记，不再依赖列表第一位：调整显示顺序时主账号不会跟着漂
         acc["main"] = bool(a.get("main"))
-        # 「只看订单」的店铺（POP 店）：不参与任何广告抓取/报表，只按天缓存订单列表
-        acc["orders_only"] = bool(a.get("orders_only"))
+        # 「只看订单」的店铺（POP 店）：关联 /pop 订单页
+        if login_type == "pop":
+            acc["orders_only"] = True
+        elif login_type == "union":
+            acc["orders_only"] = False
+        else:
+            acc["orders_only"] = bool(a.get("orders_only"))
+        # 是否在控制台与广告/经营报表中展示（普通京东/联盟账号不参与广告报表）
+        if login_type == "union":
+            acc["show_in_reports"] = False
+        elif "show_in_reports" in a and a["show_in_reports"] is not None:
+            acc["show_in_reports"] = bool(a["show_in_reports"])
+        else:
+            acc["show_in_reports"] = not acc["orders_only"]
         out.append(acc)
     return out
 
@@ -329,43 +374,91 @@ def get_account(key: str | None = None) -> dict:
                                          "user_data_dir": str(AUTH_DIR / "main")}
 
 
-def is_order_account(acc) -> bool:
-    """这个账号是否「只看订单」（不抓广告）。
+def account_login_type(acc) -> str:
+    """账号登录通道：jzt（京准通商家）/ pop（POP订单店）/ union（普通京东/联盟）。"""
+    if not isinstance(acc, dict):
+        acc = get_account(str(acc)) if acc else get_account()
+    return _infer_login_type(acc)
 
-    显式标记 orders_only 优先；老配置没写标记时，账号名里带 pop 的也按订单账号处理，
-    避免升级后把 POP 店当成广告账号去抓京准通。
+
+def is_union_account(acc) -> bool:
+    """是否普通京东 / 京东联盟账号（走个人 passport.jd.com 登录，不参与广告报表）。"""
+    return account_login_type(acc) == "union"
+
+
+def is_order_account(acc) -> bool:
+    """这个账号是否 POP 订单店铺（在 /pop 订单页使用）。
+
+    显式 login_type=="pop" 或 orders_only 优先；老配置没写标记时，账号名里带 pop 也按 POP 订单账号处理。
     """
     if not isinstance(acc, dict):
         acc = get_account(str(acc)) if acc else get_account()
+    lt = str(acc.get("login_type") or "").strip().lower()
+    if lt == "union":
+        return False
+    if lt == "pop":
+        return True
+    if lt == "jzt":
+        return bool(acc.get("orders_only"))
     return bool(acc.get("orders_only")) or "pop" in str(acc.get("label") or "").lower()
+
+
+def is_report_account(acc) -> bool:
+    """是否在控制台与广告/经营报表中展示（并参与夜间广告/商智抓取）。"""
+    if not isinstance(acc, dict):
+        acc = get_account(str(acc)) if acc else get_account()
+    if is_union_account(acc):
+        return False
+    if "show_in_reports" in acc and acc["show_in_reports"] is not None:
+        return bool(acc["show_in_reports"])
+    return not is_order_account(acc)
 
 
 def order_accounts(accs: list | None = None) -> list:
     return [a for a in (ACCOUNTS if accs is None else accs) if is_order_account(a)]
 
 
+def union_accounts(accs: list | None = None) -> list:
+    return [a for a in (ACCOUNTS if accs is None else accs) if is_union_account(a)]
+
+
 def ad_accounts(accs: list | None = None) -> list:
-    return [a for a in (ACCOUNTS if accs is None else accs) if not is_order_account(a)]
+    return [a for a in (ACCOUNTS if accs is None else accs) if is_report_account(a)]
 
 
-# ---------------- 账号管理（网页「登录」页可以增删改名） ----------------
-# 只把 key/label/account_id 写回 accounts.json；user_data_dir 用默认值时省略。
+# ---------------- 账号管理（网页「登录」页可以增删改名/配置类型与报表展示） ----------------
+# 只把必要配置字段写回 accounts.json；user_data_dir 用默认值时省略。
 def _accounts_payload(accs: list) -> list:
     out = []
     for a in accs:
         key = str(a.get("key") or "").strip()
         if not key:
             continue
+        lt = _infer_login_type(a)
+        orders_only = (lt == "pop") or (lt == "jzt" and bool(a.get("orders_only")))
+        if lt == "union":
+            show = False
+        elif "show_in_reports" in a and a["show_in_reports"] is not None:
+            show = bool(a["show_in_reports"])
+        else:
+            show = not orders_only
         item = {"key": key,
                 "label": (a.get("label") or key),
-                "account_id": int(a.get("account_id") or 0)}
+                "account_id": 0 if lt == "union" else int(a.get("account_id") or 0)}
         custom_dir = a.get("user_data_dir")
         if custom_dir and str(custom_dir) != default_profile_dir(key):
             item["user_data_dir"] = str(custom_dir)
         if a.get("main"):
             item["main"] = True
-        if a.get("orders_only"):
+        if lt != "jzt":
+            item["login_type"] = lt
+        if orders_only:
             item["orders_only"] = True
+        # 显式保存与默认不一致的展示设置（或统一在关闭/开启 POP 报表时记录）
+        if show != (not orders_only and lt != "union"):
+            item["show_in_reports"] = show
+        elif lt in ("pop", "union") and not show:
+            item["show_in_reports"] = False
         out.append(item)
     return out
 
@@ -408,16 +501,74 @@ def _next_key() -> str:
     return f"acct{i}"
 
 
-def add_account(label: str, account_id: int = 0, key: str | None = None) -> dict:
+def add_account(label: str, account_id: int = 0, key: str | None = None,
+                login_type: str = "jzt", show_in_reports: bool | None = None) -> dict:
     """新增账号（还没登录，登录后 profile 落到 AUTH_DIR/<key>）。"""
     key = (key or "").strip() or _next_key()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", key):
         raise ValueError("账号 key 只能用字母/数字/下划线/短横线")
     if any(a["key"] == key for a in ACCOUNTS):
         raise ValueError(f"账号 key 已存在：{key}")
+    lt = str(login_type or "jzt").strip().lower()
+    if lt not in LOGIN_TYPES:
+        raise ValueError(f"不支持的账号类型：{login_type}")
     label = (label or "").strip() or key
-    accs = _accounts_payload(ACCOUNTS) + [
-        {"key": key, "label": label, "account_id": int(account_id or 0)}]
+    if show_in_reports is None:
+        show = (lt == "jzt")
+    else:
+        show = False if lt == "union" else bool(show_in_reports)
+    item = {
+        "key": key,
+        "label": label,
+        "account_id": 0 if lt == "union" else int(account_id or 0),
+        "login_type": lt,
+        "orders_only": (lt == "pop"),
+        "show_in_reports": show,
+    }
+    accs = _accounts_payload(ACCOUNTS) + [item]
+    save_accounts(accs)
+    apply_accounts(accs)
+    return get_account(key)
+
+
+def update_account(key: str, *, label: str | None = None,
+                   login_type: str | None = None,
+                   show_in_reports: bool | None = None,
+                   account_id: int | None = None) -> dict:
+    """更新账号配置（名称 / 登录类型 / 控制台报表展示开关 / 账户ID），立即写回 accounts.json。"""
+    key = str(key or "").strip()
+    accs = _accounts_payload(ACCOUNTS)
+    hit = next((a for a in accs if a["key"] == key), None)
+    if hit is None:
+        raise ValueError("账号不存在")
+    if label is not None:
+        lb = str(label).strip()
+        if not lb:
+            raise ValueError("名称不能为空")
+        hit["label"] = lb
+    prev_lt = _infer_login_type(hit)
+    if login_type is not None:
+        lt = str(login_type).strip().lower()
+        if lt not in LOGIN_TYPES:
+            raise ValueError(f"不支持的账号类型：{login_type}")
+        hit["login_type"] = lt
+        if lt == "pop":
+            hit["orders_only"] = True
+            if show_in_reports is None and prev_lt != "pop":
+                hit["show_in_reports"] = False
+        elif lt == "union":
+            hit["orders_only"] = False
+            hit["show_in_reports"] = False
+            hit["account_id"] = 0
+        else:  # jzt
+            hit["orders_only"] = False
+            if show_in_reports is None and prev_lt == "union":
+                hit["show_in_reports"] = True
+    cur_lt = _infer_login_type(hit)
+    if show_in_reports is not None:
+        hit["show_in_reports"] = False if cur_lt == "union" else bool(show_in_reports)
+    if account_id is not None and cur_lt != "union":
+        hit["account_id"] = max(int(account_id or 0), 0)
     save_accounts(accs)
     apply_accounts(accs)
     return get_account(key)
@@ -571,6 +722,135 @@ def costs_cached(date_from: str = "", date_to: str = "") -> dict | None:
     """本区间的成本表在不在本地。**只读文件**：不发请求、不起线程，给 HTTP 请求线程用。"""
     data = _costs_cache_read(date_from, date_to)
     return data if data.get("skus") else None
+
+
+def _costs_find_overlap(date_from: str, date_to: str) -> dict:
+    """找一份「日期区间有重叠、且按区间拉过」的成本表，避免借用 default/无关区间。
+
+    优先级：完全覆盖 > 重叠天数最多 > 结束日最接近。只收 _unranged != True 的表
+    （默认窗口那份是全量历史均价，拿它算某天的到手结算价会虚高）。
+    """
+    if not (date_from and date_to):
+        return {}
+    import datetime as dt
+    try:
+        q0 = dt.date.fromisoformat(date_from)
+        q1 = dt.date.fromisoformat(date_to)
+    except ValueError:
+        return {}
+    if q1 < q0:
+        q0, q1 = q1, q0
+    best, best_score = {}, None
+    for p in COSTS_CACHE_DIR.glob("costs_*.json"):
+        if p.name == "costs_default.json":
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(d, dict) or not d.get("skus") or d.get("_unranged"):
+            continue
+        q = d.get("_query") or {}
+        try:
+            r0 = dt.date.fromisoformat(q.get("date_from") or "")
+            r1 = dt.date.fromisoformat(q.get("date_to") or "")
+        except ValueError:
+            continue
+        lo, hi = max(q0, r0), min(q1, r1)
+        if hi < lo:
+            continue
+        overlap = (hi - lo).days + 1
+        covers = 1 if (r0 <= q0 and r1 >= q1) else 0
+        score = (covers, overlap, -abs((r1 - q1).days))
+        if best_score is None or score > best_score:
+            best, best_score = d, score
+    return best
+
+
+_COSTS_REF_CACHE: dict = {"at": 0.0, "data": {}}
+
+
+def _costs_ref_rows() -> dict:
+    """每个 SKU 的「最近一版正常成本行」：取按区间拉过的快照里，总成本不低于中位数一半的最新一条。
+
+    不能拿 costs_cache.json 当参照：它可能就是刚拉坏的那份（12-10 的葫芦货款只有 2.6）。
+    """
+    now = time.time()
+    if _COSTS_REF_CACHE["data"] and now - _COSTS_REF_CACHE["at"] < 3600:
+        return _COSTS_REF_CACHE["data"]
+    keys = ("_goodsCost", "shipping", "package", "labor", "fixed")
+    samples: dict = {}
+    for p in COSTS_CACHE_DIR.glob("costs_*.json"):
+        if p.name == "costs_default.json":
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(d, dict) or not d.get("skus") or d.get("_unranged"):
+            continue
+        q = d.get("_query") or {}
+        for sid, rec in d["skus"].items():
+            try:
+                total = sum(float(rec.get(k) or 0) for k in keys)
+            except (TypeError, ValueError):
+                continue
+            if total <= 0:
+                continue
+            stamp = str(rec.get("_lastDate") or q.get("date_to")
+                        or rec.get("_fetched_at") or "")
+            samples.setdefault(sid, []).append((stamp, total, rec))
+    out: dict = {}
+    for sid, rows in samples.items():
+        totals = sorted(t for _s, t, _r in rows)
+        med = totals[len(totals) // 2]
+        good = [(s, r) for s, t, r in rows if t >= med * 0.5]
+        if not good:
+            continue
+        _s, r = max(good, key=lambda x: x[0])
+        out[sid] = {k: r.get(k) for k in keys + ("supply", "supplyGross", "platformRate")
+                    if isinstance(r.get(k), (int, float))}
+    _COSTS_REF_CACHE.update({"at": now, "data": out})
+    return out
+
+
+def _guard_costs_drop(data: dict, ref: dict) -> dict:
+    """拦掉「单件成本骤降」的成本行：用该 SKU 最近一版正常成本兜底。
+
+    只防骤降（新总成本 < 参照的 50%）：供货方某几天的脏记录会把区间均价拉低，
+    例如葫芦 11-05~11-11 货款从 6.5 掉到 0.3~2.6，月毛利因此虚高。
+    """
+    skus = data.get("skus") or {}
+    ref_skus = _costs_ref_rows() or ((ref or {}).get("skus") or {})
+    if not skus or not ref_skus:
+        return data
+    keys = ("_goodsCost", "shipping", "package", "labor", "fixed")
+    warn: list = []
+    for sid, rec in list(skus.items()):
+        r = ref_skus.get(sid) or {}
+        try:
+            new_total = sum(float(rec.get(k) or 0) for k in keys)
+            ref_total = sum(float(r.get(k) or 0) for k in keys)
+        except (TypeError, ValueError):
+            continue
+        if new_total <= 0 or ref_total <= 0 or new_total >= ref_total * 0.5:
+            continue
+        for k in keys:
+            v = r.get(k)
+            if isinstance(v, (int, float)) and v >= 0:
+                rec[k] = round(float(v), 4)
+        # 成本行不可信时，同一行的 supply 也可能是跨期均价：只降不升，避免把收入换高
+        cur_sup = rec.get("supply")
+        ref_sup = r.get("supply")
+        if (isinstance(cur_sup, (int, float)) and isinstance(ref_sup, (int, float))
+                and cur_sup > 0 and ref_sup > 0):
+            rec["supply"] = min(float(cur_sup), float(ref_sup))
+        warn.append({"skuId": sid, "name": rec.get("_name") or "",
+                     "used": round(ref_total, 2), "rejected": round(new_total, 2),
+                     "kind": "drop"})
+    if warn:
+        data.setdefault("_guard", []).extend(warn)
+    return data
 
 
 def _costs_cache_write(data: dict, date_from: str = "", date_to: str = "") -> None:
@@ -744,8 +1024,12 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
         own_age = time_ago(own.get("_fetched_at"))
         latest = _costs_cache_read()                     # 最近一次拉到的（可能是别的区间）
         latest_has = bool(latest.get("skus"))
+        # 本区间没拉过时，优先借「日期有重叠、且按区间拉过」的表，
+        # 不能直接借 default 全量历史均价：那会把到手结算价算高（12-07 实测 21.6 vs 19.0）。
+        overlap = _costs_find_overlap(date_from, date_to)
+        overlap_has = bool(overlap.get("skus"))
         failed = None
-        if force or not (own_has or latest_has):
+        if force or not (own_has or overlap_has or latest_has):
             # 用户显式要求刷新，或本地一份都没有：只能同步等接口
             try:
                 t0 = time.time()
@@ -758,7 +1042,7 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                                           f"{fq.get('date_to') or '默认窗口'}｜"
                                           f"updatedAt {fresh.get('updatedAt', '—')}"
                                           f"｜耗时 {time.time() - t0:.1f}s"}
-                return fresh
+                return _guard_costs_drop(fresh, latest)
             except Exception as e:  # noqa: BLE001  断网/Token 失效/5xx 都走缓存，不阻断报表
                 print(f"[成本表] 接口拉取失败，改用本地缓存/costs.json：{type(e).__name__}: {e}")
                 failed = e
@@ -775,7 +1059,17 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                                 "detail": f"{rng} 的成本表已 {int(own_age / 3600)} 小时，"
                                           f"先用旧值出报表，已在后台按本区间刷新"}
                 _costs_refresh_async(date_from, date_to)
-            return own
+            return _guard_costs_drop(own, latest)
+        if overlap_has:
+            oq = overlap.get("_query") or {}
+            o_age = time_ago(overlap.get("_fetched_at"))
+            COSTS_SOURCE = {"kind": "本地缓存（借用区间）",
+                            "detail": f"{rng} 的成本表本地还没拉过，先用 "
+                                      f"{oq.get('date_from')} ~ {oq.get('date_to')} "
+                                      f"的区间均价（{int(o_age / 60)} 分钟前）立即出报表，"
+                                      f"已在后台按 {rng} 拉取，拉完再查即以本区间为准"}
+            _costs_refresh_async(date_from, date_to)
+            return _guard_costs_drop(overlap, latest)
         if latest_has:
             # 本区间还没拉过：先借最近一版立即出报表（不白屏），并在后台补本区间的表。
             # 「借」必须写在明面上，报表与成本面板都能看到这个口径差。

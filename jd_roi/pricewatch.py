@@ -45,9 +45,9 @@ def _pct(cur, base):
 
 
 def _keys(account: str) -> list:
-    """account='all' 表示全部账号（按 SKU 相加）；否则就是单个账号 key。"""
+    """account='all' 表示全部参与报表的账号（按 SKU 相加）；否则就是单个账号 key。"""
     if str(account).lower() == "all":
-        return [a["key"] for a in settings.ACCOUNTS]
+        return [a["key"] for a in (settings.ad_accounts() or settings.ACCOUNTS)]
     return [str(account)]
 
 
@@ -399,7 +399,7 @@ def run_nightly(accounts=None, days_back: int = 3, log=None) -> list:
     单天失败只跳过那一天，不影响其它账号/其它天（返回值里带 error）。
     """
     out = []
-    for acc in (accounts or settings.ACCOUNTS):
+    for acc in (accounts or settings.ad_accounts()):
         key = acc.get("key") if isinstance(acc, dict) else str(acc)
         # 只回看最近 10 天：再往前不会在本轮回刷，没必要每天读一遍
         recent = ds.days_for(key, "sz_product")[-10:]
@@ -421,3 +421,343 @@ def run_nightly(accounts=None, days_back: int = 3, log=None) -> list:
             out.append({k: snap[k] for k in
                         ("account", "label", "day", "skuCount", "up", "down", "avgPrice")})
     return out
+
+
+# ---------------------------------------------------------------- 秒杀周期预测
+_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _probe_seckill_history(today_iso: str = "") -> tuple[dict[str, list[str]], dict[str, dict]]:
+    """扫描本地商品页探寻记录（data/price/probe_*.json）。
+
+    返回：(历史被验证过秒杀的 {skuId: [day...]}, 今日探寻详情 {skuId: info})。
+    """
+    hist: dict[str, list[str]] = {}
+    today_map: dict[str, dict] = {}
+    root = settings.DATA_DIR / SNAP_SUBDIR
+    if not root.exists():
+        return hist, today_map
+    for p in sorted(root.glob("probe_*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        day = str(d.get("day") or p.stem[6:16])
+        rows = d.get("rows")
+        if not isinstance(rows, dict):
+            continue
+        for sid, info in rows.items():
+            if not isinstance(info, dict):
+                continue
+            key = str(sid)
+            if today_iso and day == today_iso:
+                today_map[key] = info
+            sk = info.get("seckill") or {}
+            badges = info.get("badges") or []
+            if sk.get("on") or any(isinstance(b, dict) and b.get("key") == "seckill" for b in badges):
+                lst = hist.setdefault(key, [])
+                if day not in lst:
+                    lst.append(day)
+    return hist, today_map
+
+
+def _median(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 else (s[m - 1] + s[m]) / 2.0
+
+
+def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7) -> dict:
+    """基于近 60 天逐日前台价与销量，用局部 V 型低谷 + 调价拦截 + 今日实测核验做秒杀周期预测。
+
+    相比全局分位数的改进：
+    1. 局部邻域基准（±5 天 75 分位）+ V 型回弹校验：要求单次降价 ≥4% 且 ≥¥0.6，
+       连续低价 ≥3 天视为常态调价直接跳过（不再把永久降价误认成高频秒杀）；
+    2. 结合低谷价一致性（波动率）与销量放大倍数（秒杀日 vs 邻域中位件数）过滤优惠券噪声；
+    3. 近期 3 个结算日若整体低于原常规价且走平，自动归入「近期已改常规价（周期中断）」；
+    4. 结合今日实时价与今日商品页探寻结果（probe_<today>.json），诚实区分
+       「实测秒杀中 / 预计今日 / 今日暂常规价 / 今日实测未开」。
+    """
+    today = ds.today()
+    today_iso = today.isoformat()
+    start = (today - _timedelta(days=max(lookback - 1, 29))).isoformat()
+    data = build(account, start, today_iso)
+    days = data.get("days") or []
+    rows = data.get("rows") or []
+    probe_hist, probe_today = _probe_seckill_history(today_iso)
+
+    tail_n = min(35, len(days))
+    chart_days = days[-tail_n:] if tail_n else []
+
+    out_rows: list[dict] = []
+    paused_rows: list[dict] = []
+
+    for r in rows:
+        spark = r.get("spark") or []
+        spark_qty = r.get("sparkQty") or []
+        pts = [(d, float(p), int(q or 0))
+               for d, p, q in zip(days, spark, spark_qty) if p is not None and p > 0]
+        recent = pts[-45:]
+        if len(recent) < 10:
+            continue
+
+        # 1) 局部 V 型低谷识别（每个点对比其 ±5 天邻域的 75 分位常规价）
+        n = len(recent)
+        dips: list[dict] = []
+        i = 0
+        while i < n:
+            d_str, p, _q = recent[i]
+            neigh = [recent[j][1] for j in range(max(0, i - 5), min(n, i + 6)) if j != i]
+            if len(neigh) < 4:
+                i += 1
+                continue
+            s_neigh = sorted(neigh)
+            loc_base = s_neigh[int(len(s_neigh) * 0.75)]
+            if loc_base <= 0:
+                i += 1
+                continue
+            drop_pct = (p - loc_base) / loc_base * 100.0
+            if drop_pct > -4.0 or (loc_base - p) < 0.6:
+                i += 1
+                continue
+            prev_p = recent[i - 1][1] if i > 0 else loc_base
+            if p > prev_p * 0.965:
+                i += 1
+                continue
+
+            # 统计连续低于局部常规价的天数：>=3 天属于常态调价，不是秒杀
+            run_end = i
+            while run_end + 1 < n and recent[run_end + 1][1] <= loc_base * 0.965:
+                run_end += 1
+            run_len = run_end - i + 1
+            if run_len >= 3:
+                i = run_end + 1
+                continue
+
+            # 非最末一天必须校验回弹（没回弹说明不是短期秒杀）
+            if run_end + 1 < n and recent[run_end + 1][1] < p * 1.03:
+                i = run_end + 1
+                continue
+
+            neigh_q = [float(recent[j][2]) for j in range(max(0, i - 5), min(n, i + 6))
+                       if j < i or j > run_end]
+            med_q = _median(neigh_q)
+            ev_p = min(recent[k][1] for k in range(i, run_end + 1))
+            ev_q = max(recent[k][2] for k in range(i, run_end + 1))
+            q_ratio = (ev_q / med_q) if med_q > 0 else 1.0
+            dips.append({
+                "day": d_str,
+                "price": round(ev_p, 2),
+                "base": round(loc_base, 2),
+                "dropPct": round((ev_p - loc_base) / loc_base * 100.0, 1),
+                "qty": ev_q,
+                "qRatio": round(q_ratio, 2),
+            })
+            i = run_end + 1
+
+        if len(dips) < 3:
+            continue
+
+        # 2) 搜索主周期 P（2~14 天；2 天周期要求极高一致性以排除日常波动）
+        dip_dates = [_date.fromisoformat(x["day"]) for x in dips]
+        gaps = [(dip_dates[k] - dip_dates[k - 1]).days for k in range(1, len(dip_dates))]
+        rec_gaps = gaps[-6:]
+
+        best_p, best_score, best_exact, best_near, best_dbl = None, -1.0, 0, 0, 0
+        for cand in range(2, 15):
+            exact = sum(1 for g in rec_gaps if g == cand)
+            near = sum(1 for g in rec_gaps if abs(g - cand) <= 1)
+            dbl = sum(1 for g in rec_gaps if g == cand * 2)
+            if exact < 2:
+                continue
+            if cand == 2 and (exact < 3 or exact / len(rec_gaps) < 0.7):
+                continue
+            score = exact * 30 + dbl * 14 + near * 4 - cand * 0.1
+            if score > best_score:
+                best_score, best_p, best_exact, best_near, best_dbl = score, cand, exact, near, dbl
+        if not best_p:
+            continue
+        eff_ratio = (best_exact + best_dbl) / len(rec_gaps)
+        if eff_ratio < 0.5 and (best_near / len(rec_gaps)) < 0.7:
+            continue
+
+        last_dip = dip_dates[-1]
+        days_since = (today - last_dip).days
+        if days_since > max(best_p * 2 + 2, 10):
+            continue
+
+        # 3) 低谷价格稳定性 & 销量放大倍数过滤
+        rec_dips = dips[-4:]
+        cycle_base = round(_median([x["base"] for x in rec_dips]), 2)
+        avg_dip = round(sum(x["price"] for x in rec_dips) / len(rec_dips), 2)
+        dip_spread = (max(x["price"] for x in rec_dips) - min(x["price"] for x in rec_dips)) / max(avg_dip, 1.0)
+        med_q_ratio = round(_median([x["qRatio"] for x in rec_dips]), 2)
+
+        sid = str(r.get("skuId") or "")
+        p_dates = probe_hist.get(sid) or []
+        verified = bool(p_dates)
+
+        # 低谷价格离散过大（>8%）或无验证且无放量且波动大 → 优惠券随机波动，剔除
+        if dip_spread > 0.08:
+            continue
+        if not verified and med_q_ratio < 1.25 and best_exact < 3 and dip_spread > 0.04:
+            continue
+
+        # 4) 常态调价 / 周期中断检测（如鲜百合、小奶芋连续 3 天维持新低价未回弹）
+        pre_today = [x for x in recent if x[0] < today_iso][-3:]
+        if len(pre_today) >= 3:
+            p3 = [x[1] for x in pre_today]
+            if max(p3) <= cycle_base * 0.96 and (max(p3) - min(p3)) / max(p3) <= 0.04:
+                paused_rows.append({
+                    "skuId": sid,
+                    "itemName": r.get("itemName") or "",
+                    "period": best_p,
+                    "oldBase": cycle_base,
+                    "newBase": round(_median(p3), 2),
+                    "lastDip": last_dip.isoformat(),
+                    "reason": "近期已下调常规价，原秒杀周期暂停",
+                })
+                continue
+
+        # 5) 推算预测日期并结合今日实时价 + 商品页探寻核验
+        on_today = (last_dip == today)
+        next_after_today = last_dip + _timedelta(days=best_p)
+        while next_after_today <= today:
+            next_after_today += _timedelta(days=best_p)
+
+        if on_today:
+            target_dt = today
+            eta = 0
+            status = "active"
+        else:
+            cand_dt = last_dip + _timedelta(days=best_p)
+            while cand_dt < today:
+                cand_dt += _timedelta(days=best_p)
+            target_dt = cand_dt
+            eta = (target_dt - today).days
+            status = "today" if eta == 0 else ("tomorrow" if eta == 1 else "upcoming")
+
+        today_pt = recent[-1] if recent[-1][0] == today_iso else None
+        today_price = round(today_pt[1], 2) if today_pt else None
+        today_qty = today_pt[2] if today_pt else 0
+
+        pr = probe_today.get(sid) or {}
+        pr_price = pr.get("price")
+        pr_sk = pr.get("seckill") or {}
+        pr_sk_on = bool(pr_sk.get("on")) or any(
+            isinstance(b, dict) and b.get("key") == "seckill" for b in (pr.get("badges") or [])
+        )
+        pr_at = pr.get("at") or ""
+
+        if pr_sk_on:
+            status = "active"
+            eta = 0
+            target_dt = today
+            verified = True
+        elif status == "today":
+            if pr_price is not None and float(pr_price) >= cycle_base * 0.975:
+                status = "missed"   # 商品页实测为常规价且无秒杀
+            elif today_price is not None and today_qty >= 3 and today_price >= cycle_base * 0.975:
+                status = "pending"  # 今日实时已有成交且为常规价（可能晚场开或本轮轮空）
+
+        future_dates: list[str] = []
+        cur_dt = target_dt if status != "missed" else next_after_today
+        limit_dt = today + _timedelta(days=13)
+        while cur_dt <= limit_dt:
+            future_dates.append(cur_dt.isoformat())
+            cur_dt += _timedelta(days=best_p)
+
+        is_high = (
+            best_exact >= 3
+            and eff_ratio >= 0.65
+            and (verified or med_q_ratio >= 1.35 or dip_spread <= 0.025)
+        )
+        conf = "高" if is_high else "中"
+        drop_yuan = round(cycle_base - avg_dip, 2)
+        drop_pct = round((avg_dip - cycle_base) / cycle_base * 100.0, 1)
+
+        out_rows.append({
+            "skuId": sid,
+            "itemName": r.get("itemName") or "",
+            "img": r.get("img") or "",
+            "amt": r.get("amt") or 0,
+            "qty": r.get("qty") or 0,
+            "latestPrice": r.get("priceLatest"),
+            "latestDay": r.get("latestDay"),
+            "todayPrice": today_price,
+            "todayQty": today_qty,
+            "probePrice": round(float(pr_price), 2) if pr_price is not None else None,
+            "probeSeckill": pr_sk if pr_sk_on else None,
+            "probeAt": pr_at,
+            "period": best_p,
+            "confidence": conf,
+            "exactHits": best_exact,
+            "totalGaps": len(rec_gaps),
+            "qtyRatio": med_q_ratio,
+            "dipSpreadPct": round(dip_spread * 100.0, 1),
+            "status": status,
+            "eta": eta,
+            "targetDate": target_dt.isoformat(),
+            "nextDate": next_after_today.isoformat(),
+            "futureDates": future_dates,
+            "normalPrice": cycle_base,
+            "estSeckillPrice": avg_dip,
+            "dropYuan": drop_yuan,
+            "dropPct": drop_pct,
+            "historyDips": [{"day": x["day"], "price": x["price"], "dropPct": x["dropPct"]}
+                            for x in dips[-6:]],
+            "probeVerified": verified,
+            "probeDates": p_dates[-5:],
+            "spark": spark[-tail_n:] if tail_n else [],
+            "sparkQty": spark_qty[-tail_n:] if tail_n else [],
+        })
+
+    _status_order = {"active": 0, "today": 1, "pending": 2, "tomorrow": 3, "upcoming": 4, "missed": 5}
+    out_rows.sort(key=lambda x: (
+        x["eta"],
+        _status_order.get(x["status"], 9),
+        0 if x["confidence"] == "高" else 1,
+        -(x["amt"] or 0),
+    ))
+
+    # 未来 7 天预测日历（剔除今日实测未开的 SKU）
+    calendar = []
+    for offset in range(max(horizon, 7)):
+        d_dt = today + _timedelta(days=offset)
+        d_iso = d_dt.isoformat()
+        lbl = "今天" if offset == 0 else ("明天" if offset == 1 else ("后天" if offset == 2 else _WEEKDAYS[d_dt.weekday()]))
+        hit_cnt = sum(1 for x in out_rows if d_iso in x["futureDates"])
+        active_cnt = sum(1 for x in out_rows if x["status"] == "active" and offset == 0)
+        high_cnt = sum(1 for x in out_rows if d_iso in x["futureDates"] and x["confidence"] == "高")
+        calendar.append({
+            "day": d_iso,
+            "md": d_iso[5:],
+            "label": lbl,
+            "weekday": _WEEKDAYS[d_dt.weekday()],
+            "count": hit_cnt,
+            "activeCount": active_cnt,
+            "highCount": high_cnt,
+        })
+
+    return {
+        "ok": True,
+        "account": account,
+        "label": _label(account),
+        "today": today_iso,
+        "lookback": lookback,
+        "days": chart_days,
+        "calendar": calendar,
+        "summary": {
+            "total": len(out_rows),
+            "high": sum(1 for x in out_rows if x["confidence"] == "高"),
+            "active": sum(1 for x in out_rows if x["status"] == "active"),
+            "today": sum(1 for x in out_rows if x["eta"] == 0 and x["status"] != "missed"),
+            "tomorrow": sum(1 for x in out_rows if x["eta"] == 1),
+            "verified": sum(1 for x in out_rows if x["probeVerified"]),
+            "paused": len(paused_rows),
+        },
+        "paused": paused_rows,
+        "rows": out_rows,
+    }

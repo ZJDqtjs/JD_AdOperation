@@ -28,6 +28,7 @@ SUITES = [
     ("行业大盘（缓存/本店 vs 行业/地域词缺口/AI 摘要/页签）", "tests/test_industry.py"),
     ("按天索引缓存（跨进程可见性）", "tests/test_day_cache.py"),
     ("抓取锁（成功/异常都释放、可取消、stale 可解锁）", "tests/test_scrape_lock.py"),
+    ("按账号 Profile 锁（多账号并发/同账号串行/并发上限/stale 回收）", "tests/test_profile_lock.py"),
     ("任务中心（登记/失败/取消/重跑/落盘）", "tests/test_tasks.py"),
     ("端到端管线（冷启动/抓取编排/聚合/报表/HTTP）", "tests/test_pipeline_e2e.py"),
     ("真实浏览器 + 打桩京东接口（分页/限流/isDaily/商智capture/操作日志）", "tests/test_scrape_live_http.py"),
