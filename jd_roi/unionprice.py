@@ -29,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -49,7 +50,14 @@ _SYNC_STATE: dict = {
     "error": None,
     "message": "",
 }
+_WATCH_IDLE_KEEPALIVE = 30.0
 _WATCH_LOCK = threading.Lock()
+_WATCH_COND = threading.Condition(_WATCH_LOCK)
+_WATCH_QUEUE: deque = deque()
+_WATCH_QUEUED_SET: set = set()
+_WATCH_FALLBACK_PENDING: set = set()
+_WATCH_WORKER_ALIVE = False
+_WATCH_WARM = False
 _WATCH_STATE: dict = {
     "active": False,
     "total": 0,
@@ -57,6 +65,10 @@ _WATCH_STATE: dict = {
     "ok": 0,
     "fail": 0,
     "current": "",
+    "queue": [],
+    "queueLen": 0,
+    "warm": False,
+    "loginExpired": False,
     "account": "",
     "startedAt": None,
     "finishedAt": None,
@@ -851,6 +863,12 @@ def watchlist_status() -> dict:
     with _WATCH_LOCK:
         st = dict(_WATCH_STATE)
         st["results"] = dict(_WATCH_STATE.get("results") or {})
+        st["queue"] = list(_WATCH_QUEUE) + sorted(_WATCH_FALLBACK_PENDING)
+        st["queueLen"] = len(st["queue"])
+        st["warm"] = _WATCH_WARM
+        # 若尚有商品页兜底未返回，保持 active=True 让前端继续轮询直到出数
+        if _WATCH_FALLBACK_PENDING:
+            st["active"] = True
     wl = load_watchlist()
     today_rows = load_day().get("rows") or {}
     st["watchlist"] = wl["skus"]
@@ -872,168 +890,298 @@ def _watch_say(msg: str, log=None) -> None:
             pass
 
 
-def _work_watchlist(skus: list[str], account: str, log=None) -> None:
+def _page_is_login_wall(page) -> bool:
+    """准确识别跳转登录页或页内登录弹窗（避免误匹配隐藏的「搜索您的国家和地区」输入框）。"""
+    try:
+        if "passport.jd.com" in (page.url or ""):
+            return True
+        return bool(page.evaluate("""() => {
+            const pwd = document.querySelector('input[type="password"]');
+            if (pwd && pwd.offsetParent !== null) return true;
+            const t = (document.body && document.body.innerText || '').slice(0, 600);
+            if (t.includes('请使用京东商城账号登录') || (t.includes('密码登录') && t.includes('扫码登录'))) return true;
+            return false;
+        }"""))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _find_visible_union_search(page):
+    """只匹配京东联盟推广页真正可见的商品搜索框，避开隐藏的手机号区号搜索框。"""
+    sels = (
+        'input[placeholder*="商品名称"]',
+        'input[placeholder*="商品ID"]',
+        'input[placeholder*="商品"]',
+        'input[placeholder*="SKU"]',
+        'input[placeholder*="链接"]',
+    )
+    for sel in sels:
+        loc = page.locator(sel)
+        try:
+            cnt = min(loc.count(), 5)
+            for idx in range(cnt):
+                el = loc.nth(idx)
+                if el.is_visible():
+                    return el
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _on_watch_fallback_result(sku: str, rec: dict | None, err: str, log=None) -> None:
+    """itemprobe（主账号商品页兜底队列）完成单个 SKU 时的回调，同步更新观察池状态。"""
+    with _WATCH_LOCK:
+        _WATCH_FALLBACK_PENDING.discard(sku)
+        if rec:
+            _WATCH_STATE["ok"] += 1
+            _WATCH_STATE["done"] += 1
+            _WATCH_STATE["results"][sku] = {
+                "ok": True,
+                "finalPrice": rec["finalPrice"],
+                "listPrice": rec.get("listPrice"),
+                "couponLabel": rec.get("couponLabel") or "",
+                "source": rec.get("source") or "item_page",
+                "at": rec.get("at") or "",
+            }
+            cpn = f" · {rec['couponLabel']}" if rec.get("couponLabel") else ""
+            msg = f"商品页兜底完成：SKU {sku} ¥{rec['finalPrice']:.2f}{cpn}"
+        else:
+            _WATCH_STATE["fail"] += 1
+            _WATCH_STATE["done"] += 1
+            _WATCH_STATE["results"][sku] = {"ok": False, "error": err or "未获取到价格"}
+            msg = f"SKU {sku} 商品页兜底失败：{err}"
+        still_busy = bool(_WATCH_QUEUE or _WATCH_STATE.get("current") or _WATCH_FALLBACK_PENDING)
+        if not still_busy:
+            ok_n, fail_n = _WATCH_STATE["ok"], _WATCH_STATE["fail"]
+            exp_tip = "（联盟账号登录已过期，已由主账号商品页兜底）" if _WATCH_STATE.get("loginExpired") else ""
+            msg = (f"观察池查询完成：成功 {ok_n} 个"
+                   + (f"，失败 {fail_n} 个" if fail_n else "") + exp_tip)
+            _WATCH_STATE.update({
+                "active": False,
+                "finishedAt": settings.now_iso(),
+            })
+        _WATCH_STATE["message"] = msg
+    if log:
+        try:
+            log(f"[观察池查价] {msg}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _watch_worker_loop(account: str, log=None) -> None:
+    """观察池持久化队列 Worker：单浏览器 + 同一个联盟搜索页连续消费，队列清空后热保活 30s。"""
+    global _WATCH_WORKER_ALIVE, _WATCH_WARM
     from . import browser, itemprobe, profile_lock
 
     got_lock = False
-    pw = ctx = None
-    day = ds.today().isoformat()
+    pw = ctx = page = None
+    union_ready = False
+    union_blocked = False
+    hits: list[tuple[int, str]] = []
+
+    def _on_resp(resp):
+        if "unionSearchGoods" in resp.url:
+            try:
+                hits.append((resp.status, resp.text()))
+            except Exception:  # noqa: BLE001
+                hits.append((resp.status, ""))
+
     try:
         acc_lbl = _account_label(account)
-        _watch_say(f"等待「{acc_lbl}」浏览器空闲…", log)
-        if not profile_lock.acquire(account=account, timeout=30, name="union-watch"):
-            raise RuntimeError(profile_lock.busy_reason(account))
-        got_lock = True
-        _watch_say(f"正在用「{acc_lbl}」打开京东联盟推广页面（共 {len(skus)} 个观察池 SKU）…", log)
-
-        pw, ctx = browser.launch_with_state(headless=True, account=account)
-        page = ctx.new_page()
-
-        hits: list[tuple[int, str]] = []
-
-        def _on_resp(resp):
-            if "unionSearchGoods" in resp.url:
-                try:
-                    hits.append((resp.status, resp.text()))
-                except Exception:  # noqa: BLE001
-                    hits.append((resp.status, ""))
-
-        page.on("response", _on_resp)
-        union_ready = False
-        union_blocked = False
-        try:
-            page.goto("https://union.jd.com/proManager/index?pageNo=1",
-                      wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(3500)
-            if "passport.jd.com" in page.url:
-                _watch_say(f"「{acc_lbl}」京东联盟登录态已失效，自动切京东商品页兜底…", log)
-                union_blocked = True
-            else:
-                union_ready = True
-        except Exception as exc:  # noqa: BLE001
-            _watch_say(f"打开京东联盟页面超时（{exc}），自动切商品页兜底…", log)
-            union_blocked = True
-
-        for i, sku in enumerate(skus):
+        while True:
             with _WATCH_LOCK:
-                _WATCH_STATE.update({"current": sku, "done": i})
-            _watch_say(f"正在查询 {i + 1}/{len(skus)}：SKU {sku}…", log)
-            rec = None
-            err = ""
+                if not _WATCH_QUEUE:
+                    break
+            day = ds.today().isoformat()
 
-            # 通道 1：京东联盟「我要推广 → 商品推广」逐个搜索
-            if union_ready and not union_blocked:
+            # 首次启动或让出后重新打开浏览器并加载一次联盟推广页
+            if not got_lock:
+                _watch_say(f"等待「{acc_lbl}」浏览器空闲…", log)
+                if not profile_lock.acquire(account=account, timeout=30, name="union-watch"):
+                    raise RuntimeError(profile_lock.busy_reason(account))
+                got_lock = True
+                _watch_say(f"正在用「{acc_lbl}」打开京东联盟推广页面（后续队列将复用此页面）…", log)
+                pw, ctx = browser.launch_with_state(headless=True, account=account)
+                page = ctx.new_page()
+                page.on("response", _on_resp)
+                union_ready = False
+                union_blocked = False
                 try:
-                    if "union.jd.com/proManager" not in page.url:
-                        page.goto("https://union.jd.com/proManager/index?pageNo=1",
-                                  wait_until="domcontentloaded", timeout=30000)
-                        page.wait_for_timeout(2500)
-                    hits.clear()
-                    inp = page.locator(
-                        'input[placeholder*="商品"], input[placeholder*="SKU"], '
-                        'input[placeholder*="链接"], input[placeholder*="搜索"]'
-                    ).first
-                    if inp.count():
-                        inp.fill("")
-                        inp.fill(sku)
-                        inp.press("Enter")
-                        # 最多等 6 秒直到 unionSearchGoods 返回
-                        for _ in range(12):
-                            if hits:
-                                break
-                            page.wait_for_timeout(500)
-                        page.wait_for_timeout(400)
-                    if hits:
-                        st_code, raw_txt = hits[-1]
-                        if st_code == 403 or "访问频繁" in raw_txt:
-                            union_blocked = True
-                            err = "联盟搜索触发限流(403)，切换商品页兜底"
-                            _watch_say(f"SKU {sku} {err}…", log)
-                        elif st_code == 200 and raw_txt:
-                            j = json.loads(raw_txt)
-                            rows = (((j.get("result") or {}).get("skuPage") or {}).get("result") or [])
-                            picked = None
-                            for it in rows:
-                                if str(it.get("skuId") or "") == sku:
-                                    picked = it
-                                    break
-                            if not picked and len(rows) == 1:
-                                picked = rows[0]
-                            if picked:
-                                rec = _parse_union_web_item(picked)
-                            else:
-                                err = "联盟未搜到该 SKU（可能未参与联盟推广），切商品页兜底"
+                    page.goto("https://union.jd.com/proManager/index?pageNo=1",
+                              wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(3200)
+                    if _page_is_login_wall(page):
+                        with _WATCH_LOCK:
+                            _WATCH_STATE["loginExpired"] = True
+                        _watch_say(f"「{acc_lbl}」联盟登录态已失效，自动切主账号商品页队列兜底…", log)
+                        union_blocked = True
                     else:
-                        err = "联盟搜索未响应，切商品页兜底"
+                        with _WATCH_LOCK:
+                            _WATCH_STATE["loginExpired"] = False
+                        union_ready = True
                 except Exception as exc:  # noqa: BLE001
-                    err = f"联盟搜索异常({type(exc).__name__})，切商品页兜底"
+                    _watch_say(f"打开京东联盟页面超时（{exc}），自动切主账号商品页队列兜底…", log)
+                    union_blocked = True
 
-            # 通道 2：若联盟 403 / 未搜到，自动切京东商品页兜底（同样能拿真实含券到手价）
-            if rec is None:
-                try:
-                    item_page = ctx.new_page()
+            # 连续消费当前队列（全部在同一个已打开的联盟搜索页完成，不重启浏览器）
+            searched_on_union = 0
+            while True:
+                with _WATCH_LOCK:
+                    if not _WATCH_QUEUE:
+                        _WATCH_STATE["current"] = ""
+                        if not _WATCH_FALLBACK_PENDING:
+                            ok_n, fail_n = _WATCH_STATE["ok"], _WATCH_STATE["fail"]
+                            exp_tip = "（联盟账号登录已过期，已由主账号商品页兜底）" if _WATCH_STATE.get("loginExpired") else ""
+                            _WATCH_STATE.update({
+                                "active": False,
+                                "finishedAt": settings.now_iso(),
+                                "message": (f"观察池查询完成：成功 {ok_n} 个"
+                                            + (f"，失败 {fail_n} 个" if fail_n else "") + exp_tip),
+                            })
+                        _WATCH_WARM = True
+                        break
+                    sku = _WATCH_QUEUE.popleft()
+                    _WATCH_QUEUED_SET.discard(sku)
+                    _WATCH_STATE.update({
+                        "active": True,
+                        "current": sku,
+                    })
+                    cur_done = _WATCH_STATE["done"]
+                    cur_tot = _WATCH_STATE["total"]
+                    q_rem = len(_WATCH_QUEUE)
+
+                # 同页面多次搜索之间保留礼貌间隔，防止联盟搜索风控
+                if searched_on_union > 0 and union_ready and not union_blocked:
+                    time.sleep(random.uniform(2.8, 4.2))
+
+                _watch_say(
+                    f"正在查询 {cur_done + 1}/{max(cur_tot, cur_done + 1)}：SKU {sku}"
+                    + (f"（队列余 {q_rem} 个）" if q_rem else "") + "…",
+                    log,
+                )
+                rec = None
+                err = ""
+
+                # 通道 1：京东联盟推广页（同页面直接填输入框搜索，不重新加载网页）
+                if union_ready and not union_blocked:
                     try:
-                        item_page.route("**/*", itemprobe._block_heavy)
-                        pr = itemprobe._probe_one(item_page, sku)
-                    finally:
-                        item_page.close()
-                    if not pr.get("error") and pr.get("price"):
-                        itemprobe._save_record(pr, day)
-                        fp = float(pr["price"])
-                        rec = {
-                            "skuId": sku,
-                            "name": str(pr.get("name") or "")[:200],
-                            "finalPrice": round(fp, 2),
-                            "listPrice": round(fp, 2),
-                            "lowestPrice": round(fp, 2),
-                            "coupons": ([{"label": pr["couponLabel"]}]
-                                        if pr.get("couponLabel") else []),
-                            "couponLabel": pr.get("couponLabel") or "",
-                            "seckill": pr.get("seckill") or {"on": False},
-                            "source": "item_page",
-                            "at": settings.now_iso(),
+                        if "union.jd.com/proManager" not in (page.url or ""):
+                            page.goto("https://union.jd.com/proManager/index?pageNo=1",
+                                      wait_until="domcontentloaded", timeout=30000)
+                            page.wait_for_timeout(2500)
+                        if _page_is_login_wall(page):
+                            union_blocked = True
+                            with _WATCH_LOCK:
+                                _WATCH_STATE["loginExpired"] = True
+                            err = "联盟登录态已失效，转主账号商品页兜底"
+                        else:
+                            inp = _find_visible_union_search(page)
+                            if inp is not None:
+                                hits.clear()
+                                inp.fill("")
+                                inp.fill(sku)
+                                inp.press("Enter")
+                                searched_on_union += 1
+                                for _ in range(12):
+                                    if hits:
+                                        break
+                                    page.wait_for_timeout(500)
+                                page.wait_for_timeout(350)
+                                if hits:
+                                    st_code, raw_txt = hits[-1]
+                                    if st_code == 403 or "访问频繁" in raw_txt:
+                                        union_blocked = True
+                                        err = "联盟搜索触发限流(403)，转主账号商品页兜底"
+                                        _watch_say(f"SKU {sku} {err}…", log)
+                                    elif st_code == 200 and raw_txt:
+                                        j = json.loads(raw_txt)
+                                        rows = (((j.get("result") or {}).get("skuPage") or {}).get("result") or [])
+                                        picked = None
+                                        for it in rows:
+                                            if str(it.get("skuId") or "") == sku:
+                                                picked = it
+                                                break
+                                        if not picked and len(rows) == 1:
+                                            picked = rows[0]
+                                        if picked:
+                                            rec = _parse_union_web_item(picked)
+                                        else:
+                                            err = "联盟未搜到该 SKU，转主账号商品页兜底"
+                                else:
+                                    err = "联盟搜索未响应，转主账号商品页兜底"
+                            else:
+                                union_blocked = True
+                                if _page_is_login_wall(page):
+                                    with _WATCH_LOCK:
+                                        _WATCH_STATE["loginExpired"] = True
+                                    err = "联盟登录态已失效，转主账号商品页兜底"
+                                else:
+                                    err = "未找到联盟搜索框，转主账号商品页兜底"
+                    except Exception as exc:  # noqa: BLE001
+                        err = f"联盟搜索异常({type(exc).__name__})，转主账号商品页兜底"
+
+                if rec:
+                    save_records({sku: rec}, day=day, source=rec.get("source") or "union_web")
+                    with _WATCH_LOCK:
+                        _WATCH_STATE["ok"] += 1
+                        _WATCH_STATE["done"] += 1
+                        _WATCH_STATE["results"][sku] = {
+                            "ok": True,
+                            "finalPrice": rec["finalPrice"],
+                            "listPrice": rec.get("listPrice"),
+                            "couponLabel": rec.get("couponLabel") or "",
+                            "source": rec.get("source") or "union_web",
+                            "at": rec.get("at") or "",
                         }
-                        err = ""
-                    else:
-                        err = pr.get("error") or err or "未获取到价格"
-                except Exception as exc:  # noqa: BLE001
-                    err = f"商品页兜底失败：{type(exc).__name__}: {exc}"[:160]
+                        d_now, t_now = _WATCH_STATE["done"], _WATCH_STATE["total"]
+                    cpn_txt = f" · {rec['couponLabel']}" if rec.get("couponLabel") else ""
+                    _watch_say(f"已查 {d_now}/{t_now}：SKU {sku} ¥{rec['finalPrice']:.2f}{cpn_txt}（联盟页）", log)
+                else:
+                    # 通道 2：交给已登录 item.jd.com 的主账号 itemprobe 队列（同样复用单浏览器、零冲突）
+                    with _WATCH_LOCK:
+                        _WATCH_FALLBACK_PENDING.add(sku)
+                    _watch_say(f"SKU {sku} {err or '转主账号商品页兜底'}…", log)
+                    fb_res = itemprobe.start(
+                        [sku],
+                        day=day,
+                        account=settings.MAIN_ACCOUNT,
+                        force=True,
+                        log=log,
+                        sync_union=True,
+                        on_result=lambda s, r, e: _on_watch_fallback_result(s, r, e, log=log),
+                    )
+                    if not fb_res.get("ok"):
+                        _on_watch_fallback_result(sku, None, fb_res.get("error") or err, log=log)
 
-            if rec:
-                save_records({sku: rec}, day=day, source=rec.get("source") or "union_web")
+            # 若联盟页本身不可用（登录失效/限流），直接关闭此浏览器释放槽位，避免空占
+            if union_blocked or not union_ready:
+                break
+
+            # 队列清空且联盟页健康：热保活最多 _WATCH_IDLE_KEEPALIVE 秒
+            # 期间再加观察池或点查价 0 秒复用同一个已打开的联盟搜索页；有其它任务要锁则立即让出！
+            deadline = time.monotonic() + _WATCH_IDLE_KEEPALIVE
+            woke_with_work = False
+            while time.monotonic() < deadline:
+                if profile_lock.should_yield(account):
+                    break
                 with _WATCH_LOCK:
-                    _WATCH_STATE["ok"] += 1
-                    _WATCH_STATE["done"] = i + 1
-                    _WATCH_STATE["results"][sku] = {
-                        "ok": True,
-                        "finalPrice": rec["finalPrice"],
-                        "listPrice": rec.get("listPrice"),
-                        "couponLabel": rec.get("couponLabel") or "",
-                        "source": rec.get("source") or "union_web",
-                        "at": rec.get("at") or "",
-                    }
-                src_txt = "联盟" if rec.get("source") == "union_web" else "商品页"
-                cpn_txt = f" · {rec['couponLabel']}" if rec.get("couponLabel") else ""
-                _watch_say(f"已查 {i + 1}/{len(skus)}：SKU {sku} ¥{rec['finalPrice']:.2f}{cpn_txt}（{src_txt}）", log)
-            else:
-                with _WATCH_LOCK:
-                    _WATCH_STATE["fail"] += 1
-                    _WATCH_STATE["done"] = i + 1
-                    _WATCH_STATE["results"][sku] = {"ok": False, "error": err}
-                _watch_say(f"SKU {sku} 查询失败：{err}", log)
-
-            # 逐个查询之间加礼貌随机间隔，避免触发联盟搜索风控
-            if i + 1 < len(skus):
-                time.sleep(random.uniform(3.5, 5.2))
-
-        with _WATCH_LOCK:
-            ok_n = _WATCH_STATE["ok"]
-            fail_n = _WATCH_STATE["fail"]
-        _watch_say(f"观察池查询完成：成功 {ok_n} 个" + (f"，失败 {fail_n} 个" if fail_n else ""), log)
+                    if _WATCH_QUEUE:
+                        woke_with_work = True
+                        _WATCH_WARM = False
+                        break
+                    _WATCH_COND.wait(timeout=0.3)
+                    if _WATCH_QUEUE:
+                        woke_with_work = True
+                        _WATCH_WARM = False
+                        break
+            if not woke_with_work:
+                break
     except Exception as exc:  # noqa: BLE001
         err_msg = f"{type(exc).__name__}: {exc}"[:240]
         with _WATCH_LOCK:
             _WATCH_STATE["error"] = err_msg
+            _WATCH_QUEUE.clear()
+            _WATCH_QUEUED_SET.clear()
         _watch_say(f"观察池查询失败：{err_msg}", log)
     finally:
         try:
@@ -1047,16 +1195,30 @@ def _work_watchlist(skus: list[str], account: str, log=None) -> None:
                 if got_lock:
                     profile_lock.release(account)
                 with _WATCH_LOCK:
-                    _WATCH_STATE.update({
-                        "active": False,
-                        "current": "",
-                        "finishedAt": settings.now_iso(),
-                    })
+                    _WATCH_WORKER_ALIVE = False
+                    _WATCH_WARM = False
+                    _WATCH_STATE["current"] = ""
+                    if not _WATCH_QUEUE and not _WATCH_FALLBACK_PENDING:
+                        _WATCH_STATE["active"] = False
+                        if not _WATCH_STATE.get("finishedAt"):
+                            _WATCH_STATE["finishedAt"] = settings.now_iso()
+                    # 若释放瞬间恰好又有新 SKU 入队，立刻补起 Worker
+                    if _WATCH_QUEUE:
+                        _WATCH_WORKER_ALIVE = True
+                        _WATCH_STATE["active"] = True
+                        threading.Thread(
+                            target=_watch_worker_loop,
+                            args=(account,),
+                            kwargs={"log": log},
+                            name="union-watchlist",
+                            daemon=True,
+                        ).start()
 
 
 def start_watchlist_sync(skus: list[str] | None = None, account: str | None = None,
                          log=None) -> dict:
-    """启动后台任务：逐个在京东联盟页面搜索观察池 SKU 获取真实含券到手价。"""
+    """将观察池 SKU 入队查价（支持队列无缝追加与同页面热会话复用，永不报冲突）。"""
+    global _WATCH_WORKER_ALIVE
     wl = load_watchlist()
     target = []
     seen = set()
@@ -1069,35 +1231,71 @@ def start_watchlist_sync(skus: list[str] | None = None, account: str | None = No
         return {"ok": False, "error": "观察池里还没有商品，请先把要盯的 SKU 加入观察池"}
     acc = str(account or wl["account"] or _default_union_account()[0]).strip()
     with _WATCH_LOCK:
-        if _WATCH_STATE.get("active"):
-            return {"ok": False, "error": "观察池查价任务正在进行中，请稍候"}
-        _WATCH_STATE.update({
-            "active": True,
-            "total": len(target),
-            "done": 0,
-            "ok": 0,
-            "fail": 0,
-            "current": "",
-            "account": acc,
-            "startedAt": settings.now_iso(),
-            "finishedAt": None,
-            "error": None,
-            "message": f"准备查询 {len(target)} 个观察池 SKU…",
-            "results": {},
-        })
-    th = threading.Thread(
-        target=_work_watchlist,
-        args=(target, acc),
-        kwargs={"log": log},
-        name="union-watchlist",
-        daemon=True,
-    )
-    th.start()
+        was_active = bool(_WATCH_STATE.get("active") or _WATCH_FALLBACK_PENDING)
+        reused = bool(_WATCH_WORKER_ALIVE)
+        added: list[str] = []
+        for s in target:
+            if s in _WATCH_QUEUED_SET or s in _WATCH_FALLBACK_PENDING or _WATCH_STATE.get("current") == s:
+                continue
+            _WATCH_QUEUE.append(s)
+            _WATCH_QUEUED_SET.add(s)
+            added.append(s)
+        if not added and was_active:
+            return {
+                "ok": True,
+                "queued": True,
+                "added": 0,
+                "total": _WATCH_STATE["total"],
+                "queueLen": len(_WATCH_QUEUE) + len(_WATCH_FALLBACK_PENDING),
+                "skus": [],
+                "account": acc,
+                "accountLabel": _account_label(acc),
+                "message": "所选商品已在查询队列中",
+            }
+        if not was_active:
+            _WATCH_STATE.update({
+                "active": True,
+                "total": len(added),
+                "done": 0,
+                "ok": 0,
+                "fail": 0,
+                "current": "",
+                "account": acc,
+                "startedAt": settings.now_iso(),
+                "finishedAt": None,
+                "error": None,
+                "message": (f"复用已打开的联盟页面，立即查询 {len(added)} 个观察池 SKU…"
+                            if reused else f"准备查询 {len(added)} 个观察池 SKU…"),
+                "results": {},
+            })
+        else:
+            _WATCH_STATE["total"] = int(_WATCH_STATE.get("total") or 0) + len(added)
+            _WATCH_STATE["message"] = (
+                f"已追加 {len(added)} 个 SKU 入队（当前队列共 "
+                f"{len(_WATCH_QUEUE) + len(_WATCH_FALLBACK_PENDING)} 个，同页面连续查询中）…"
+            )
+        if not _WATCH_WORKER_ALIVE:
+            _WATCH_WORKER_ALIVE = True
+            th = threading.Thread(
+                target=_watch_worker_loop,
+                args=(acc,),
+                kwargs={"log": log},
+                name="union-watchlist",
+                daemon=True,
+            )
+            th.start()
+        else:
+            _WATCH_COND.notify_all()
+
     return {
         "ok": True,
-        "started": True,
-        "total": len(target),
-        "skus": target,
+        "started": not was_active,
+        "queued": was_active,
+        "reusedSession": reused,
+        "added": len(added),
+        "total": _WATCH_STATE["total"],
+        "queueLen": len(_WATCH_QUEUE) + len(_WATCH_FALLBACK_PENDING),
+        "skus": added,
         "account": acc,
         "accountLabel": _account_label(acc),
     }

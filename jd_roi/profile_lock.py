@@ -76,6 +76,8 @@ class ProfileLockManager:
         self._max_browsers = max(int(max_browsers or settings.MAX_BROWSERS or 3), 1)
         self._active_slots = 0
         self._entries: dict[str, _SlotState] = {}
+        self._waiters: dict[str, int] = {}
+        self._slot_waiters = 0
 
     @property
     def max_browsers(self) -> int:
@@ -153,24 +155,42 @@ class ProfileLockManager:
             else:
                 st.account = key
                 st.label = label
-            while True:
-                self._reap_stale_locked()
-                account_free = not st.locked
-                slot_free = (not use_slot) or (self._active_slots < self._max_browsers)
-                if account_free and slot_free:
-                    st.locked = True
-                    st.name = owner_name
-                    st.acquired_at = settings.now_iso()
-                    st.thread = cur_thread
-                    st.pid = os.getpid()
-                    st.has_slot = bool(use_slot)
-                    if use_slot:
-                        self._active_slots += 1
-                    return True
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return False
-                self._cond.wait(timeout=min(rem, 0.5))
+            waiting_acc = False
+            waiting_slot = False
+            try:
+                while True:
+                    self._reap_stale_locked()
+                    account_free = not st.locked
+                    slot_free = (not use_slot) or (self._active_slots < self._max_browsers)
+                    if account_free and slot_free:
+                        st.locked = True
+                        st.name = owner_name
+                        st.acquired_at = settings.now_iso()
+                        st.thread = cur_thread
+                        st.pid = os.getpid()
+                        st.has_slot = bool(use_slot)
+                        if use_slot:
+                            self._active_slots += 1
+                        return True
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    if not account_free and not waiting_acc:
+                        self._waiters[res_id] = self._waiters.get(res_id, 0) + 1
+                        waiting_acc = True
+                    if account_free and not slot_free and not waiting_slot:
+                        self._slot_waiters += 1
+                        waiting_slot = True
+                    self._cond.wait(timeout=min(rem, 0.3))
+            finally:
+                if waiting_acc:
+                    cur_w = self._waiters.get(res_id, 0) - 1
+                    if cur_w <= 0:
+                        self._waiters.pop(res_id, None)
+                    else:
+                        self._waiters[res_id] = cur_w
+                if waiting_slot:
+                    self._slot_waiters = max(self._slot_waiters - 1, 0)
 
     def release(self, account: str | None = None) -> None:
         """释放指定账号的 Profile 锁（幂等，未持有时静默返回）。"""
@@ -253,6 +273,16 @@ class ProfileLockManager:
             res_id, _key, _label = self._resolve(account)
             st = self._entries.get(res_id)
             return bool(st is not None and st.locked)
+
+    def should_yield(self, account: str | None = None) -> bool:
+        """热保活中的空闲浏览器调用：是否有其它任务正在等待该账号锁或全局浏览器槽位。"""
+        with self._cond:
+            if self._slot_waiters > 0:
+                return True
+            if account is None:
+                return bool(self._waiters)
+            res_id, _key, _label = self._resolve(account)
+            return self._waiters.get(res_id, 0) > 0
 
     def lock_info(self, account: str | None = None) -> dict:
         """查看指定账号或全部账号的 Profile 锁快照。"""
@@ -355,6 +385,10 @@ def reset(account: str | None = None, force: bool = False) -> int:
 
 def busy_reason(account: str | None = None) -> str:
     return MANAGER.busy_reason(account=account)
+
+
+def should_yield(account: str | None = None) -> bool:
+    return MANAGER.should_yield(account=account)
 
 
 @contextlib.contextmanager

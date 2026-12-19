@@ -3878,6 +3878,21 @@ PRICE_CSS = """
 .wl-diff{font-size:11.5px;font-weight:600}
 .wl-diff.save{color:#2E9E5B}
 .wl-diff.high{color:#d64545}
+.tpbar{margin-top:8px;padding:7px 11px;border-radius:8px;background:var(--soft);
+  border:1px solid var(--hair);display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
+  font-size:12px;color:var(--muted)}
+.tpbar .tp-msg{color:var(--body);font-weight:500}
+.tpbar .tp-pills{display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center}
+.tp-pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;
+  background:var(--canvas);border:1px solid var(--hair);color:var(--muted)}
+.tp-pill.run{border-color:var(--primary);color:var(--primary);background:#fff7ed}
+.tp-pill.done{border-color:#bfe6cc;color:#1e6b3a;background:#eefaf2}
+.tp-pill.bad{border-color:#f6c9c9;color:#b42318;background:#fdeaea}
+.tp-cfg{margin-top:6px;padding:8px 11px;border-radius:8px;background:var(--canvas);
+  border:1px solid var(--hair);display:none;flex-wrap:wrap;gap:10px;align-items:center;font-size:12px}
+.tp-cfg.on{display:flex}
+.tp-cfg input[type=number]{width:62px;padding:4px 6px;border-radius:6px;border:1px solid var(--line);
+  font-family:var(--mono);font-size:12px}
 .pwsub{font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;line-height:1.5;
   white-space:nowrap}
 .pwspark{width:86px;height:26px;display:block;margin-left:auto}
@@ -4005,6 +4020,8 @@ var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '';
 var WATCH_LIST = (INIT.watchlist || []).slice(), WATCH_SET = {};
 WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
 var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
+var WATCH_CUR = '', WATCH_QUEUE = [], WATCH_LOGIN_EXPIRED = false;
+var TOP_POLLING = false, TOP_ST = null;
 var CUR_TAB = INIT.tab || 'live';
 var PENDING = [], PENDING_FORCE = false;
 var SORT = {k:'amt', d:-1};
@@ -5020,44 +5037,33 @@ function maybeAutoProbe(drops){
 function startProbe(skus, force){
   var m = $('pwRtMsg');
   var ids = String(skus || '').split(',').filter(Boolean);
-  if(PROBE_BUSY){
-    // 已有任务：把 SKU 排队，等当前任务结束再跑，避免丢请求
-    ids.forEach(function(s){ if(PENDING.indexOf(s) < 0) PENDING.push(s); });
-    PENDING_FORCE = PENDING_FORCE || !!force;
-    if(m) m.textContent = '正在探寻商品页，已把 ' + ids.length + ' 个 SKU 排队…';
-    return;
-  }
   if(!ids.length){ if(m) m.textContent = '没有需要探寻的 SKU'; return; }
+  // 直接发给服务端队列：若已有商品页探寻在跑或热保活中，服务端自动追加到同一浏览器会话连续执行，绝不冲突、不重开浏览器
+  var wasBusy = PROBE_BUSY;
   PROBE_BUSY = true;
-  if(m) m.textContent = '正在前往商品页探寻 ' + ids.length + ' 个 SKU'
-    + '（需要浏览器登录态，每个约 4~6 秒）…';
+  if(m){
+    m.textContent = wasBusy
+      ? ('已追加 ' + ids.length + ' 个 SKU 到商品页探寻队列（复用同一浏览器）…')
+      : ('正在前往商品页探寻 ' + ids.length + ' 个 SKU（复用单浏览器队列，每个约 3~5 秒）…');
+  }
   fetch('/api/price/probe?skus=' + encodeURIComponent(ids.join(','))
         + '&account=' + encodeURIComponent($('pwAcc').value)
         + (force ? '&force=1' : ''), {method:'POST'})
     .then(function(r){ return r.json(); })
     .then(function(j){
       if(!j.ok){
-        // 别的标签页/后台已经在跑：接管它的进度，不要当成失败
-        if(/已有探寻任务/.test(j.error || '')){ pollProbe(); return; }
-        PROBE_BUSY = false;
+        if(!wasBusy) PROBE_BUSY = false;
         if(m) m.textContent = '探寻未启动：' + (j.error || '');
         return;
       }
-      if(!j.total){ afterProbe(); return; }
-      pollProbe();
+      if(!j.total && !j.queued){ PROBE_BUSY = false; afterProbe(); return; }
+      if(!wasBusy) pollProbe();
     })
-    .catch(function(err){ PROBE_BUSY = false; if(m) m.textContent = '探寻启动失败：' + err; });
+    .catch(function(err){ if(!wasBusy) PROBE_BUSY = false; if(m) m.textContent = '探寻启动失败：' + err; });
 }
 
-/* 一轮探寻结束：有排队的先跑排队，否则刷新今日实时与夜间核算两张卡片 */
+/* 一轮探寻队列清空：刷新今日实时、夜间核算与秒杀预测卡片 */
 function afterProbe(){
-  if(PENDING.length){
-    var next = PENDING.splice(0, 20);
-    var f = PENDING_FORCE;
-    PENDING_FORCE = false;
-    startProbe(next.join(','), f);
-    return;
-  }
   loadRt($('pwAcc').value);
   loadSnap($('pwAcc').value);
   loadForecast($('pwAcc').value);
@@ -5069,17 +5075,17 @@ function pollProbe(){
     .then(function(r){ return r.json(); })
     .then(function(s){
       if(s.active){
+        var qTxt = s.queueLen ? (' · 队列余 ' + cnt(s.queueLen) + ' 个') : '';
         var txt = '商品页核验中 ' + cnt(s.done) + '/' + cnt(s.total)
           + '（成功 ' + cnt(s.okCount) + ' / 失败 ' + cnt(s.failCount) + '）'
-          + (s.current ? (' · ' + s.current) : '') + '…';
+          + (s.current ? (' · ' + s.current) : '') + qTxt + '…';
         if(m) m.textContent = txt;
         if(sm && CUR_TAB === 'seckill') sm.textContent = txt;
-        setTimeout(pollProbe, 2500);
+        setTimeout(pollProbe, 2200);
         return;
       }
       PROBE_BUSY = false;
       if(s.error){
-        PENDING = []; PENDING_FORCE = false;
         if(m) m.textContent = '探寻失败：' + String(s.error).slice(0, 200)
           + '（可点「探寻今日价」重试）';
         return;
@@ -5266,11 +5272,17 @@ function renderWatch(){
     else if(src === 'item_page') srcTag = '<span class="wl-src">商品页</span>';
     else if(src === 'cart') srcTag = '<span class="wl-src u">购物车</span>';
     else if(src === 'browser') srcTag = '<span class="wl-src u">油猴</span>';
+    var stateTag = '';
+    if(s === WATCH_CUR) stateTag = ' <span class="wl-src u">查询中…</span>';
+    else if(WATCH_QUEUE.indexOf(s) >= 0) stateTag = ' <span class="wl-src">排队中</span>';
     var priceHtml = up !== null
       ? ('<span class="pwcur">' + money(up) + '</span>'
          + (cpn ? (' <span class="pwbadge pb-coupon">' + esc(cpn) + '</span>') : '')
+         + stateTag
          + '<div class="pwsub">' + srcTag + (uat ? (' ' + esc(String(uat).slice(11, 16))) : '') + '</div>')
-      : '<span class="flat">今日未查</span><div class="pwsub">点右侧「查价」</div>';
+      : (stateTag
+         ? ('<span class="flat">' + (s === WATCH_CUR ? '查询中…' : '已入队等待') + '</span><div class="pwsub">同页面自动连续查询</div>')
+         : '<span class="flat">今日未查</span><div class="pwsub">点右侧「查价」</div>');
     html += '<tr class="pwrow" data-sku="' + esc(s) + '" onclick="PW.openModal(\'' + esc(s) + '\')">'
       + '<td class="l"><div class="pwsku">' + copyBtn(s, name, front) + watchBtn(s) + img
       + '<div><div class="nm" title="' + esc(name) + '">' + esc(shortName(name) || name) + '</div>'
@@ -5303,19 +5315,23 @@ function loadWatchStatus(){
       }
       if(j.todayRows) WATCH_TODAY = j.todayRows;
       if(j.accountLabel) WATCH_ACC_LABEL = j.accountLabel;
+      WATCH_CUR = j.current || '';
+      WATCH_QUEUE = Array.isArray(j.queue) ? j.queue.slice() : [];
+      WATCH_LOGIN_EXPIRED = !!j.loginExpired;
       var wm = $('pwWatchMsg');
       if(wm){
+        var expHtml = WATCH_LOGIN_EXPIRED ? ' · 提示：「' + WATCH_ACC_LABEL + '」登录态已过期，当前由主账号商品页自动兜底（可去控制台重新扫码恢复联盟页）' : '';
         if(j.active){
-          wm.textContent = j.message || ('正在查询 ' + cnt(j.done) + '/' + cnt(j.total) + '…');
+          wm.textContent = (j.message || ('正在查询 ' + cnt(j.done) + '/' + cnt(j.total) + '…')) + expHtml;
           wm.style.color = 'var(--primary)';
         } else if(j.error){
           wm.textContent = '上次查询出错：' + j.error;
           wm.style.color = 'var(--redink)';
         } else if(j.message){
-          wm.textContent = j.message + (j.finishedAt ? ('（' + String(j.finishedAt).slice(11, 16) + '）') : '');
-          wm.style.color = 'var(--muted)';
+          wm.textContent = j.message + (j.finishedAt ? ('（' + String(j.finishedAt).slice(11, 16) + '）') : '') + expHtml;
+          wm.style.color = WATCH_LOGIN_EXPIRED ? '#b85a00' : 'var(--muted)';
         } else {
-          wm.textContent = '共 ' + WATCH_LIST.length + ' 个观察商品，今日已查 ' + cnt(j.todayMatched) + ' 个。点「去京东联盟查全部」逐个查询真实含券到手价（每个间隔约 4 秒，低频防风控）。';
+          wm.textContent = '共 ' + WATCH_LIST.length + ' 个观察商品，今日已查 ' + cnt(j.todayMatched) + ' 个。加入观察池后会自动入队查价，连续点多个商品将在同一页面依次查完，无需等待。';
           wm.style.color = 'var(--muted)';
         }
       }
@@ -5333,18 +5349,24 @@ function pollWatch(){
       .then(function(r){ return r.json(); })
       .then(function(j){
         if(j.todayRows) WATCH_TODAY = j.todayRows;
+        WATCH_CUR = j.current || '';
+        WATCH_QUEUE = Array.isArray(j.queue) ? j.queue.slice() : [];
+        WATCH_LOGIN_EXPIRED = !!j.loginExpired;
         var wm = $('pwWatchMsg');
         if(j.active){
           if(wm){ wm.textContent = j.message || ('查询中 ' + cnt(j.done) + '/' + cnt(j.total) + '…'); wm.style.color = 'var(--primary)'; }
-          msg(j.message || '正在去京东联盟查询观察池商品…');
+          msg(j.message || '正在队列查询观察池商品…');
           renderWatch();
           pollWatch();
           return;
         }
         WATCH_POLLING = false;
+        WATCH_CUR = '';
+        WATCH_QUEUE = [];
         if(wm){
-          wm.textContent = j.error ? ('查询失败：' + j.error) : (j.message || '观察池查询完成');
-          wm.style.color = j.error ? 'var(--redink)' : '#1e6b3a';
+          var expTip = WATCH_LOGIN_EXPIRED ? '（提示：联盟账号登录已过期，可到控制台重新扫码）' : '';
+          wm.textContent = j.error ? ('查询失败：' + j.error) : ((j.message || '观察池查询完成') + expTip);
+          wm.style.color = j.error ? 'var(--redink)' : (WATCH_LOGIN_EXPIRED ? '#b85a00' : '#1e6b3a');
         }
         msg(j.error ? ('观察池查价失败：' + j.error) : (j.message || '观察池到手价已更新'), !!j.error);
         refreshUnionBtn();
@@ -5352,7 +5374,93 @@ function pollWatch(){
         window.PW.run(!!INIT.custom);
       })
       .catch(function(){ WATCH_POLLING = false; });
-  }, 2200);
+  }, 1800);
+}
+
+/* ---------------------------------------------------------------- Top-N 多账号分片查商品页 */
+function renderTopProbe(j){
+  TOP_ST = j || null;
+  var bar = $('pwTopBar'), btn = $('pwTopProbeBtn');
+  if(!bar || !j) return;
+  var cfg = j.config || {};
+  var accts = j.accounts || [];
+  var pills = (j.shards || []).map(function(s){
+    var cls = s.state === 'done' ? ' done' : (s.state === 'running' ? ' run' : ((s.state === 'expired' || s.state === 'error') ? ' bad' : ''));
+    var mark = s.state === 'done' ? ' ✓' : (s.state === 'running' ? ' …' : (s.state === 'expired' ? ' 失效' : (s.state === 'stopped' ? ' 已停' : '')));
+    return '<span class="tp-pill' + cls + '" title="' + esc(s.error || (s.current ? ('当前 ' + s.current) : '')) + '">'
+      + esc(s.label || s.account) + ' ' + cnt(s.done) + '/' + cnt(s.total) + mark + '</span>';
+  }).join('');
+  var autoTxt = cfg.enabled
+    ? ('自动：白天每 ' + Math.round((cfg.intervalMin || 120) / 60 * 10) / 10 + ' 小时')
+    : '自动：已暂停';
+  var msgTxt = j.active
+    ? (j.message || ('分片查价中 ' + cnt(j.done) + '/' + cnt(j.total) + '…'))
+    : (j.message
+       ? (j.message + (j.finishedAt ? ('（' + String(j.finishedAt).slice(11, 16) + '）') : ''))
+       : ('商智成交额 Top ' + (cfg.topN || 30) + ' 多账号分片查价（' + accts.length + ' 账号分摊，每账号 ≤' + (cfg.perAccount || 6) + ' 个）'));
+  var actBtn = j.active
+    ? ('<button type="button" class="btn mini" style="background:#d64545;border-color:#d64545" onclick="PW.stopTopProbe()">'
+       + (j.stopping ? '停止中…' : '■ 停止查价') + '</button>')
+    : ('<button type="button" class="btn sec mini" onclick="PW.runTopProbe(true)">立即查 Top' + (cfg.topN || 30) + '</button>');
+  bar.innerHTML = '<span class="tp-msg">' + esc(msgTxt) + '</span>'
+    + (pills ? ('<span class="tp-pills">' + pills + '</span>') : '')
+    + '<span style="margin-left:auto;display:inline-flex;gap:6px;align-items:center">'
+    + '<span style="font-size:11.5px;color:var(--muted2)">' + esc(autoTxt) + '</span>'
+    + '<button type="button" class="btn ghost mini" onclick="PW.toggleTopCfg()">设置</button>'
+    + actBtn
+    + '</span>';
+  if(btn){
+    if(j.active){
+      btn.textContent = j.stopping ? '正在停止…' : ('■ 停止 Top' + (cfg.topN || 30) + ' (' + cnt(j.done) + '/' + cnt(j.total) + ')');
+      btn.style.background = '#d64545';
+      btn.style.color = '#fff';
+      btn.style.borderColor = '#d64545';
+      btn.onclick = function(){ window.PW.stopTopProbe(); };
+    } else {
+      btn.textContent = 'Top' + (cfg.topN || 30) + ' 分账号查价';
+      btn.style.background = '';
+      btn.style.color = '';
+      btn.style.borderColor = '';
+      btn.onclick = function(){ window.PW.runTopProbe(true); };
+    }
+  }
+  if($('tpEnabled')) $('tpEnabled').checked = !!cfg.enabled;
+  if($('tpTopN')) $('tpTopN').value = cfg.topN || 30;
+  if($('tpPerAcc')) $('tpPerAcc').value = cfg.perAccount || 6;
+  if($('tpIntMin')) $('tpIntMin').value = cfg.intervalMin || 120;
+}
+
+function loadTopProbe(){
+  fetch('/api/price/top-probe/status', {cache:'no-store'})
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if(!j || !j.ok) return;
+      renderTopProbe(j);
+      if(j.active && !TOP_POLLING){
+        TOP_POLLING = true;
+        pollTopProbe();
+      }
+    }).catch(function(){});
+}
+
+function pollTopProbe(){
+  setTimeout(function(){
+    fetch('/api/price/top-probe/status', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j) { TOP_POLLING = false; return; }
+        renderTopProbe(j);
+        if(j.active){
+          pollTopProbe();
+          return;
+        }
+        TOP_POLLING = false;
+        msg(j.error ? ('Top 分账号查价失败：' + j.error) : (j.message || 'Top 分账号查价完成'), !!j.error);
+        refreshUnionBtn();
+        window.PW.run(!!INIT.custom);
+      })
+      .catch(function(){ TOP_POLLING = false; });
+  }, 2000);
 }
 
 window.PW = {
@@ -5426,10 +5534,17 @@ window.PW = {
       WATCH_LIST = (j.skus || []).slice();
       WATCH_SET = {};
       WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      if(j.inPool && WATCH_QUEUE.indexOf(sid) < 0) WATCH_QUEUE.push(sid);
       syncWatchBadges();
       renderWatch();
       if(WATCH_ONLY) render();
-      msg(j.inPool ? ('已加入观察池：SKU ' + sid) : ('已移出观察池：SKU ' + sid));
+      if(j.inPool){
+        var qn = (j.sync && j.sync.queueLen) ? j.sync.queueLen : WATCH_QUEUE.length;
+        msg('已加入观察池并自动入队查价：SKU ' + sid + (qn > 1 ? ('（队列共 ' + qn + ' 个，同页面连续查询）') : ''));
+        if(!WATCH_POLLING){ WATCH_POLLING = true; pollWatch(); }
+      } else {
+        msg('已移出观察池：SKU ' + sid);
+      }
     }).catch(function(e){ msg('观察池更新失败：' + e, true); });
   },
   addWatch: function(sku){
@@ -5456,10 +5571,18 @@ window.PW = {
       WATCH_LIST = (j.skus || []).slice();
       WATCH_SET = {};
       WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
+      if(WATCH_QUEUE.indexOf(sid) < 0) WATCH_QUEUE.push(sid);
       if(inp) inp.value = '';
       if(drop) drop.classList.remove('on');
       renderWatch();
-      msg('已加入观察池：SKU ' + sid);
+      var qn = (j.sync && j.sync.queueLen) ? j.sync.queueLen : WATCH_QUEUE.length;
+      var wm = $('pwWatchMsg');
+      if(wm){
+        wm.textContent = '已加入观察池并自动入队查价：SKU ' + sid + (qn > 1 ? ('（队列共 ' + qn + ' 个，同页面连续查完）') : '…');
+        wm.style.color = 'var(--primary)';
+      }
+      msg('已加入观察池并自动入队查价：SKU ' + sid);
+      if(!WATCH_POLLING){ WATCH_POLLING = true; pollWatch(); }
     }).catch(function(e){ msg('加入观察池失败：' + e, true); });
   },
   removeWatch: function(sku){
@@ -5513,13 +5636,19 @@ window.PW = {
   syncWatch: function(singleSku){
     var payload = singleSku ? {skus: [String(singleSku)]} : {};
     var wm = $('pwWatchMsg');
+    if(singleSku){
+      if(WATCH_QUEUE.indexOf(String(singleSku)) < 0 && WATCH_CUR !== String(singleSku)){
+        WATCH_QUEUE.push(String(singleSku));
+      }
+      renderWatch();
+    }
     if(wm){
       wm.textContent = singleSku
-        ? ('正在启动京东联盟查价：SKU ' + singleSku + '…')
-        : ('正在启动京东联盟逐个查价（共 ' + WATCH_LIST.length + ' 个观察池商品）…');
+        ? ('已入队查价：SKU ' + singleSku + '（同页面连续执行，无需等待）…')
+        : ('正在将观察池全部 ' + WATCH_LIST.length + ' 个商品入队查价…');
       wm.style.color = 'var(--primary)';
     }
-    msg('正在启动京东联盟观察池查价…');
+    msg(singleSku ? ('已入队查价：SKU ' + singleSku) : '已将观察池全部商品入队查价…');
     fetch('/api/price/watchlist/sync', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(payload)
@@ -5529,13 +5658,61 @@ window.PW = {
         msg('观察池查价未启动：' + (j.error || ''), true);
         return;
       }
-      if(wm){ wm.textContent = '已启动：正在用「' + (j.accountLabel || WATCH_ACC_LABEL) + '」逐个查询 ' + j.total + ' 个观察商品…'; }
-      WATCH_POLLING = true;
-      pollWatch();
+      if(wm){
+        wm.textContent = j.queued
+          ? ('已追加 ' + cnt(j.added) + ' 个入队（队列共 ' + cnt(j.queueLen) + ' 个，同一页面连续查完）…')
+          : ((j.reusedSession ? '复用已打开的联盟页面，' : '正在用「' + (j.accountLabel || WATCH_ACC_LABEL) + '」') + '连续查询 ' + cnt(j.total) + ' 个观察商品…');
+      }
+      if(!WATCH_POLLING){ WATCH_POLLING = true; pollWatch(); }
     }).catch(function(e){
       if(wm){ wm.textContent = '启动失败：' + e; wm.style.color = 'var(--redink)'; }
       msg('观察池查价启动失败：' + e, true);
     });
+  },
+  runTopProbe: function(force){
+    msg('正在把商智成交额 Top SKU 分片给多个账号查商品页真实到手价…');
+    fetch('/api/price/top-probe/run', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({force: force !== false})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ msg('Top 分账号查价未启动：' + (j.error || ''), true); return; }
+      if(j.skippedAll){ msg(j.message || '近期已查过'); loadTopProbe(); return; }
+      loadTopProbe();
+      if(!TOP_POLLING){ TOP_POLLING = true; pollTopProbe(); }
+    }).catch(function(e){ msg('Top 分账号查价启动失败：' + e, true); });
+  },
+  stopTopProbe: function(){
+    msg('正在停止 Top 分账号查价…');
+    fetch('/api/price/top-probe/stop', {method:'POST'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(j && j.ok){
+          renderTopProbe(j);
+          msg(j.wasActive ? '已发送停止指令，当前页完成后立即退出' : '当前没有运行中的分片查价任务');
+          if(j.active && !TOP_POLLING){ TOP_POLLING = true; pollTopProbe(); }
+        }
+      }).catch(function(e){ msg('停止失败：' + e, true); });
+  },
+  toggleTopCfg: function(){
+    var el = $('pwTopCfg');
+    if(el) el.classList.toggle('on');
+  },
+  saveTopCfg: function(){
+    var payload = {
+      enabled: $('tpEnabled') ? $('tpEnabled').checked : true,
+      topN: Number($('tpTopN') ? $('tpTopN').value : 30) || 30,
+      perAccount: Number($('tpPerAcc') ? $('tpPerAcc').value : 6) || 6,
+      intervalMin: Number($('tpIntMin') ? $('tpIntMin').value : 120) || 120
+    };
+    fetch('/api/price/top-probe/config', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ msg('保存设置失败：' + (j.error || ''), true); return; }
+      if($('pwTopCfg')) $('pwTopCfg').classList.remove('on');
+      msg('已保存 Top 多账号自动查价设置');
+      loadTopProbe();
+    }).catch(function(e){ msg('保存设置失败：' + e, true); });
   },
   copy: function(btn, ev){
     if(ev) ev.stopPropagation();
@@ -5814,6 +5991,7 @@ function refreshUnionBtn(){
 }
 refreshUnionBtn();
 loadWatchStatus();
+loadTopProbe();
 document.addEventListener('click', function(e){
   var drop = $('pwWatchDrop'), wrap = $('pwWatchAddWrap');
   if(drop && wrap && !wrap.contains(e.target)) drop.classList.remove('on');
@@ -6217,6 +6395,8 @@ def price_page(request: Request):
       <button type="button" class="chip" onclick="PWQUICK('lastmonth')">上月</button>
     </span>
     <span style="margin-left:auto;display:inline-flex;gap:6px;align-items:center">
+      <button type="button" class="btn sec mini" id="pwTopProbeBtn"
+              onclick="PW.runTopProbe(true)" title="把商智成交额 Top30 SKU 均匀分给多个已登录账号（每账号最多 6 个）分别查商品页真实含券到手价">Top30 分账号查价</button>
       <button type="button" class="btn mini" id="pwWatchTopBtn"
               onclick="PW.tab('watch');PW.syncWatch()" title="逐个在京东联盟搜索观察池里的商品，获取真实含券到手价（低频防风控）">查观察池到手价</button>
       <button type="button" class="btn ghost mini" id="pwUnionBtn"
@@ -6226,6 +6406,17 @@ def price_page(request: Request):
   <div class="hint" id="pwMsg" style="min-height:18px;margin-bottom:2px">读取本地商智商品明细…</div>
   <div class="pwcover" id="pwCover"></div>
   <div class="pwKpiStrip" id="pwKpis" style="display:none"></div>
+  <div class="tpbar" id="pwTopBar">读取多账号分片查价状态…</div>
+  <div class="tp-cfg" id="pwTopCfg">
+    <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+      <input type="checkbox" id="tpEnabled" checked> 白天自动分账号查价
+    </label>
+    <label>商智成交额 Top <input type="number" id="tpTopN" min="6" max="60" value="30"> 个 SKU</label>
+    <label>每账号最多查 <input type="number" id="tpPerAcc" min="2" max="10" value="6"> 个</label>
+    <label>自动间隔 <input type="number" id="tpIntMin" min="60" max="360" step="30" value="120"> 分钟</label>
+    <button type="button" class="btn mini" onclick="PW.saveTopCfg()">保存设置</button>
+    <button type="button" class="btn ghost mini" onclick="PW.toggleTopCfg()">收起</button>
+  </div>
 </div>
 
 <div class="pwTabs" role="tablist">
@@ -6472,14 +6663,20 @@ def api_price_seckill(account: str | None = None, lookback: int = 60):
 @app.get("/api/price/watchlist")
 def api_price_watchlist():
     """读取观察池 SKU 列表与今日已查结果。"""
-    return JSONResponse({"ok": True, **unionprice.watchlist_status()},
+    st = unionprice.watchlist_status()
+    st["okCount"] = st.pop("ok", 0)
+    st["failCount"] = st.pop("fail", 0)
+    return JSONResponse({"ok": True, **st},
                         headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/price/watchlist/status")
 def api_price_watchlist_status():
     """轮询观察池查价任务进度与今日缓存结果。"""
-    return JSONResponse({"ok": True, **unionprice.watchlist_status()},
+    st = unionprice.watchlist_status()
+    st["okCount"] = st.pop("ok", 0)
+    st["failCount"] = st.pop("fail", 0)
+    return JSONResponse({"ok": True, **st},
                         headers={"Cache-Control": "no-store"})
 
 
@@ -6490,8 +6687,11 @@ async def api_price_watchlist_toggle(request: Request):
     except Exception:  # noqa: BLE001
         body = {}
     sid = str((body or {}).get("skuId") or "").strip()
-    return JSONResponse(unionprice.toggle_watchlist(sid),
-                        headers={"Cache-Control": "no-store"})
+    res = unionprice.toggle_watchlist(sid)
+    if res.get("ok") and res.get("inPool"):
+        # 加入观察池后立刻入队查价（同页面队列连续执行，不报冲突）
+        res["sync"] = unionprice.start_watchlist_sync(skus=[sid], log=_log_progress)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/price/watchlist/add")
@@ -6503,8 +6703,13 @@ async def api_price_watchlist_add(request: Request):
     skus = (body or {}).get("skus")
     if skus is None:
         skus = [(body or {}).get("skuId") or ""]
-    return JSONResponse(unionprice.add_watchlist(skus),
-                        headers={"Cache-Control": "no-store"})
+    clean = [str(s or "").strip() for s in (skus if isinstance(skus, list) else [skus])
+             if str(s or "").strip().isdigit()]
+    res = unionprice.add_watchlist(clean)
+    if res.get("ok") and clean:
+        # 加入观察池后立刻入队查价（同页面队列连续执行，不报冲突）
+        res["sync"] = unionprice.start_watchlist_sync(skus=clean, log=_log_progress)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/price/watchlist/remove")
@@ -6851,6 +7056,56 @@ def api_price_probe_status():
     st["failCount"] = st.pop("fail", 0)
     return JSONResponse({"ok": True, **st},
                         headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/price/top-probe/status")
+def api_price_top_probe_status():
+    """读取商智 Top-N 多账号分片商品页查价进度与配置。"""
+    st = itemprobe.shard_status()
+    st["okCount"] = st.pop("ok", 0)
+    st["failCount"] = st.pop("fail", 0)
+    return JSONResponse({"ok": True, **st}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/top-probe/run")
+async def api_price_top_probe_run(request: Request):
+    """立即触发一次 Top-N 多账号分片查商品页真实到手价（线程池启动，绝不阻塞事件循环）。"""
+    import asyncio
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    top_n = (body or {}).get("topN")
+    per_acc = (body or {}).get("perAccount")
+    force = bool((body or {}).get("force", True))
+    res = await asyncio.to_thread(
+        itemprobe.start_top_sharded,
+        top_n=top_n, per_account=per_acc, force=force, log=_log_progress,
+    )
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/top-probe/stop")
+def api_price_top_probe_stop():
+    """立刻停止正在运行的 Top-N 多账号分片查价任务。"""
+    res = itemprobe.stop_top_sharded(log=_log_progress)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/top-probe/config")
+async def api_price_top_probe_config(request: Request):
+    """保存 Top-N 多账号自动分片查价配置。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    cfg = itemprobe.save_top_config(
+        enabled=(body or {}).get("enabled"),
+        top_n=(body or {}).get("topN"),
+        per_account=(body or {}).get("perAccount"),
+        interval_min=(body or {}).get("intervalMin"),
+    )
+    return JSONResponse({"ok": True, "config": cfg}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/price/realtime/fetch")
@@ -10878,6 +11133,16 @@ def _sz_retry_loop() -> None:
             now = dt_now()
             if not (settings.SZ_RETRY_START_HOUR <= now.hour <= settings.SZ_RETRY_END_HOUR):
                 continue
+            # ①.6 Top30 多账号分片自动查商品页真实到手价（默认白天每 2 小时一次，每账号最多 6 个 SKU）
+            tp_cfg = itemprobe.load_top_config()
+            if (tp_cfg.get("enabled")
+                    and not itemprobe.shard_status().get("active")
+                    and time.time() - _sz_retry_state.get("top_probe_at", 0.0)
+                    >= int(tp_cfg.get("intervalMin") or 120) * 60):
+                _sz_retry_state["top_probe_at"] = time.time()
+                tpres = itemprobe.start_top_sharded(force=False, log=_log_progress)
+                if not tpres.get("ok"):
+                    _log_progress(f"Top 分账号自动查价未启动：{tpres.get('error')}")
             # ①.5 观察池低频自动查价（走独立联盟账号，不与 scrape_day 互斥；每 2 小时一次）
             wl_now = unionprice.load_watchlist()
             if (1 <= len(wl_now.get("skus") or []) <= 25
