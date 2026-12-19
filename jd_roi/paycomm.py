@@ -1538,12 +1538,12 @@ class PayCommRunner:
     与扫码登录 / 登录态检查 / 保活互斥，避免同一 Profile 被两个上下文打开。
     """
 
-    def __init__(self, mode: str = "cps", profile_lock: threading.Lock | None = None):
+    def __init__(self, mode: str = "cps", profile_lock=None):
         if mode not in MODES:
             raise ValueError(f"未知 mode: {mode}")
         self.mode = mode
         self._lock = threading.Lock()
-        self._profile_lock = profile_lock or threading.Lock()
+        self._profile_lock = profile_lock
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
         self._results: dict[str, dict] = {}
@@ -2216,33 +2216,33 @@ class PayCommRunner:
         return rows, extra
 
     def _work(self, job_id: str, account: str, start: str, end: str) -> None:
+        from . import profile_lock as plock
+
         pw = ctx = None
         rows: list[dict] = []
         extra: dict = {}
         try:
-            lock = self._profile_lock
             self._set(message="等待浏览器 Profile 空闲…")
-            if not lock.acquire(timeout=600):
-                raise RuntimeError("浏览器 Profile 被占用（登录 / 保活进行中），请稍后重试")
-            try:
-                self._set(message="正在启动浏览器…")
-                pw, ctx = launch_persistent(headless=True, account=account)
-                page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
-                page.goto(BOARD_PAGE, wait_until="domcontentloaded", timeout=90000)
-                page.wait_for_timeout(10000)
-                if not session_ok(page):
-                    raise RuntimeError("登录态失效：请先到「登录」页扫码，或点控制台的「立即续期」")
-                rows, extra = self._collect(page, account, start, end)
-            finally:
+            with plock.hold_compat(self._profile_lock, account=account, timeout=600,
+                                   name=f"paycomm-{self.mode}"):
                 try:
-                    ctx and ctx.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    pw and pw.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-                lock.release()
+                    self._set(message="正在启动浏览器…")
+                    pw, ctx = launch_persistent(headless=True, account=account)
+                    page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
+                    page.goto(BOARD_PAGE, wait_until="domcontentloaded", timeout=90000)
+                    page.wait_for_timeout(10000)
+                    if not session_ok(page):
+                        raise RuntimeError("登录态失效：请先到「登录」页扫码，或点控制台的「立即续期」")
+                    rows, extra = self._collect(page, account, start, end)
+                finally:
+                    try:
+                        ctx and ctx.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        pw and pw.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
 
             spend = extra.get("spend") or {}
             daily = extra.get("daily") or []

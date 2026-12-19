@@ -120,89 +120,90 @@ def main() -> int:
     out = {"start": args.start, "end": args.end, "days": len(days),
            "fetchedAt": settings.now_iso(), "accounts": {}}
 
-    if not scrape_day.acquire(timeout=3600, name="activity-vs-cps"):
-        print("抓取锁被占用，稍后再试")
-        return 2
-    try:
-        for key in keys:
-            label = (settings.get_account(key) or {}).get("label") or key
-            print(f"[{label}] 开始 {args.start}~{args.end} 完成日订单明细…", flush=True)
-            rec = {"label": label, "days": [], "acts": {}}
-            pw = ctx = None
-            try:
-                pw, ctx = browser.launch_profile(headless=settings.HEADLESS, account=key)
-                page = ctx.new_page()
-                page.goto(activity.JZT_HOME, wait_until="domcontentloaded", timeout=90000)
-                page.wait_for_timeout(5000)
-                if not (browser.has_login(ctx) and browser.session_ok(page)):
-                    rec["error"] = "登录态失效"
-                    print(f"[{label}] 登录态失效，跳过", flush=True)
-                    out["accounts"][key] = rec
-                    continue
-                page.goto(activity.ORDER_PAGE, wait_until="domcontentloaded", timeout=90000)
-                page.wait_for_timeout(12000)
-                for i, day in enumerate(days, 1):
-                    got = fetch_finish_day(page, day)
-                    tries = 0
-                    while (not got["complete"]) and tries < 3:
-                        tries += 1
-                        try:
-                            page.reload()
-                            page.wait_for_timeout(9000)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        again = fetch_finish_day(page, day)
-                        if again["orders"] >= got["orders"] or again["complete"]:
-                            got = again
-                        if got["complete"]:
-                            break
-                    rec["days"].append({"date": day, "complete": got["complete"],
-                                        "orders": got["orders"],
-                                        "expected": got["expected"], "fee": got["fee"],
-                                        "byAct": {a: {"fee": v["fee"], "orders": v["orders"]}
-                                                  for a, v in got["acts"].items()}})
-                    for aid, a in got["acts"].items():
-                        t = rec["acts"].setdefault(aid, {"name": a["name"], "orders": 0,
-                                                         "fee": 0.0, "gmv": 0.0,
-                                                         "skus": {}})
-                        t["orders"] += a["orders"]
-                        t["fee"] += a["fee"]
-                        t["gmv"] += a["gmv"]
-                        if not t["name"]:
-                            t["name"] = a["name"]
-                        for sid, sk in a["skus"].items():
-                            s = t["skus"].setdefault(sid, {"name": sk["name"],
-                                                           "orders": 0, "fee": 0.0})
-                            s["orders"] += sk["orders"]
-                            s["fee"] += sk["fee"]
-                    print(f"  {day} 完成单 {got['orders']} 费用 {got['fee']:.2f} "
-                          f"{'完整' if got['complete'] else '不完整'}", flush=True)
-                    time.sleep(random.uniform(1.0, 1.6))
-            except Exception as exc:  # noqa: BLE001
-                rec["error"] = f"{type(exc).__name__}: {exc}"
-                print(f"[{label}] 失败：{rec['error']}", flush=True)
-            finally:
-                try:
-                    if ctx is not None:
-                        ctx.close()
-                    if pw is not None:
-                        pw.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-            for a in rec["acts"].values():
-                a["fee"] = round(a["fee"], 2)
-                a["gmv"] = round(a["gmv"], 2)
-                for s in a["skus"].values():
-                    s["fee"] = round(s["fee"], 2)
-            rec["total"] = round(sum(d["fee"] for d in rec["days"]), 2)
-            rec["orders"] = sum(d["orders"] for d in rec["days"])
-            rec["completeDays"] = sum(1 for d in rec["days"] if d["complete"])
+    from jd_roi import profile_lock
+    for key in keys:
+        label = (settings.get_account(key) or {}).get("label") or key
+        print(f"[{label}] 开始 {args.start}~{args.end} 完成日订单明细…", flush=True)
+        rec = {"label": label, "days": [], "acts": {}}
+        if not profile_lock.acquire(account=key, timeout=3600, name="activity-vs-cps"):
+            print(f"[{label}] {profile_lock.busy_reason(key)}")
+            rec["error"] = profile_lock.busy_reason(key)
             out["accounts"][key] = rec
-            print(f"[{label}] 合计 {rec['total']:.2f}，完成单 {rec['orders']}，"
-                  f"完整天 {rec['completeDays']}/{len(rec['days'])}", flush=True)
-            time.sleep(3)
-    finally:
-        scrape_day.release()
+            continue
+        pw = ctx = None
+        try:
+            pw, ctx = browser.launch_profile(headless=settings.HEADLESS, account=key)
+            page = ctx.new_page()
+            page.goto(activity.JZT_HOME, wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(5000)
+            if not (browser.has_login(ctx) and browser.session_ok(page)):
+                rec["error"] = "登录态失效"
+                print(f"[{label}] 登录态失效，跳过", flush=True)
+                out["accounts"][key] = rec
+                continue
+            page.goto(activity.ORDER_PAGE, wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(12000)
+            for i, day in enumerate(days, 1):
+                got = fetch_finish_day(page, day)
+                tries = 0
+                while (not got["complete"]) and tries < 3:
+                    tries += 1
+                    try:
+                        page.reload()
+                        page.wait_for_timeout(9000)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    again = fetch_finish_day(page, day)
+                    if again["orders"] >= got["orders"] or again["complete"]:
+                        got = again
+                    if got["complete"]:
+                        break
+                rec["days"].append({"date": day, "complete": got["complete"],
+                                    "orders": got["orders"],
+                                    "expected": got["expected"], "fee": got["fee"],
+                                    "byAct": {a: {"fee": v["fee"], "orders": v["orders"]}
+                                              for a, v in got["acts"].items()}})
+                for aid, a in got["acts"].items():
+                    t = rec["acts"].setdefault(aid, {"name": a["name"], "orders": 0,
+                                                     "fee": 0.0, "gmv": 0.0,
+                                                     "skus": {}})
+                    t["orders"] += a["orders"]
+                    t["fee"] += a["fee"]
+                    t["gmv"] += a["gmv"]
+                    if not t["name"]:
+                        t["name"] = a["name"]
+                    for sid, sk in a["skus"].items():
+                        s = t["skus"].setdefault(sid, {"name": sk["name"],
+                                                       "orders": 0, "fee": 0.0})
+                        s["orders"] += sk["orders"]
+                        s["fee"] += sk["fee"]
+                print(f"  {day} 完成单 {got['orders']} 费用 {got['fee']:.2f} "
+                      f"{'完整' if got['complete'] else '不完整'}", flush=True)
+                time.sleep(random.uniform(1.0, 1.6))
+        except Exception as exc:  # noqa: BLE001
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[{label}] 失败：{rec['error']}", flush=True)
+        finally:
+            try:
+                if ctx is not None:
+                    ctx.close()
+                if pw is not None:
+                    pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            profile_lock.release(key)
+        for a in rec["acts"].values():
+            a["fee"] = round(a["fee"], 2)
+            a["gmv"] = round(a["gmv"], 2)
+            for s in a["skus"].values():
+                s["fee"] = round(s["fee"], 2)
+        rec["total"] = round(sum(d["fee"] for d in rec["days"]), 2)
+        rec["orders"] = sum(d["orders"] for d in rec["days"])
+        rec["completeDays"] = sum(1 for d in rec["days"] if d["complete"])
+        out["accounts"][key] = rec
+        print(f"[{label}] 合计 {rec['total']:.2f}，完成单 {rec['orders']}，"
+              f"完整天 {rec['completeDays']}/{len(rec['days'])}", flush=True)
+        time.sleep(3)
 
     # 下单口径的团长活动（只读已有缓存）
     out["orderBasis"] = {}

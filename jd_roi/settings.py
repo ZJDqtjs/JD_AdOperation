@@ -220,6 +220,8 @@ CPS_DAYS_ENABLED = _env_bool("JD_CPS_DAYS", True)
 
 # ---------------- 抓取 ----------------
 HEADLESS = _env_bool("JD_HEADLESS", True)
+# 同时存活的无头 Chromium 进程上限（多账号并发时的内存/风控护栏，8G 内存建议 3）
+MAX_BROWSERS = max(_env_int("JD_MAX_BROWSERS", 3), 1)
 SW_MAX_ROWS = _env_int("JD_SW_MAX_ROWS", 2000)
 # 商智页面要等它自己发请求才能捕获动态签名头，等多久
 SZ_CAPTURE_WAIT = _env_int("JD_SZ_CAPTURE_WAIT", 13000)

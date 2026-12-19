@@ -145,31 +145,27 @@ def _resolve_cid(sku, account: str) -> tuple[int, str]:
 # ---------------------------------------------------------------- 浏览器
 @contextlib.contextmanager
 def _session(account: str, wait: float = 45.0, log=None):
-    from . import scrape_day
+    from . import profile_lock
     from .browser import launch_persistent
 
     if log:
         log("等待浏览器登录态空闲…")
-    if not scrape_day.acquire(timeout=wait, name="compete"):
-        raise RuntimeError("系统正在执行抓取任务（补齐历史数据），等它结束后再点「重新抓取」")
-    pw = ctx = None
-    try:
-        pw, ctx = launch_persistent(headless=True, account=account)
-        page = ctx.new_page()
-        # 必须落在 jd.com 域名下再发 fetch：about:blank 跨域会被浏览器拦掉
-        page.goto("https://jzt.jd.com/msa/", wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(3000)
-        yield page
-    finally:
+    with profile_lock.hold(account, timeout=wait, name="compete"):
+        pw = ctx = None
         try:
-            if ctx is not None:
-                ctx.close()
+            pw, ctx = launch_persistent(headless=True, account=account)
+            page = ctx.new_page()
+            # 必须落在 jd.com 域名下再发 fetch：about:blank 跨域会被浏览器拦掉
+            page.goto("https://jzt.jd.com/msa/", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(3000)
+            yield page
         finally:
             try:
+                if ctx is not None:
+                    ctx.close()
+            finally:
                 if pw is not None:
                     pw.stop()
-            finally:
-                scrape_day.release()
 
 
 def _post(page, url: str, payload: dict) -> dict:

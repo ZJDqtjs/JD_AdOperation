@@ -358,15 +358,16 @@ def _say(msg: str) -> None:
 
 
 def _work(skus: list, day: str, account: str, log=None) -> None:
-    from . import scrape_day
+    from . import profile_lock
     from .browser import launch_persistent
 
     say = log or _say
     got_lock = False
     pw = ctx = None
     try:
-        if not scrape_day.acquire(timeout=2, name="itemprobe"):
-            raise RuntimeError("正在执行其它抓取任务，等它结束后再探寻")
+        say("等待浏览器空闲…")
+        if not profile_lock.acquire(account=account, timeout=30, name="itemprobe"):
+            raise RuntimeError(profile_lock.busy_reason(account))
         got_lock = True
         say(f"打开浏览器，准备探寻 {len(skus)} 个商品页…")
         pw, ctx = launch_persistent(headless=True, account=account)
@@ -405,7 +406,7 @@ def _work(skus: list, day: str, account: str, log=None) -> None:
                     pw.stop()
             finally:
                 if got_lock:
-                    scrape_day.release()
+                    profile_lock.release(account)
                 with _RUN_LOCK:
                     _RUN.update({"active": False, "current": "",
                                  "finishedAt": settings.now_iso()})

@@ -23,7 +23,7 @@ import time
 import traceback
 
 from . import dailystore as ds
-from . import settings, store
+from . import profile_lock, settings, store
 from .browser import has_login, launch_profile, session_ok
 from .scrape_jst_report import API as JST_API, COLS_ACCOUNT, COLS_SW
 from .scrape_jzt import CAMPAIGN_API, CUSTOM_COLUMNS
@@ -68,6 +68,7 @@ def is_running() -> bool:
 def runtime_status() -> dict:
     d = dict(_RUNNING)
     d["lock"] = lock_info()
+    d["profileLocks"] = profile_lock.lock_info()
     d["cancelRequested"] = _CANCEL.is_set()
     d["taskId"] = (_CURRENT or {}).get("id")
     return d
@@ -803,8 +804,14 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                 continue
             log(f"[{label}] 需要抓取 {len(todo)} 天：{todo[0]} ~ {todo[-1]}")
             _RUNNING["account"] = label
-            pw, context = launch_profile(headless=settings.HEADLESS, account=key)
+            if not profile_lock.acquire(account=key, timeout=1800, name=name or "scrape"):
+                err_msg = profile_lock.busy_reason(key)
+                acc_sum["errors"].append(err_msg)
+                log(f"[{label}] {err_msg}")
+                continue
+            pw = context = None
             try:
+                pw, context = launch_profile(headless=settings.HEADLESS, account=key)
                 p_jzt = context.new_page()
                 p_kw = context.new_page()
                 p_tgt = context.new_page()   # 人群/地域等定向类报表
@@ -1085,13 +1092,16 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                         log(f"[{label}] {kind} 失败：{exc}")
             finally:
                 try:
-                    context.close()
+                    if context is not None:
+                        context.close()
                 except Exception:  # noqa: BLE001
                     pass
                 try:
-                    pw.stop()
+                    if pw is not None:
+                        pw.stop()
                 except Exception:  # noqa: BLE001
                     pass
+                profile_lock.release(key)
             ds.invalidate_cache(key)
     except BaseException as exc:
         err = f"{type(exc).__name__}: {exc}"

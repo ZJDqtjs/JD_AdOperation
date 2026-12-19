@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
@@ -28,8 +29,9 @@ _TICKET_COOKIES = ("pin", "pinId", "thor")
 #   2. Sec-CH-UA 请求头                    → 实测 "HeadlessChrome";v="153"（服务端每个请求都能看到）
 #   3. navigator.userAgentData.brands     → 实测 [{brand:'HeadlessChrome'…}]（HTTPS 页面 JS 可读）
 _CHROME_BRAND = "Google Chrome"
-# 进程内缓存探测到的真实指纹（见 _headless_fp）
+# 进程内缓存探测到的真实指纹（见 _headless_fp）；多账号并发首启时加锁防重复探测
 _FP_CACHE: dict = {}
+_FP_LOCK = threading.Lock()
 
 _JS_PROBE_FP = """() => {
   const d = navigator.userAgentData;
@@ -73,42 +75,45 @@ def _headless_fp(pw) -> dict:
     """
     if _FP_CACHE:
         return _FP_CACHE
-    fp: dict = {}
-    browser = None
-    try:
-        browser = pw.chromium.launch(headless=True)
-        ctx = browser.new_context()
+    with _FP_LOCK:
+        if _FP_CACHE:
+            return _FP_CACHE
+        fp: dict = {}
+        browser = None
         try:
-            page = ctx.new_page()
-            # userAgentData 只在安全上下文可见：用 http://localhost（本地回环算安全上下文）
-            # 并就地伪造响应，不发真实请求、不依赖外网
-            page.route("**/*", lambda r: r.fulfill(status=200, content_type="text/html",
-                                                   body="<html></html>"))
-            page.goto("http://localhost/")
-            fp = page.evaluate(_JS_PROBE_FP) or {}
-        finally:
-            ctx.close()
-    except Exception:  # noqa: BLE001
-        fp = {}
-    finally:
-        if browser is not None:
+            browser = pw.chromium.launch(headless=True)
+            ctx = browser.new_context()
             try:
-                browser.close()
-            except Exception:  # noqa: BLE001
-                pass
+                page = ctx.new_page()
+                # userAgentData 只在安全上下文可见：用 http://localhost（本地回环算安全上下文）
+                # 并就地伪造响应，不发真实请求、不依赖外网
+                page.route("**/*", lambda r: r.fulfill(status=200, content_type="text/html",
+                                                       body="<html></html>"))
+                page.goto("http://localhost/")
+                fp = page.evaluate(_JS_PROBE_FP) or {}
+            finally:
+                ctx.close()
+        except Exception:  # noqa: BLE001
+            fp = {}
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
-    ua = (fp.get("ua") or "").replace(_HEADLESS_TOKEN, "Chrome")
-    # 真 Chrome 从 101 起 UA 里只报主版本（Chrome/153.0.0.0），Chromium 无头却给完整
-    # 构建号（Chrome/153.0.8010.12）——不抹掉就是另一处「我和真 Chrome 不一样」
-    m = re.search(r"Chrome/(\d+)\.", ua)
-    if m:
-        ua = re.sub(r"Chrome/[\d.]+", f"Chrome/{m.group(1)}.0.0.0", ua)
+        ua = (fp.get("ua") or "").replace(_HEADLESS_TOKEN, "Chrome")
+        # 真 Chrome 从 101 起 UA 里只报主版本（Chrome/153.0.0.0），Chromium 无头却给完整
+        # 构建号（Chrome/153.0.8010.12）——不抹掉就是另一处「我和真 Chrome 不一样」
+        m = re.search(r"Chrome/(\d+)\.", ua)
+        if m:
+            ua = re.sub(r"Chrome/[\d.]+", f"Chrome/{m.group(1)}.0.0.0", ua)
 
-    brands = [{"brand": _CHROME_BRAND if b.get("brand") == _HEADLESS_TOKEN else b.get("brand"),
-               "version": b.get("version")}
-              for b in (fp.get("brands") or [])]
-    _FP_CACHE.update({"ua": ua, "brands": brands})
-    return _FP_CACHE
+        brands = [{"brand": _CHROME_BRAND if b.get("brand") == _HEADLESS_TOKEN else b.get("brand"),
+                   "version": b.get("version")}
+                  for b in (fp.get("brands") or [])]
+        _FP_CACHE.update({"ua": ua, "brands": brands})
+        return _FP_CACHE
 
 
 def launch_persistent(headless: bool | None = None, account: str | None = None):

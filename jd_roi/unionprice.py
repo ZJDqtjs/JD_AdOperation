@@ -873,16 +873,17 @@ def _watch_say(msg: str, log=None) -> None:
 
 
 def _work_watchlist(skus: list[str], account: str, log=None) -> None:
-    from . import browser, itemprobe, scrape_day
+    from . import browser, itemprobe, profile_lock
 
     got_lock = False
     pw = ctx = None
     day = ds.today().isoformat()
     try:
-        if not scrape_day.acquire(timeout=3, name="union-watch"):
-            raise RuntimeError("正在执行其它抓取任务，请稍候片刻再试")
-        got_lock = True
         acc_lbl = _account_label(account)
+        _watch_say(f"等待「{acc_lbl}」浏览器空闲…", log)
+        if not profile_lock.acquire(account=account, timeout=30, name="union-watch"):
+            raise RuntimeError(profile_lock.busy_reason(account))
+        got_lock = True
         _watch_say(f"正在用「{acc_lbl}」打开京东联盟推广页面（共 {len(skus)} 个观察池 SKU）…", log)
 
         pw, ctx = browser.launch_with_state(headless=True, account=account)
@@ -1044,7 +1045,7 @@ def _work_watchlist(skus: list[str], account: str, log=None) -> None:
                     pw.stop()
             finally:
                 if got_lock:
-                    scrape_day.release()
+                    profile_lock.release(account)
                 with _WATCH_LOCK:
                     _WATCH_STATE.update({
                         "active": False,

@@ -310,41 +310,39 @@ def _collect(page, account: str, start: str, end: str, *, cancel=None,
 def _fetch_account(account: str, start: str, end: str, profile_lock, *,
                    cancel=None, progress=None, force=False, cid3=None) -> tuple[dict | None, bool]:
     """返回 (缓存或新抓的数据, 是否命中缓存)。失败/取消绝不落盘。"""
+    from . import profile_lock as plock
+
     if not force:
         cached = _read_cache(account, start, end)
         if cached:
             return cached, True
-    if not profile_lock.acquire(timeout=300):
-        raise RuntimeError("浏览器 Profile 被占用（登录/保活/抓取中），行业大盘稍后重试")
     pw = ctx = None
-    try:
-        # 延迟导入：规则层 / 测试环境不需要 playwright 也能 import 本模块
-        from .browser import launch_profile, session_ok
-        if progress:
-            progress("启动浏览器…")
-        pw, ctx = launch_profile(headless=True, account=account)
-        page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
-        page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
-        page.wait_for_timeout(4000)
-        if not session_ok(page):
-            raise RuntimeError("登录态失效：请先到「登录与账号」页扫码，或点「立即续期」")
-        payload = _collect(page, account, start, end, cancel=cancel,
-                           progress=progress, cid3=cid3)
-    finally:
+    with plock.hold_compat(profile_lock, account=account, timeout=300, name="industry",
+                           err_prefix="行业大盘等待浏览器超时"):
         try:
-            if ctx:
-                ctx.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if pw:
-                pw.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            profile_lock.release()
-        except Exception:  # noqa: BLE001
-            pass
+            # 延迟导入：规则层 / 测试环境不需要 playwright 也能 import 本模块
+            from .browser import launch_profile, session_ok
+            if progress:
+                progress("启动浏览器…")
+            pw, ctx = launch_profile(headless=True, account=account)
+            page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
+            page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(4000)
+            if not session_ok(page):
+                raise RuntimeError("登录态失效：请先到「登录与账号」页扫码，或点「立即续期」")
+            payload = _collect(page, account, start, end, cancel=cancel,
+                               progress=progress, cid3=cid3)
+        finally:
+            try:
+                if ctx:
+                    ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if pw:
+                    pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
     if cancel and cancel.is_set():
         raise Cancelled()
     _write_cache(payload)
@@ -353,10 +351,10 @@ def _fetch_account(account: str, start: str, end: str, profile_lock, *,
 
 # ---------------------------------------------------------------- 后台补齐任务
 class IndustryRunner:
-    """串行补齐多个账号/区间；与登录/保活/抓取共用同一把 Profile 锁。"""
+    """串行补齐多个账号/区间；与登录/保活/抓取共用按账号 Profile 锁。"""
 
-    def __init__(self, profile_lock: threading.Lock | None = None):
-        self._profile_lock = profile_lock or threading.Lock()
+    def __init__(self, profile_lock=None):
+        self._profile_lock = profile_lock
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._queue: list[dict] = []
@@ -481,8 +479,8 @@ class IndustryRunner:
 _runner = IndustryRunner()
 
 
-def set_profile_lock(lock: threading.Lock) -> None:
-    """让行业大盘与扫码登录 / 保活 / 花费抓取共用同一把 Profile 锁。"""
+def set_profile_lock(lock) -> None:
+    """注入按账号 Profile 锁管理器（默认使用 profile_lock.MANAGER）。"""
     global _runner
     _runner = IndustryRunner(lock)
 

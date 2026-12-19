@@ -696,9 +696,9 @@ def build_xlsx(rows: list[dict], start: str, end: str, account_label: str = "",
 class ProfitRunner:
     """月度利润的后台任务（与登录 / 花费任务共用同一把 Profile 锁）。"""
 
-    def __init__(self, profile_lock: threading.Lock | None = None):
+    def __init__(self, profile_lock=None):
         self._lock = threading.Lock()
-        self._profile_lock = profile_lock or threading.Lock()
+        self._profile_lock = profile_lock
         self._thread: threading.Thread | None = None
         self._results: dict[str, dict] = {}
         self._state = {"running": False, "jobId": None, "account": None, "range": None,
@@ -1155,7 +1155,7 @@ class ProfitRunner:
         """
         pw = ctx = None
         try:
-            lock = self._profile_lock
+            from . import profile_lock as plock
             parts: dict[str, dict] = {}
             notes: list[str] = []
             per_acc: dict[str, dict] = {}
@@ -1181,75 +1181,71 @@ class ProfitRunner:
                 if sz_rows is None or cps_data is None or jzt_data is None:
                     self._set(message=f"本地缺数据，准备抓取（{acc_label}，"
                                       f"{idx}/{len(accounts)}）…")
-                    if not lock.acquire(timeout=900):
-                        raise RuntimeError("浏览器登录态被占用（登录/抓取/其他任务），请稍后重试")
-                    pw = ctx = None
-                    try:
-                        self._set(message=f"正在启动浏览器（{acc_label}）…")
-                        pw, ctx = launch_persistent(headless=True, account=account)
-                        page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
-                        page.goto(BOARD_PAGE, wait_until="domcontentloaded", timeout=90000)
-                        page.wait_for_timeout(8000)
-                        if not session_ok(page):
-                            if account == first:
-                                raise RuntimeError(
-                                    f"{acc_label}（{account}）登录态失效：请先到「登录」页扫码，"
-                                    f"或点控制台的「立即续期」")
-                            notes.append(
-                                f"{acc_label}（{account}）登录态失效，本次已跳过该账号"
-                                f"（它的成交与花费都不计入）；到「登录」页扫码后重新查询即可补上。")
-                            continue
-
-                        if sz_rows is None:
-                            self._set(message=f"正在取商智成交件数（{acc_label}，"
-                                              f"{start} ~ {end}）…")
-                            sz_rows = fetch_sz_rows(page, start, end)
-                        self._set(message=f"{acc_label} 商智返回 {len(sz_rows)} 行，检查花费缓存…")
-                        # 花费缓存缺失就地补齐：同一个浏览器、同一个账号、同一个区间，
-                        # 抓完写进「花费一览」同一套缓存文件，不用再让用户去别的页面手动补。
-                        for mode, label, have in (("cps", "CPS 花费", cps_data),
-                                                  ("spend", "京准通花费", jzt_data)):
-                            if have is not None:
-                                continue
-                            try:
-                                got = paycomm.fetch_into_cache(
-                                    page, mode, account, start, end,
-                                    on_progress=lambda m, lb=label: self._set(
-                                        message=f"自动补抓{lb}（{account}）：{m}"))
-                            except Exception as exc:  # noqa: BLE001
-                                notes.append(
-                                    f"{account} 的{label}自动补抓失败（{type(exc).__name__}: {exc}），"
-                                    f"本次该列按 0 计；可稍后到「{label}」页重试。")
-                                continue
-                            if got and got.get("source") == "activity_orders":
-                                filled_cps = True
-                                notes.append(
-                                    f"{account} 的 CPS 花费已用团长活动订单明细按完成日补齐"
-                                    f"（{got.get('days')} 天，{float(got.get('total') or 0):,.2f} 元），"
-                                    f"与数据看板付款佣金同口径，并已写入按天缓存；"
-                                    f"以后任意子区间可直接复用，不用再抓 CPS。")
-                            elif got:
-                                notes.append(
-                                    f"{account} 的{label}本地没有 {start} ~ {end} 的缓存，"
-                                    f"已在本次查询中自动抓取（{len(got.get('rows') or [])} 个 SKU）"
-                                    f"并写入缓存。")
-                            else:
-                                notes.append(
-                                    f"{account} 的{label}自动补抓没有拿到数据"
-                                    f"（接口连接异常或超时），本次该列按 0 计且没有写缓存；"
-                                    f"稍后重新查询会自动再抓一次。")
-                        cps_data = paycomm.read_cached("cps", account, start, end)
-                        jzt_data = paycomm.read_cached("spend", account, start, end)
-                    finally:
-                        for closer in (lambda: ctx and ctx.close(), lambda: pw and pw.stop()):
-                            try:
-                                closer()
-                            except Exception:  # noqa: BLE001
-                                pass
+                    with plock.hold_compat(self._profile_lock, account=account,
+                                           timeout=900, name="profit"):
+                        pw = ctx = None
                         try:
-                            lock.release()
-                        except Exception:  # noqa: BLE001
-                            pass
+                            self._set(message=f"正在启动浏览器（{acc_label}）…")
+                            pw, ctx = launch_persistent(headless=True, account=account)
+                            page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
+                            page.goto(BOARD_PAGE, wait_until="domcontentloaded", timeout=90000)
+                            page.wait_for_timeout(8000)
+                            if not session_ok(page):
+                                if account == first:
+                                    raise RuntimeError(
+                                        f"{acc_label}（{account}）登录态失效：请先到「登录」页扫码，"
+                                        f"或点控制台的「立即续期」")
+                                notes.append(
+                                    f"{acc_label}（{account}）登录态失效，本次已跳过该账号"
+                                    f"（它的成交与花费都不计入）；到「登录」页扫码后重新查询即可补上。")
+                                continue
+
+                            if sz_rows is None:
+                                self._set(message=f"正在取商智成交件数（{acc_label}，"
+                                                  f"{start} ~ {end}）…")
+                                sz_rows = fetch_sz_rows(page, start, end)
+                            self._set(message=f"{acc_label} 商智返回 {len(sz_rows)} 行，检查花费缓存…")
+                            # 花费缓存缺失就地补齐：同一个浏览器、同一个账号、同一个区间，
+                            # 抓完写进「花费一览」同一套缓存文件，不用再让用户去别的页面手动补。
+                            for mode, label, have in (("cps", "CPS 花费", cps_data),
+                                                      ("spend", "京准通花费", jzt_data)):
+                                if have is not None:
+                                    continue
+                                try:
+                                    got = paycomm.fetch_into_cache(
+                                        page, mode, account, start, end,
+                                        on_progress=lambda m, lb=label: self._set(
+                                            message=f"自动补抓{lb}（{account}）：{m}"))
+                                except Exception as exc:  # noqa: BLE001
+                                    notes.append(
+                                        f"{account} 的{label}自动补抓失败（{type(exc).__name__}: {exc}），"
+                                        f"本次该列按 0 计；可稍后到「{label}」页重试。")
+                                    continue
+                                if got and got.get("source") == "activity_orders":
+                                    filled_cps = True
+                                    notes.append(
+                                        f"{account} 的 CPS 花费已用团长活动订单明细按完成日补齐"
+                                        f"（{got.get('days')} 天，{float(got.get('total') or 0):,.2f} 元），"
+                                        f"与数据看板付款佣金同口径，并已写入按天缓存；"
+                                        f"以后任意子区间可直接复用，不用再抓 CPS。")
+                                elif got:
+                                    notes.append(
+                                        f"{account} 的{label}本地没有 {start} ~ {end} 的缓存，"
+                                        f"已在本次查询中自动抓取（{len(got.get('rows') or [])} 个 SKU）"
+                                        f"并写入缓存。")
+                                else:
+                                    notes.append(
+                                        f"{account} 的{label}自动补抓没有拿到数据"
+                                        f"（接口连接异常或超时），本次该列按 0 计且没有写缓存；"
+                                        f"稍后重新查询会自动再抓一次。")
+                            cps_data = paycomm.read_cached("cps", account, start, end)
+                            jzt_data = paycomm.read_cached("spend", account, start, end)
+                        finally:
+                            for closer in (lambda: ctx and ctx.close(), lambda: pw and pw.stop()):
+                                try:
+                                    closer()
+                                except Exception:  # noqa: BLE001
+                                    pass
                 else:
                     local_only.append(acc_label)
 

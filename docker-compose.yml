@@ -27,6 +27,8 @@ services:
       JD_MAX_BACKFILL_DAYS: "${JD_MAX_BACKFILL_DAYS:-120}"
       JD_RUN_ON_START: "${JD_RUN_ON_START:-1}"
       JD_ENABLE_SCHEDULER: "${JD_ENABLE_SCHEDULER:-1}"
+      # 多账号并发浏览器上限（按账号 Profile 锁允许不同账号并发，此项防内存/风控过载）
+      JD_MAX_BROWSERS: "${JD_MAX_BROWSERS:-3}"
       JD_SCOPE: "${JD_SCOPE:-}"
       # 供货方 SKU 成本接口（算「每个 SKU 自己的保本线」）。token 只写 .env，别提交
       JD_COSTS_URL: "${JD_COSTS_URL:-}"
