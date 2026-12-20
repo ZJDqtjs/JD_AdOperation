@@ -517,6 +517,10 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
         wl_set = {str(s) for s in ((unionprice.load_watchlist() or {}).get("skus") or [])}
     except Exception:  # noqa: BLE001
         wl_set = set()
+    try:
+        union_today = (unionprice.load_day(today_iso) or {}).get("rows") or {}
+    except Exception:  # noqa: BLE001
+        union_today = {}
 
     tail_n = min(35, len(days))
     chart_days = days[-tail_n:] if tail_n else []
@@ -756,12 +760,31 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
         )
         conf = "高" if is_high else "中"
 
-        # 若官方已公布本场秒杀/预告价，记录官方价；同时保留历史周期估算秒杀价方便对比
+        # 汇总真实到手价（合并联盟券后价 + 商品页实测价 + 秒杀标价）：有券绝不隐藏真正到手价！
+        un = union_today.get(sid) or {}
+        un_p_raw = _f(un.get("finalPrice"))
+        un_price = round(un_p_raw, 2) if un_p_raw > 0 else None
+        pr_p_val = round(float(pr_price), 2) if (pr_price is not None and float(pr_price) > 0) else None
+        sk_final_raw = _f(pr_sk.get("finalPrice")) if pr_sk_on else 0.0
+        sk_final = round(sk_final_raw, 2) if sk_final_raw > 0 else None
+
+        cur_cands = [p for p in (un_price, pr_p_val, sk_final) if p is not None and p > 0]
+        cur_real_price = min(cur_cands) if cur_cands else None
+        cur_coupon = str(un.get("couponLabel") or pr.get("couponLabel") or "")
+
         off_p = _f(pr_sk.get("price")) if (pr_sk_on or pr_sk_upcoming) else 0.0
         official_price = round(off_p, 2) if off_p > 0 else None
-        ref_sk_price = official_price if official_price is not None else avg_dip
-        drop_yuan = round(cycle_base - ref_sk_price, 2)
-        drop_pct = round((ref_sk_price - cycle_base) / cycle_base * 100.0, 1) if cycle_base > 0 else 0.0
+
+        if status == "active":
+            act_cands = [p for p in (cur_real_price, official_price) if p is not None and p > 0]
+            real_sk_price = min(act_cands) if act_cands else avg_dip
+        elif status in ("preview", "preview_today"):
+            real_sk_price = official_price if official_price is not None else avg_dip
+        else:
+            real_sk_price = avg_dip
+
+        drop_yuan = round(cycle_base - real_sk_price, 2)
+        drop_pct = round((real_sk_price - cycle_base) / cycle_base * 100.0, 1) if cycle_base > 0 else 0.0
 
         out_rows.append({
             "skuId": sid,
@@ -773,11 +796,13 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             "latestDay": ld,
             "todayPrice": today_price,
             "todayQty": today_qty,
-            "probePrice": round(float(pr_price), 2) if pr_price is not None else None,
+            "probePrice": cur_real_price if cur_real_price is not None else pr_p_val,
+            "curRealPrice": cur_real_price,
             "probeSeckill": pr_sk if (pr_sk_on or pr_sk_upcoming) else None,
-            "probeCoupon": pr.get("couponLabel") or "",
-            "probeAt": pr_at,
+            "probeCoupon": cur_coupon,
+            "probeAt": pr_at or (un.get("at") or ""),
             "officialPrice": official_price,
+            "realSeckillPrice": real_sk_price,
             "previewStartStr": preview_start_str,
             "missedToday": missed_today,
             "period": best_p,
