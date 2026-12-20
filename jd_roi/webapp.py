@@ -1118,6 +1118,113 @@ td.hot{font-weight:700;color:var(--ink)}
 @media(max-width:760px){.grid.g5,.grid.g6{grid-template-columns:repeat(2,minmax(0,1fr))}}
 """
 
+# ---------------------------------------------------------------- 毛保诊断表
+# 独立页 /maobao 与利润页弹窗共用：筛选条 + 可排序表头
+MAOBAO_CSS = """
+.mb-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0 8px}
+.mb-tabs{display:inline-flex;gap:4px;padding:4px;background:var(--soft);border:1px solid var(--hair);
+  border-radius:9999px}
+.mb-tabs button{background:none;border:1px solid transparent;padding:5px 14px;border-radius:9999px;
+  cursor:pointer;font-size:12.5px;color:var(--muted);font-family:inherit}
+.mb-tabs button:hover{color:var(--ink)}
+.mb-tabs button.active{background:var(--canvas);color:var(--ink);font-weight:600;border-color:var(--hair)}
+.mb-search{flex:1;min-width:220px;max-width:440px;padding:7px 11px;border-radius:8px;
+  border:1px solid var(--hair);font-size:12.5px;background:var(--canvas);color:var(--ink)}
+.mb-search:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(204,120,92,.15)}
+.mb-count{font-size:12px;color:var(--muted)}
+#mbTable th[data-k]{cursor:pointer;user-select:none;white-space:nowrap}
+#mbTable th[data-k]:hover{color:var(--ink)}
+#mbTable th .mb-arrow{display:inline-block;margin-left:4px;font-size:10px;color:var(--muted2)}
+#mbTable th.asc .mb-arrow::after{content:"▲";color:var(--primary)}
+#mbTable th.desc .mb-arrow::after{content:"▼";color:var(--primary)}
+"""
+
+MAOBAO_JS = r"""
+window.MBWIRE = function(root){
+  root = root || document;
+  var table = root.querySelector('#mbTable');
+  if(!table) return;
+  var tbody = table.tBodies[0];
+  if(!tbody) return;
+  var all = Array.prototype.slice.call(tbody.rows).filter(function(r){
+    return r.hasAttribute('data-kind');
+  });
+  if(!all.length) return;
+  var state = {tab:'all', q:'', key:'', dir:-1};
+  var tabs = root.querySelectorAll('.mb-tabs button');
+  var search = root.querySelector('#mbSearch');
+  var count = root.querySelector('#mbCount');
+  var ths = table.querySelectorAll('th[data-k]');
+  function hay(r){
+    return ((r.getAttribute('data-sku')||'') + ' ' + (r.getAttribute('data-name')||'')).toLowerCase();
+  }
+  function match(r){
+    if(state.tab === 'bill'){
+      if(r.getAttribute('data-bill') !== '1') return false;
+    } else if(state.tab !== 'all'){
+      if(r.getAttribute('data-kind') !== state.tab) return false;
+    }
+    var q = state.q.trim().toLowerCase();
+    if(!q) return true;
+    var groups = q.split(/[；;|]+/).map(function(g){ return g.trim(); }).filter(Boolean);
+    if(!groups.length) return true;
+    var h = hay(r);
+    return groups.some(function(g){
+      return g.split(/\s+/).every(function(t){ return h.indexOf(t) >= 0; });
+    });
+  }
+  function apply(){
+    var n = 0;
+    all.forEach(function(r){
+      var ok = match(r);
+      r.style.display = ok ? '' : 'none';
+      if(ok) n++;
+    });
+    if(count) count.textContent = '显示 ' + n + ' / ' + all.length + ' 个 SKU';
+  }
+  function val(r, k){
+    var td = r.querySelector('td[data-k="'+k+'"]');
+    return td ? (td.getAttribute('data-v') || '') : '';
+  }
+  function sort(key){
+    if(state.key === key){ state.dir = -state.dir; }
+    else { state.key = key; state.dir = (key==='temp'||key==='skuId'||key==='itemName') ? 1 : -1; }
+    var dir = state.dir;
+    all.sort(function(a,b){
+      var va = val(a,key), vb = val(b,key);
+      if(va === '' && vb !== '') return 1;
+      if(vb === '' && va !== '') return -1;
+      if(va === '' && vb === '') return 0;
+      var na = Number(va), nb = Number(vb);
+      var c = (!isNaN(na) && !isNaN(nb)) ? (na - nb)
+        : String(va).localeCompare(String(vb), 'zh-CN');
+      return c * dir;
+    });
+    all.forEach(function(r){ tbody.appendChild(r); });
+    ths.forEach(function(th){
+      th.classList.remove('asc','desc');
+      if(th.getAttribute('data-k') === key) th.classList.add(dir > 0 ? 'asc' : 'desc');
+    });
+    apply();
+  }
+  tabs.forEach(function(b){
+    b.addEventListener('click', function(){
+      state.tab = b.getAttribute('data-bill') === '1' ? 'bill'
+        : (b.getAttribute('data-kind') || 'all');
+      tabs.forEach(function(x){ x.classList.toggle('active', x === b); });
+      apply();
+    });
+  });
+  if(search){
+    search.addEventListener('input', function(){ state.q = search.value || ''; apply(); });
+  }
+  ths.forEach(function(th){
+    th.addEventListener('click', function(){ sort(th.getAttribute('data-k')); });
+  });
+  apply();
+};
+"""
+
 # ---------------------------------------------------------------- 快捷区间
 # 花费一览（CPS / 京准通）与月度利润共用的时间快捷按钮：昨天 / 本月 / 上月 / 上上月。
 # 不放「今天」：花费当天不结算、商智成交只到昨天，这个区间查不出东西。
@@ -3060,27 +3167,59 @@ function mbTable(groups){
   var rows=[];
   (groups||[]).forEach(function(g){ (g.items||[]).forEach(function(it){ rows.push(it); }); });
   if(!rows.length) return '<div class="hint" style="padding:12px 0">没有可用于测算的 SKU。</div>';
-  var h='<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
-    + '<th class="l noSort">温层</th><th class="l noSort">SKU</th><th class="l noSort">商品名称</th>'
-    + '<th class="n noSort">商智件数</th><th class="n noSort">预估结算件数</th>'
-    + '<th class="n noSort">商智成交额</th><th class="n noSort">收入系数</th>'
-    + '<th class="n noSort">预估毛保收入</th><th class="n noSort">结算单价</th>'
-    + '<th class="n noSort">采购额</th><th class="n noSort">京东毛利</th><th class="n noSort">毛利率</th>'
-    + '<th class="n noSort">单SKU缺口</th></tr></thead><tbody>';
+  var tl={frozen:'冷冻',normal:'常温'}, seen={}, order=[], hasBill=false;
   rows.forEach(function(it){
-    h += '<tr><td class="l">'+(it.temp==='frozen'?'冷冻':'常温')+'</td>'
-      + '<td class="l"><b>'+esc(it.skuId)+'</b></td>'
-      + '<td class="l nm" title="'+esc(it.itemName)+'">'+esc(it.itemName||'—')+'</td>'
-      + '<td class="n">'+fmt(it.qty,'int')+'</td>'
-      + '<td class="n">'+fmt(it.qtyEst,'int')+'</td>'
-      + '<td class="n">¥'+fmt(it.sale,'money')+'</td>'
-      + '<td class="n">'+fmt(it.factor)+'</td>'
-      + '<td class="n">¥'+fmt(it.revenue,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.unitCost,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.cost,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.profit,'money')+'</td>'
-      + '<td class="n">'+mbPct(it.margin)+'</td>'
-      + '<td class="n">'+fmt(it.shortfall,'money')+'</td></tr>';
+    var k=it.tempKind||it.temp||'normal';
+    if(k!=='frozen'&&k!=='normal') k='normal';
+    if(!seen[k]){ seen[k]=1; order.push(k); }
+    if(it.temp==='bill') hasBill=true;
+  });
+  var tabs='<button type="button" class="active" data-kind="all">全部</button>'
+    + order.map(function(k){
+        return '<button type="button" data-kind="'+esc(k)+'">'+esc(tl[k]||k)+'</button>';
+      }).join('')
+    + (hasBill ? '<button type="button" data-bill="1">返利单</button>' : '');
+  var h='<div class="mb-tools"><div class="mb-tabs" id="mbTabs">'+tabs+'</div>'
+    + '<input class="mb-search" id="mbSearch" type="search" '
+    + 'placeholder="搜索 SKU / 商品名（；任一命中，空格同时命中）" aria-label="搜索 SKU 或商品名">'
+    + '<span class="mb-count" id="mbCount">共 '+rows.length+' 个 SKU</span></div>'
+    + '<div class="tblwrap long" style="margin-top:10px"><table id="mbTable"><thead><tr>'
+    + '<th class="l" data-k="temp">温层<span class="mb-arrow"></span></th>'
+    + '<th class="l" data-k="skuId">SKU<span class="mb-arrow"></span></th>'
+    + '<th class="l" data-k="itemName">商品名称<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="qty">商智件数<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="qtyEst">预估结算件数<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="sale">商智成交额<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="factor">收入系数<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="revenue">预估毛保收入<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="unitCost">结算单价<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="cost">采购额<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="profit">京东毛利<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="margin">毛利率<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="shortfall">单SKU缺口<span class="mb-arrow"></span></th>'
+    + '</tr></thead><tbody>';
+  function dv(x){ return (x===null||x===undefined)?'':String(x); }
+  rows.forEach(function(it){
+    var k=it.tempKind||it.temp||'normal';
+    if(k!=='frozen'&&k!=='normal') k='normal';
+    var klab=tl[k]||'常温', isBill=(it.temp==='bill');
+    var nm=it.itemName||'', en=it.erpName||'', sn=(nm+' '+en).trim();
+    var tt=en ? (nm+'（ERP：'+en+'）') : nm;
+    var kh=esc(klab)+(isBill?' <span style="font-size:11px;color:var(--muted)">返利单</span>':'');
+    h += '<tr data-kind="'+esc(k)+'" data-bill="'+(isBill?1:0)+'" data-sku="'+esc(it.skuId)+'" data-name="'+esc(sn)+'">'
+      + '<td class="l" data-k="temp" data-v="'+esc(klab)+'">'+kh+'</td>'
+      + '<td class="l" data-k="skuId" data-v="'+esc(it.skuId)+'"><b>'+esc(it.skuId)+'</b></td>'
+      + '<td class="l nm" data-k="itemName" data-v="'+esc(nm)+'" title="'+esc(tt)+'">'+esc(nm||'—')+'</td>'
+      + '<td class="n" data-k="qty" data-v="'+dv(it.qty)+'">'+fmt(it.qty,'int')+'</td>'
+      + '<td class="n" data-k="qtyEst" data-v="'+dv(it.qtyEst)+'">'+fmt(it.qtyEst,'int')+'</td>'
+      + '<td class="n" data-k="sale" data-v="'+dv(it.sale)+'">¥'+fmt(it.sale,'money')+'</td>'
+      + '<td class="n" data-k="factor" data-v="'+dv(it.factor)+'">'+fmt(it.factor)+'</td>'
+      + '<td class="n" data-k="revenue" data-v="'+dv(it.revenue)+'">¥'+fmt(it.revenue,'money')+'</td>'
+      + '<td class="n" data-k="unitCost" data-v="'+dv(it.unitCost)+'">¥'+fmt(it.unitCost,'money')+'</td>'
+      + '<td class="n" data-k="cost" data-v="'+dv(it.cost)+'">¥'+fmt(it.cost,'money')+'</td>'
+      + '<td class="n" data-k="profit" data-v="'+dv(it.profit)+'">¥'+fmt(it.profit,'money')+'</td>'
+      + '<td class="n" data-k="margin" data-v="'+dv(it.margin)+'">'+mbPct(it.margin)+'</td>'
+      + '<td class="n" data-k="shortfall" data-v="'+dv(it.shortfall)+'">'+fmt(it.shortfall,'money')+'</td></tr>';
   });
   return h+'</tbody></table></div>';
 }
@@ -3144,6 +3283,7 @@ function maobao(){
         + (hasRules ? '<span>预估补差合计 <b>¥'+fmt(estimate,'money')+'</b></span>' : '')
         + '</div>'
         + mbTable(groups);
+      if(window.MBWIRE) MBWIRE($('mbBody'));
       msg(hasRules ? '毛保诊断：预估补差 ¥'+fmt(estimate,'money') : '毛保诊断：该账号未配置毛保线');
     })
     .catch(function(err){ $('mbBody').innerHTML='<div class="warn">'+esc(String(err))+'</div>'; });
@@ -3201,7 +3341,7 @@ def profit_page(request: Request):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>月度利润分析 · 京东广告运营</title>
 <style>{DASH_CSS}</style><style>{report2.UI_CSS}</style><style>{PAYCOMM_CSS}</style>
-<style>{QUICK_RANGE_CSS}</style>
+<style>{QUICK_RANGE_CSS}</style><style>{MAOBAO_CSS}</style>
 </head><body>
 {report2.navtop("/profit")}
 <header class="top"><div class="wrap pagehead">
@@ -3299,6 +3439,7 @@ def profit_page(request: Request):
 <script>window.QRANGE_TODAY = "{today_iso}";</script>
 <script>{QUICK_RANGE_JS}</script>
 <script>window.PC_INIT = {json.dumps(init, ensure_ascii=False)};</script>
+<script>{MAOBAO_JS}</script>
 <script>{PROFIT_JS}</script>
 </body></html>""")
 
@@ -3315,6 +3456,11 @@ def _mb_num(v, kind: str = "money") -> str:
     if kind == "pct":
         return f"{n * 100:.2f}%"
     return f"{n:,.2f}"
+
+
+def _mb_dv(v) -> str:
+    """排序用的原始值（None/空 → 空串，前端把空值排最后）。"""
+    return "" if v is None else str(v)
 
 
 def _mb_group_card(g: dict) -> str:
@@ -3410,32 +3556,79 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         warn = (f'<div class="warn">{len(skipped)} 个 SKU 缺平均前台价或扣点前供货价，未计入测算：'
                 f'{names}{" 等" if len(skipped) > 5 else ""}。可先到「月度利润」点「只更新 ERP 成本」再试。</div>')
 
+    kind_labels = {"frozen": "冷冻", "normal": "常温"}
     rows = []
+    seen_kinds: list[str] = []
+    has_bill = False
     for g in groups:
         for it in (g.get("items") or []):
+            temp = str(it.get("temp") or "normal")
+            kind = str(it.get("tempKind") or "")
+            if kind not in kind_labels:
+                kind = maobao.temp_of(it.get("skuId"), it.get("itemName") or "")
+            if kind not in seen_kinds:
+                seen_kinds.append(kind)
+            is_bill = temp == "bill"
+            if is_bill:
+                has_bill = True
+            kind_label = kind_labels.get(kind, kind)
+            kind_html = _e(kind_label)
+            if is_bill:
+                kind_html += ' <span style="font-size:11px;color:var(--muted)">返利单</span>'
+            nm = str(it.get("itemName") or "")
+            en = str(it.get("erpName") or "")
+            search_name = f"{nm} {en}".strip()
+            title = f"{nm}（ERP：{en}）" if en else nm
             rows.append(
-                '<tr>'
-                f'<td class="l">{"冷冻" if it.get("temp") == "frozen" else ("返利单" if it.get("temp") == "bill" else "常温")}</td>'
-                f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
-                f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
-                f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
-                f'<td class="n">{_mb_num(it.get("qtyEst"), "int")}</td>'
-                f'<td class="n">¥{_mb_num(it.get("sale"))}</td>'
-                f'<td class="n">{_mb_num(it.get("factor"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("unitCost"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("profit"))}</td>'
-                f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
-                f'<td class="n">{_mb_num(it.get("shortfall"))}</td>'
+                f'<tr data-kind="{_e(kind)}" data-bill="{1 if is_bill else 0}" '
+                f'data-sku="{_e(it.get("skuId"))}" data-name="{_e(search_name)}">'
+                f'<td class="l" data-k="temp" data-v="{_e(kind_label)}">{kind_html}</td>'
+                f'<td class="l" data-k="skuId" data-v="{_e(it.get("skuId"))}"><b>{_e(it.get("skuId"))}</b></td>'
+                f'<td class="l nm" data-k="itemName" data-v="{_e(nm)}" '
+                f'title="{_e(title)}">{_e(nm or "—")}</td>'
+                f'<td class="n" data-k="qty" data-v="{_mb_dv(it.get("qty"))}">{_mb_num(it.get("qty"), "int")}</td>'
+                f'<td class="n" data-k="qtyEst" data-v="{_mb_dv(it.get("qtyEst"))}">{_mb_num(it.get("qtyEst"), "int")}</td>'
+                f'<td class="n" data-k="sale" data-v="{_mb_dv(it.get("sale"))}">¥{_mb_num(it.get("sale"))}</td>'
+                f'<td class="n" data-k="factor" data-v="{_mb_dv(it.get("factor"))}">{_mb_num(it.get("factor"))}</td>'
+                f'<td class="n" data-k="revenue" data-v="{_mb_dv(it.get("revenue"))}">¥{_mb_num(it.get("revenue"))}</td>'
+                f'<td class="n" data-k="unitCost" data-v="{_mb_dv(it.get("unitCost"))}">¥{_mb_num(it.get("unitCost"))}</td>'
+                f'<td class="n" data-k="cost" data-v="{_mb_dv(it.get("cost"))}">¥{_mb_num(it.get("cost"))}</td>'
+                f'<td class="n" data-k="profit" data-v="{_mb_dv(it.get("profit"))}">¥{_mb_num(it.get("profit"))}</td>'
+                f'<td class="n" data-k="margin" data-v="{_mb_dv(it.get("margin"))}">{_mb_num(it.get("margin"), "pct")}</td>'
+                f'<td class="n" data-k="shortfall" data-v="{_mb_dv(it.get("shortfall"))}">{_mb_num(it.get("shortfall"))}</td>'
                 '</tr>')
-    table = ('<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
-             '<th class="l">温层</th><th class="l">SKU</th><th class="l">商品名称</th>'
-             '<th class="n">商智件数</th><th class="n">预估结算件数</th>'
-             '<th class="n">商智成交额</th><th class="n">收入系数</th>'
-             '<th class="n">预估毛保收入</th><th class="n">结算单价</th>'
-             '<th class="n">采购额</th><th class="n">京东毛利</th><th class="n">毛利率</th>'
-             '<th class="n">单SKU缺口</th></tr></thead><tbody>'
+    tab_order = [k for k in ("normal", "frozen") if k in seen_kinds]
+    tabs = '<button type="button" class="active" data-kind="all">全部</button>' + "".join(
+        f'<button type="button" data-kind="{_e(k)}">{_e(kind_labels[k])}</button>'
+        for k in tab_order)
+    if has_bill:
+        tabs += '<button type="button" data-bill="1">返利单</button>'
+    tools = (
+        '<div class="mb-tools">'
+        f'<div class="mb-tabs" id="mbTabs">{tabs}</div>'
+        '<input class="mb-search" id="mbSearch" type="search" '
+        'placeholder="搜索 SKU / 商品名（；任一命中，空格同时命中）" '
+        'aria-label="搜索 SKU 或商品名">'
+        f'<span class="mb-count" id="mbCount">共 {len(rows)} 个 SKU</span>'
+        '</div>')
+    head = (
+        '<tr>'
+        '<th class="l" data-k="temp">温层<span class="mb-arrow"></span></th>'
+        '<th class="l" data-k="skuId">SKU<span class="mb-arrow"></span></th>'
+        '<th class="l" data-k="itemName">商品名称<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="qty">商智件数<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="qtyEst">预估结算件数<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="sale">商智成交额<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="factor">收入系数<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="revenue">预估毛保收入<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="unitCost">结算单价<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="cost">采购额<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="profit">京东毛利<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="margin">毛利率<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="shortfall">单SKU缺口<span class="mb-arrow"></span></th>'
+        '</tr>')
+    table = (tools + '<div class="tblwrap long" style="margin-top:10px"><table id="mbTable"><thead>'
+             + head + '</thead><tbody>'
              + ("".join(rows) or '<tr><td class="l" colspan="13">没有可用于测算的 SKU</td></tr>')
              + '</tbody></table></div>')
 
@@ -3484,19 +3677,44 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
     )
 
 
+def _maobao_rows(acc: str, start: str, end: str, data: dict, costs: dict,
+                 rules: dict | None, all_rows: list[dict] | None = None) -> list[dict]:
+    """毛保诊断的行集。
+
+    毛保按「入仓范围」算，不是按「谁投了广告」算：本账号利润表只列京准通有投放的
+    SKU，会漏掉自然成交、或由别的账号投放的入仓品（实测雨润禾常温只出 4 个，
+    漏了花糯礼盒/白拇指礼盒/甜玉米粒/玉米段 4 个）。配了毛保线的账号改用
+    「全账号按 SKU 合并后的全部入仓品」；没配毛保线的账号保持原样（只算本账号利润行）。
+    """
+    rows = list(data.get("rows") or [])
+    if not rules:
+        return rows
+    if all_rows is None:
+        all_data = _profit.load_cached("all", start, end)
+        all_rows = (all_data or {}).get("rows") or []
+    skus = (costs or {}).get("skus") or {}
+    by_id: dict[str, dict] = {str(r.get("skuId")): r for r in rows}
+    for r in all_rows or []:
+        sid = str(r.get("skuId"))
+        if ((skus.get(sid) or {}).get("_source") == "warehouse"
+                or sid in maobao.SKU_TEMP):
+            by_id[sid] = r
+    return list(by_id.values())
+
+
 def _maobao_diag(acc: str, start: str, end: str) -> dict | None:
     data = _profit.load_cached(acc, start, end)
     if not data:
         return None
     costs = settings.load_costs(start, end)
     rules = maobao.rules_for(acc, data.get("accountLabel"))
+    rows = _maobao_rows(acc, start, end, data, costs, rules)
     rate = float((rules or {}).get("normal") or 0.10)
     maobao.scan_docs_bills(account_key=acc, rate=rate,
-                           rows=data.get("rows") or [],
+                           rows=rows,
                            costs=(costs or {}).get("skus") or {})
-    maobao.ensure_calibration(acc, data.get("rows") or [], start, end)
-    return maobao.diagnose(data.get("rows") or [], acc,
-                           data.get("accountLabel"), costs, start, end)
+    maobao.ensure_calibration(acc, rows, start, end)
+    return maobao.diagnose(rows, acc, data.get("accountLabel"), costs, start, end)
 
 
 @app.get("/maobao", response_class=HTMLResponse)
@@ -3534,7 +3752,7 @@ def maobao_page(request: Request):
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>毛保诊断 · 京东广告运营</title>
-<style>{DASH_CSS}</style><style>{report2.UI_CSS}</style><style>{PAYCOMM_CSS}</style>
+<style>{DASH_CSS}</style><style>{report2.UI_CSS}</style><style>{PAYCOMM_CSS}</style><style>{MAOBAO_CSS}</style>
 </head><body>
 {report2.navtop("/maobao")}
 <header class="top"><div class="wrap pagehead">
@@ -3569,11 +3787,17 @@ def maobao_page(request: Request):
      成本 = 预估结算件数 × 结算单价（返利单成本 ÷ 结算件数；未校准时用扣点前供货价 supplyGross）。
      京东毛利率 = 毛利 ÷ 收入；补差 = 毛保线 × 收入 − 毛利。</p>
   <p><b>毛保线</b>：雨润禾常温品 10%、冷冻品 18%，按温层分别汇总判定，高毛利 SKU 可抵低毛利 SKU。</p>
+  <p><b>行集口径</b>：配了毛保线的账号按「全账号合并后的全部入仓品」测算（成本表 _source=warehouse），
+     不只看本账号京准通投放的 SKU——自然成交、或别的账号在投的入仓品（如花糯礼盒、白拇指礼盒、甜玉米粒、玉米段）也会计入；
+     未配毛保线的账号仍只列本账号利润行。</p>
   <p><b>为什么预估会偏低</b>：商智成交额多为券前/含补贴价，返利单收入是券后实际销售金额，双11 期间差距可达 15%+；
      返利单只包含特定采销范围，程序按温层全量预估，范围也可能不同。收到返利单后请导入，以实际金额为准。</p>
 </div>
 
-</div></body></html>""")
+</div>
+<script>{MAOBAO_JS}</script>
+<script>MBWIRE(document);</script>
+</body></html>""")
 
 
 @app.get("/api/maobao/diagnose")
@@ -3711,6 +3935,7 @@ def _midmonth_done(payload: dict | None, release: bool = False) -> None:
             return
         start, end = payload.get("start") or "", payload.get("end") or ""
         costs = settings.load_costs(start, end)
+        all_rows = ((payload.get("byAccount") or {}).get("all") or {}).get("rows") or []
         diag: dict[str, dict] = {}
         for acc in payload.get("accounts") or []:
             block = (payload.get("byAccount") or {}).get(acc) or {}
@@ -3718,7 +3943,7 @@ def _midmonth_done(payload: dict | None, release: bool = False) -> None:
             rules = maobao.rules_for(acc, label)
             if not rules:
                 continue
-            rows = block.get("rows") or []
+            rows = _maobao_rows(acc, start, end, block, costs, rules, all_rows=all_rows)
             try:
                 maobao.scan_docs_bills(account_key=acc, rate=float(rules.get("normal") or 0.10),
                                        rows=rows, costs=(costs or {}).get("skus") or {})

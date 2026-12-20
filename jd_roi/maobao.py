@@ -419,11 +419,14 @@ def diagnose(rows: list[dict], account_key: str | None = None,
         except (TypeError, ValueError):
             unit_cost = gross
 
+        temp_kind = temp_of(r.get("skuId"), r.get("itemName") or "")
         item = {"skuId": r.get("skuId"), "itemName": r.get("itemName") or "",
+                "erpName": c.get("_name") or "",
                 "qty": qty, "qtyEst": round(qty * qty_f, 1),
                 "frontPrice": round(front, 2),
                 "supply": round(supply, 2), "supplyGross": round(gross, 2),
                 "unitCost": round(unit_cost, 2), "channel": channel,
+                "tempKind": temp_kind,
                 "factor": round(rev_f, 4), "qtyFactor": round(qty_f, 4)}
         if front <= 0 or gross <= 0:
             item["reason"] = "缺平均前台价" if front <= 0 else "缺扣点前供货价"
@@ -433,7 +436,7 @@ def diagnose(rows: list[dict], account_key: str | None = None,
             temp = "bill"
             raw_thr = rules.get("bill")
         else:
-            temp = temp_of(r.get("skuId"), r.get("itemName") or "")
+            temp = temp_kind
             raw_thr = rules.get(temp)
         sale = qty * front
         revenue = sale * rev_f
