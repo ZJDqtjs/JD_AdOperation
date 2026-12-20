@@ -29,7 +29,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import industry, llm, settings
+from . import industry, llm, plan_review, settings
 
 DATA_DIR = settings.DATA_DIR
 ANALYSIS = DATA_DIR / "analysis2.json"
@@ -106,7 +106,8 @@ def _w(x: dict) -> dict:
 
 
 def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
-                 words_per_kind: int = 8, max_ops: int = 12) -> dict:
+                 words_per_kind: int = 8, max_ops: int = 12,
+                 review: dict | None = None) -> dict:
     """把 analysis2 结构压成「原始指标摘要」。
 
     刻意**不含** `advice.summary` 与计划 `tier`：那是规则层的结论，
@@ -331,6 +332,11 @@ def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
             "before_roi": (op.get("before") or {}).get("roi"),
             "after_roi": (op.get("after") or {}).get("roi"),
         })
+
+    # 每日调计划清单（规则层确定性结论）：AI 必须以此为骨架，不许另起炉灶。
+    # 这里只放「动作 + 证据 + 计划状态」，长表格仍在 analysis2 里，避免提示词爆掉。
+    rv = review if review is not None else plan_review.build(data, account)
+    digest["review"] = plan_review.compact(rv, max_actions=12, max_plans=12)
     return digest
 
 
@@ -424,6 +430,18 @@ SCHEMA = {
         }],
         "conclusion": "先观察/可放大/需改造/建议收缩 之一，并写一句话理由",
     }],
+    "plan_changes": [{
+        "priority": "P0/P1（与输入 review.actions 的优先级一致）",
+        "campaignId": "计划级动作必须来自 plans / review.plan_flags；纯商品动作可留空",
+        "name": "计划名；纯商品动作填所属计划或「跨计划」",
+        "targetType": "计划/商品/关键词",
+        "target": "具体对象：计划名、SKU ID 或词",
+        "action": "与输入 review.actions.action 一致（如 下调预算并收缩/暂停或重构/拉黑商品 / 降权/加否定词（精确匹配）…）",
+        "params": "可执行参数：预算金额或百分比、目标 ROI、出价幅度、否定词、SKU ID",
+        "evidence": "引用 review.actions 或输入里的数字，≤60字",
+        "why": "方法论依据：为什么现在动它、动到什么程度，≤60字",
+        "expected": "预期效果（止损/放量金额用输入数字估算，不要编造）",
+    }],
     "plan_judgements": [{
         "campaignId": "必须来自输入的 plans（最多 8 条，按 w2 花费降序取最关键的）",
         "name": "计划名", "stage": "拉新/收割/收割+放大",
@@ -502,7 +520,17 @@ SYSTEM = """你是资深京东快车（搜索广告）投放操盘手。你的�
   `keyword_actions` 是代码结合本店该词 ROI/转化率/当前出价与行业榜单算好的逐词动作：有 `suggest_bid` 时
   必须写清「词 → 当前出价 → 建议出价 → 依据」，不要只复述行业热词；没有该词本店数据时不要假装有。
   若 `industry.available=false` 或某账号没有行业缓存，就明说本轮没有行业数据，不要编造行业数字。
-- 【只给待审建议】不要发号施令，只给**待人工审阅**的建议。
+- 【每日调计划：以 review 为骨架】输入里的 `review` 是规则层**已经算好**的确定性清单：
+  `review.kpis` 是总览，`review.actions` 是「该不该动、动哪条、动多少」的动作（已按优先级挑好 ≤10 条），
+  `review.plan_flags` 是计划当前状态（花费/ROI/保本/预算利用率）。你必须：
+  * 在 `plan_changes` 里把 `review.actions` 里的 **P0 全部**（通常 ≤7 条）转成可执行动作，P1 挑最重要的 1~3 条，
+    合计 ≤10 条；保留它的数字与参数，可以合并同类、调整措辞，但**不得新增 review 里没有的计划级动作方向**；
+  * 每条都要有具体参数（预算金额/百分比、目标投产比、出价幅度、否定词、SKU ID），不能只写「优化一下」；
+    文字简短（evidence/why 各 ≤60 字），避免整份 JSON 被截断；
+  * 若你认为某条规则判断不对（例如成本口径可疑），把它降级为「继续观察」并说明理由，
+    但 `review.notes` 里的数据异常必须原样提示，不能装作没看见；
+  * `review.actions` 为空时，`plan_changes` 才可以为空。
+- 【只给待审建议】不要发号施令，只给**待人工审阅**的建议（不必输出 confirm 字段）。
 - 【课程硬规则必须落地】方法论里的《1小时吃透快车》规则不是背景知识，必须在下列字段里被引用：
   * `quality_diagnosis`：按「基础质量分 / 相关性 / 创意质量分 / 转化质量分」四项拆，
     每项给 level + 证据 + 动作；没有数据的项写「无法判断」，不要编。
@@ -513,7 +541,7 @@ SYSTEM = """你是资深京东快车（搜索广告）投放操盘手。你的�
 - 【否定词入口硬约束】`keyword_plan` 只能给**关键词计划**（type 含「关键词/快车」）的否定词；
   智能化/全站智能推广**没有否定词入口**，其 waste/low 词只能在 `playbook_audit` 里写成
   「无否定入口 → 改目标投产比/预算/商品黑名单」，绝不能写进 `keyword_plan`。
-- 【控制篇幅，务必输出完整 JSON】diagnosis ≤5 条；quality_diagnosis ≤4 条；bid_plan ≤5 条；
+- 【控制篇幅，务必输出完整 JSON】plan_changes ≤ 10 条（覆盖全部 P0，其余给最关键的 P1）；diagnosis ≤4 条；quality_diagnosis ≤3 条；bid_plan ≤4 条；
   playbook_audit ≤6 条；plan_judgements 最多 8 条（按 w2 花费从高到低，
   只判断最关键的，不要逐个计划都写）；keyword_plan 只对「确有可否定/可提价词」的计划给；
   targeting_advice ≤5 条（按 priority 高到低，优先未启用的）；
@@ -543,6 +571,39 @@ def normalize(advice: dict) -> dict:
     """把模型可能写歪的字段名收敛到约定 schema。"""
     if not isinstance(advice, dict):
         return {"headline": str(advice)}
+    # 每日调计划（新 schema）：容忍模型用别的字段名返回
+    if "plan_changes" not in advice:
+        for alt in ("actions", "daily_actions", "adjustments", "plan_actions_today",
+                    "changes", "today_plan"):
+            if isinstance(advice.get(alt), list):
+                advice["plan_changes"] = advice.pop(alt)
+                break
+    for x in advice.get("plan_changes", []) or []:
+        if not isinstance(x, dict):
+            continue
+        if not x.get("why"):
+            for alt in ("reason", "rationale", "basis", "method"):
+                if x.get(alt):
+                    x["why"] = x[alt]
+                    break
+        if not x.get("params"):
+            for alt in ("param", "parameters", "suggest", "how"):
+                v = x.get(alt)
+                if isinstance(v, str) and v:
+                    x["params"] = v
+                elif isinstance(v, dict):
+                    x["params"] = v
+                if x.get("params"):
+                    break
+        if not x.get("action"):
+            for alt in ("change", "op", "do", "operation"):
+                if x.get(alt):
+                    x["action"] = x[alt]
+                    break
+        if not x.get("targetType"):
+            x["targetType"] = "商品" if x.get("skuId") else "计划"
+        if not x.get("priority"):
+            x["priority"] = "P1"
     # 计划判断
     if "plan_judgements" not in advice:
         for alt in ("plan_actions", "plans", "planActions", "judgements"):
@@ -692,6 +753,7 @@ def _num(v):
 def validate(advice: dict, digest: dict) -> dict:
     """防幻觉校验：ID 存在性 + 词来源 + 关键数值区间。"""
     plan_ids = {str(p["campaignId"]) for p in digest["plans"]}
+    plan_names = {str(p.get("name") or "") for p in digest["plans"]}
     name_to_words = digest["words"]
     issues, warnings = [], []
 
@@ -701,6 +763,43 @@ def validate(advice: dict, digest: dict) -> dict:
         cid = str(pj.get("campaignId", ""))
         if cid and cid not in plan_ids:
             issues.append(f"plan_judgements 引用了不存在的 campaignId={cid}（{pj.get('name')}）")
+
+    # 每日调计划：只允许 review 里出现过的动作方向；计划级动作必须指向真实计划
+    allow_actions = {
+        "暂停计划", "下调预算", "上调预算", "调高目标投产比", "调低目标投产比",
+        "降低出价", "提高出价", "加否定词", "拉黑商品", "改计划结构",
+        "先核对成本", "继续观察", "暂停或重构", "下调预算并收缩", "提价 / 放宽投放",
+        "提高出价 / 扩词", "拉黑商品 / 降权", "拉黑商品 / 停投", "给高 ROI 商品加量",
+        "先核对成本口径，再决定是否停投", "先核对成本口径，再决定止损幅度",
+        "先核对该 SKU 的成本/规格", "无否定入口：调目标/拉黑商品",
+        "调低目标投产比（放宽投放）", "加否定词（精确匹配）", "降价或否定低效词",
+        "观察并查词", "补齐成本映射",
+    }
+    changes = [x for x in (advice.get("plan_changes") or []) if isinstance(x, dict)]
+    act_verbs = ("暂停", "预算", "投产比", "出价", "否定", "拉黑", "结构", "核对", "观察",
+                 "放宽", "降价", "加量", "补齐", "提价", "收缩")
+    for x in changes:
+        cid = str(x.get("campaignId") or "")
+        if cid and cid not in plan_ids and cid not in plan_names:
+            issues.append(f"plan_changes 引用了不存在的 campaignId={cid}（{x.get('name')}）")
+        act = str(x.get("action") or "")
+        if act and act not in allow_actions and not any(k in act for k in act_verbs):
+            warnings.append(f"plan_changes 动作「{act}」不在约定枚举里，请人工确认")
+        if act not in ("继续观察", "先核对成本", "先核对成本口径，再决定是否停投",
+                       "先核对成本口径，再决定止损幅度", "先核对该 SKU 的成本/规格",
+                       "补齐成本映射") and not x.get("params"):
+            warnings.append(f"plan_changes「{x.get('name') or cid}」缺少可执行参数")
+    review = digest.get("review") or {}
+    p0 = [a for a in (review.get("actions") or []) if a.get("priority") == "P0"]
+    if p0 and not changes:
+        warnings.append("review 里有 P0 动作，但模型没有输出 plan_changes（调计划清单缺失）")
+    elif p0:
+        covered = {str(x.get("campaignId") or "") for x in changes}
+        missed = [a for a in p0
+                  if str(a.get("campaignId") or "") not in covered
+                  and str(a.get("target") or "") not in {str(x.get("target") or "") for x in changes}]
+        if missed:
+            warnings.append(f"{len(missed)} 条 P0 动作没有被 plan_changes 覆盖（模型可能漏了最该先做的）")
 
     for kp in advice.get("keyword_plan", []) or []:
         if not isinstance(kp, dict):
@@ -766,6 +865,7 @@ def validate(advice: dict, digest: dict) -> dict:
     if n_ind and not (digest.get("industry") or {}).get("available"):
         warnings.append("本轮没有行业大盘缓存，但模型输出了 industry_advice（可能编造行业数据）")
     return {"ok": not issues, "issues": issues, "warnings": warnings,
+            "n_plan_changes": len(changes),
             "n_plan_judgements": n_pj, "n_keyword_plan": n_kp,
             "n_targeting_advice": n_ta, "n_dayparting_advice": n_dp,
             "n_quality_diagnosis": n_q, "n_bid_plan": n_bid, "n_playbook_audit": n_sop,
@@ -775,13 +875,16 @@ def validate(advice: dict, digest: dict) -> dict:
 
 # ---------------- 主流程 ----------------
 def analyze_data(data: dict, account: str | None = None, *, model: str | None = None,
-                 dry_run: bool = False, on_event=None) -> dict:
+                 dry_run: bool = False, on_event=None,
+                 review: dict | None = None) -> dict:
     """对已在内存里的 analysis2 结构做 AI 解读（网页/夜间任务复用）。
 
+    review: 规则层的每日调计划清单；不传则现算（纯本地）。
     on_event(kind, text)：可选。给了就把模型流式分片（reasoning/content/reset）
     实时回调出去 —— 网页据此展示「思考过程」，不必干等。
     """
-    digest = build_digest(data, account)
+    rv = review if review is not None else plan_review.build(data, account)
+    digest = build_digest(data, account, review=rv)
     methodology, src = load_methodology()
     messages = build_messages(digest, methodology)
 
@@ -800,7 +903,7 @@ def analyze_data(data: dict, account: str | None = None, *, model: str | None = 
            "windows": dmeta.get("windows"),
            "model": model or llm.resolve_config().get("model"),
            "methodology_source": src, "validation": report,
-           "advice": advice, "raw": raw}
+           "advice": advice, "raw": raw, "review": rv}
     return out
 
 
@@ -839,6 +942,10 @@ CHAT_SYSTEM = """你是资深京东快车（搜索广告）投放操盘手，正
   就明说不确定，并说明还需要哪些数据才能判断。绝不编造数字。
 - 【套方法论】判断要讲清「用了哪条快车逻辑、为什么」，不要只贴名词。
 - 【落到这家店】尽量引用摘要里出现过的具体计划名 / 词 / 地域 / 账号，而不是泛泛而谈。
+- 【每日调计划优先看 review】摘要里的 `review` 是规则层算好的每日调计划清单
+  （`kpis` 总览、`actions` 待确认动作、`plan_flags` 计划状态、`notes` 数据异常）。
+  用户问「今天怎么调 / 哪个计划该动 / 预算怎么分」时，先引用 `review.actions` 的具体动作与参数，
+  再补充你的解释；不要绕开规则层自己另发明一套优先级。用户问「为什么」时再展开方法论。
 - 【未启用的功能主动提示】用户问到某个功能（定向人群 DMP、定向地域、时间折扣、设备定向、
   测图测词测人群、竞品定向、智能出价等）时，先看摘要 `targeting` / `targeting_gaps` 里是否在用，
   再给「要不要做、怎么做、先怎么测」的建议。
@@ -944,6 +1051,21 @@ def _to_markdown(out: dict) -> str:
         L += [f"## 核心判断", a["headline"], ""]
     if h:
         L += [f"## 健康度：{h.get('verdict', '—')}（{h.get('score', '—')}/100）", h.get("reason", ""), ""]
+    if a.get("plan_changes"):
+        L += ["## 今日调计划（待确认）", ""]
+        for x in a["plan_changes"]:
+            L.append(f"### [{x.get('priority', '')}] {x.get('action', '')} —— "
+                     f"{x.get('name') or x.get('campaignId') or ''}")
+            if x.get("target") and x.get("target") != x.get("name"):
+                L.append(f"- 对象：{x.get('targetType', '')} {x.get('target')}")
+            if x.get("params"):
+                p = x["params"]
+                L.append(f"- 参数：{p if isinstance(p, str) else json.dumps(p, ensure_ascii=False)}")
+            L.append(f"- 证据：{x.get('evidence', '')}")
+            L.append(f"- 依据：{x.get('why', '')}")
+            if x.get("expected"):
+                L.append(f"- 预期：{x['expected']}")
+            L.append("")
     if a.get("diagnosis"):
         L += ["## 诊断（套方法论）", ""]
         for x in a["diagnosis"]:
@@ -1029,6 +1151,251 @@ def _to_markdown(out: dict) -> str:
           "> 本建议由 AI 套用《京东快车底层逻辑》方法论生成，**仅供参考**；"
           "算数与口径由规则层代码保证，执行前请人工复核。"]
     return "\n".join(L)
+
+
+# ---------------- 每日调计划（轻量 AI 复盘） ----------------
+# 为什么单独一条链路：全量报告 schema 很大（诊断/SOP/质量分/定向/分时/行业…），
+# 模型一次输出几千字，再加调计划很容易被 max_tokens 截断。每天 16:00 只需要
+# 「今天动哪几个计划、动多少、为什么」，所以用一个小 schema、只喂规则层清单，
+# 1~2 分钟就能出稳定结果，和全量报告互不影响。
+DAILY_SCHEMA = {
+    "summary": "今日一句话结论：最关键的 1~2 个矛盾（≤80字）",
+    "plan_changes": [{
+        "priority": "P0/P1",
+        "campaignId": "必须来自输入 actions/plan_flags；纯商品动作可留空",
+        "name": "计划名（或计划名+对象）",
+        "targetType": "计划/商品/关键词",
+        "target": "具体对象：计划名、SKU ID 或词",
+        "action": "与输入 actions.action 保持一致（如 下调预算并收缩/暂停或重构/拉黑商品 / 降权/加否定词（精确匹配）…）",
+        "params": "可执行参数：预算金额或百分比、目标投产比、出价幅度、否定词、SKU ID",
+        "evidence": "引用输入里的数字（花费/ROI/保本/预算利用率/订单），≤60字",
+        "why": "方法论依据：为什么动它、动到什么程度，≤60字",
+        "expected": "预期效果（引用输入数字，不要编造）",
+    }],
+    "hold": [{"name": "先不动的计划/对象", "reason": "为什么先观察（如刚调过不满 3 天）"}],
+    "watch": ["执行后 1~3 天要盯的信号（指标 + 期望值）"],
+    "risks": ["数据口径/执行风险（含输入 notes 里的异常）"],
+}
+DAILY_SYSTEM = """你是资深京东快车投放操盘手。输入是**规则层已经算好**的每日调计划清单：
+  - `kpis`：区间花费/成交/ROI/保本线/P0P1P2 数量/预计止损；
+  - `actions`：该不该动、动哪条、动多少（由规则层按保本 ROI、预算利用率、SKU/词分层算出）；
+  - `plan_flags`：计划当前状态（花费/ROI/保本/预算/利用率/状态）；
+  - `recent_ops`：最近的人工操作（改预算/改价/暂停等），用来判断「刚调过先别动」；
+  - `notes`：数据口径异常（成本存疑、SPU 未拆分等）。
+
+任务：把 `actions` 转成**今天可直接执行、待人工确认**的调计划建议。
+硬性规则：
+1. 【不新增方向】只对输入 `actions` 里的对象给动作，不自己发明新的计划级动作；可合并同计划的多条。
+2. 【保留数字】优先级、预算幅度、目标 ROI、出价幅度、否定词、SKU ID 必须保留输入里的数值，不许改。
+3. 【覆盖 P0】`actions` 里所有 P0 都必须在 `plan_changes` 里出现（通常 ≤12 条）；P1 只挑最重要的 2~3 条，
+   合计 ≤15 条；同一计划已有 P0 暂停/收缩动作时，不再重复列它下面的 SKU 级动作。
+4. 【与近期操作冲突就 hold】若某动作对应的计划在 `recent_ops` 里 1~2 天内刚调过，把它挪到 `hold`
+   并写明「刚调过，先观察满 3 天」，不要重复建议。
+5. 【数据异常必须保留】`notes` 里的成本存疑 / SPU 未拆分等，要写进 `risks`，不能当作没看见。
+6. 【简短】每条 evidence/why 各 ≤60 字，params 用一句话写清具体数值；总输出 ≤2400 字。
+7. 只输出一个 JSON 对象，符合 schema，不要任何额外文字。
+"""
+
+
+def _daily_max_tokens() -> int:
+    try:
+        return max(int(_arg("max_tokens") or 4500), 1500)
+    except ValueError:
+        return 4500
+
+
+def build_daily_messages(ctx: dict) -> list[dict]:
+    schema_hint = json.dumps(DAILY_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+    ctx_json = json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))
+    user = (f"【每日调计划输入（唯一数字来源）】\n{ctx_json}\n\n"
+            f"【输出 schema】\n{schema_hint}\n\n"
+            "请严格按 schema 输出 JSON：把 actions 写成今天可执行的待确认动作，覆盖全部 P0。")
+    return [{"role": "system", "content": DAILY_SYSTEM},
+            {"role": "user", "content": user}]
+
+
+def _norm_daily_params(p):
+    """模型偶尔把 params 写成一句话；统一成可渲染的 dict 或字符串。"""
+    if isinstance(p, dict):
+        return p
+    if isinstance(p, str) and p.strip():
+        return p.strip()
+    return ""
+
+
+def normalize_daily(advice: dict) -> dict:
+    if not isinstance(advice, dict):
+        return {"summary": str(advice), "plan_changes": [], "hold": [], "watch": [], "risks": []}
+    if "plan_changes" not in advice:
+        for alt in ("actions", "changes", "today_plan", "adjustments"):
+            if isinstance(advice.get(alt), list):
+                advice["plan_changes"] = advice.pop(alt)
+                break
+    advice["plan_changes"] = [x for x in (advice.get("plan_changes") or []) if isinstance(x, dict)]
+    for x in advice["plan_changes"]:
+        if not x.get("why"):
+            for alt in ("reason", "rationale", "basis"):
+                if x.get(alt):
+                    x["why"] = x[alt]
+                    break
+        if not x.get("params"):
+            for alt in ("param", "parameters", "suggest", "how"):
+                if x.get(alt):
+                    x["params"] = x[alt]
+                    break
+        x["params"] = _norm_daily_params(x.get("params"))
+        if not x.get("targetType"):
+            x["targetType"] = "商品" if x.get("skuId") else "计划"
+        if not x.get("name"):
+            x["name"] = x.get("planName") or x.get("target") or ""
+        if not x.get("priority"):
+            x["priority"] = "P1"
+    for key in ("hold", "watch", "risks"):
+        v = advice.get(key)
+        if isinstance(v, str):
+            advice[key] = [v]
+        elif not isinstance(v, list):
+            advice[key] = []
+    return advice
+
+
+_DAILY_ACT_VERBS = ("暂停", "预算", "投产比", "出价", "否定", "拉黑", "结构", "核对", "观察",
+                    "放宽", "降价", "加量", "补齐", "提价", "收缩")
+
+
+def validate_daily(advice: dict, ctx: dict) -> dict:
+    """轻量校验：计划存在性 / P0 覆盖 / 参数是否可执行 / 数值是否被篡改。"""
+    actions = ctx.get("actions") or []
+    plan_ids = {str(a.get("campaignId")) for a in actions if a.get("campaignId")}
+    plan_names = {str(a.get("planName") or a.get("target") or "") for a in actions}
+    for p in (ctx.get("plan_flags") or []):
+        plan_ids.add(str(p.get("campaignId")))
+        plan_names.add(str(p.get("name") or ""))
+    issues, warnings = [], []
+    changes = advice.get("plan_changes") or []
+    for x in changes:
+        cid = str(x.get("campaignId") or "")
+        if cid and cid not in plan_ids and cid not in plan_names:
+            issues.append(f"plan_changes 引用了不存在的 campaignId={cid}（{x.get('name')}）")
+        act = str(x.get("action") or "")
+        if act and not any(k in act for k in _DAILY_ACT_VERBS):
+            warnings.append(f"动作「{act}」不在约定枚举里，请人工确认")
+        if not any(k in act for k in ("观察", "核对", "补齐")) and not x.get("params"):
+            warnings.append(f"「{x.get('name') or cid}」缺少可执行参数")
+    p0 = [a for a in actions if a.get("priority") == "P0"]
+    covered = ({str(x.get("campaignId") or "") for x in changes}
+               | {str(x.get("target") or "") for x in changes}
+               | {str(x.get("name") or "") for x in changes})
+    # 模型按规则把「刚调过、先观察」的 P0 挪进 hold 也算已覆盖，不能再报缺失
+    hold_txt = []
+    for h in (advice.get("hold") or []):
+        hold_txt.append(str(h.get("name") or "") if isinstance(h, dict) else str(h))
+
+    def _in_hold(a: dict) -> bool:
+        cid = str(a.get("campaignId") or "")
+        nm = str(a.get("planName") or a.get("target") or "")
+        return any((cid and cid in h) or (nm and nm in h) for h in hold_txt)
+
+    missed = [a for a in p0
+              if str(a.get("campaignId") or "") not in covered
+              and str(a.get("target") or "") not in covered
+              and str(a.get("planName") or "") not in covered
+              and not _in_hold(a)]
+    if missed:
+        warnings.append(f"{len(missed)} 条 P0 动作没有被 plan_changes 覆盖")
+    return {"ok": not issues, "issues": issues, "warnings": warnings,
+            "n_plan_changes": len(changes), "n_p0_in_ctx": len(p0),
+            "n_p0_missed": len(missed)}
+
+
+DAILY_RANGE_KEY = "dailyRange"
+
+
+def tips_path() -> Path:
+    return DATA_DIR / "daily_tips.json"
+
+
+def load_tips(path: Path | None = None) -> dict | None:
+    p = path or tips_path()
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def tips_for_range(tips: dict | None, start: str, end: str) -> dict | None:
+    """只返回与当前所选区间一致的 AI 调计划结果，避免拿旧区间误导。"""
+    if not tips:
+        return None
+    r = tips.get("range") or {}
+    return tips if (r.get("start"), r.get("end")) == (start, end) else None
+
+
+def _tips_to_markdown(out: dict) -> str:
+    a = out.get("advice") or {}
+    v = out.get("validation") or {}
+    L = [f"# 今日 AI 调计划建议", "",
+         f"- 生成：{out.get('generatedAt')}　模型：{out.get('model')}　"
+         f"区间：{(out.get('range') or {}).get('start')} ~ {(out.get('range') or {}).get('end')}",
+         f"- 校验：{'通过' if v.get('ok') else '有问题'}　plan_changes {v.get('n_plan_changes', 0)} 条　"
+         f"告警 {len(v.get('warnings', []))} 条", ""]
+    if a.get("summary"):
+        L += ["## 一句话结论", str(a["summary"]), ""]
+    if a.get("plan_changes"):
+        L += ["## 今日调计划（待人工确认）", ""]
+        for x in a["plan_changes"]:
+            L.append(f"### [{x.get('priority', '')}] {x.get('action', '')} —— "
+                     f"{x.get('name') or x.get('campaignId') or ''}")
+            if x.get("target") and x.get("target") != x.get("name"):
+                L.append(f"- 对象：{x.get('targetType', '')} {x.get('target')}")
+            if x.get("params"):
+                p = x["params"]
+                L.append(f"- 参数：{p if isinstance(p, str) else json.dumps(p, ensure_ascii=False)}")
+            L += [f"- 证据：{x.get('evidence', '')}", f"- 依据：{x.get('why', '')}"]
+            if x.get("expected"):
+                L.append(f"- 预期：{x['expected']}")
+            L.append("")
+    if a.get("hold"):
+        L += ["## 先不动（观察）", ""]
+        for x in a["hold"]:
+            if isinstance(x, dict):
+                L.append(f"- {x.get('name', '')}：{x.get('reason', '')}")
+            else:
+                L.append(f"- {x}")
+        L.append("")
+    if a.get("watch"):
+        L += ["## 观察信号", ""] + [f"- {x}" for x in a["watch"]] + [""]
+    if a.get("risks"):
+        L += ["## 风险提示", ""] + [f"- {x}" for x in a["risks"]] + [""]
+    if v.get("warnings") or v.get("issues"):
+        L += ["## ⚠️ 校验告警", ""] + [f"- {x}" for x in v.get("issues", []) + v.get("warnings", [])]
+    L += ["", "---", "> 规则层算数与口径为准，AI 只负责解释与措辞；执行前请人工复核。"]
+    return "\n".join(L)
+
+
+def save_tips(out: dict, path: Path | None = None) -> tuple[Path, Path]:
+    p = path or tips_path()
+    settings.ensure_dirs()
+    p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    md = p.with_suffix(".md")
+    md.write_text(_tips_to_markdown(out), encoding="utf-8")
+    return p, md
+
+
+def run_daily(tips: dict, data: dict, *, model: str | None = None, on_event=None) -> dict:
+    """轻量 AI 调计划：按规则层清单生成今日可执行动作。纯本地取数，异常由调用方兜底。"""
+    ctx = plan_review.ai_context(tips, data)
+    msgs = build_daily_messages(ctx)
+    advice, raw = llm.chat_json(msgs, model=model, max_tokens=_daily_max_tokens(),
+                                on_event=on_event)
+    advice = normalize_daily(advice)
+    report = validate_daily(advice, ctx)
+    return {"generatedAt": settings.now_str("%Y-%m-%d %H:%M"),
+            "model": model or llm.resolve_config().get("model"),
+            "range": tips.get("range"), "validation": report,
+            "advice": advice, "raw": raw}
 
 
 def main() -> int:

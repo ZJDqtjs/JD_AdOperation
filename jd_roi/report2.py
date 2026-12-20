@@ -2167,6 +2167,32 @@ def _ai_block(ai, d, link: bool = True, default_open: bool = False) -> str:
                     + (f' · 数据日期 {"、".join(hdays)}' if hdays else " · 无分时数据") + '）</summary>'
                     + "".join(dps) + '</details>')
 
+    # 每日调计划：AI 按规则层清单重排后的可执行动作（待人工确认）
+    pcs = []
+    for x in (a.get("plan_changes") or []):
+        if not isinstance(x, dict):
+            continue
+        pr = tpri.get(str(x.get("priority") or ""), "l2")
+        prm = x.get("params")
+        if isinstance(prm, dict):
+            prm = "；".join(f"{k}={v}" for k, v in prm.items() if v not in (None, ""))
+        bits = [f'<div class="t"><span class="aipri {pr}">{_e(str(x.get("priority") or ""))}</span>'
+                f'{_e(str(x.get("action") or ""))} · {_e(str(x.get("name") or x.get("campaignId") or ""))}</div>']
+        if x.get("target") and str(x.get("target")) != str(x.get("name")):
+            bits.append(f'<div class="b"><b>对象：</b>{_e(str(x.get("targetType") or ""))} '
+                        f'{_e(str(x.get("target")))}</div>')
+        if prm:
+            bits.append(f'<div class="b"><b>参数：</b>{_e(str(prm))}</div>')
+        if x.get("evidence"):
+            bits.append(f'<div class="b"><b>证据：</b>{_e(str(x.get("evidence")))}</div>')
+        if x.get("why"):
+            bits.append(f'<div class="b"><b>依据：</b>{_e(str(x.get("why")))}</div>')
+        if x.get("expected"):
+            bits.append(f'<div class="b"><b>预期：</b>{_e(str(x.get("expected")))}</div>')
+        pcs.append('<div class="aip">' + "".join(bits) + '</div>')
+    pc_block = (f'<details class="aidt" open><summary>今日调计划（待人工确认 · {len(pcs)} 条）</summary>'
+                f'{"".join(pcs)}</details>' if pcs else "")
+
     ps = []
     for p in (a.get("plan_judgements") or []):
         acts = "".join(f'<li>{_e(str(t))}</li>' for t in (p.get("actions") or []))
@@ -2249,7 +2275,7 @@ def _ai_block(ai, d, link: bool = True, default_open: bool = False) -> str:
         f'（{len(a.get("account_reads") or [])} 账号 / {len(a.get("sequence") or [])} 步）</summary>'
         f'{_mid_inner}</details>' if _mid_has else "")
 
-    return (f'<div class="aicard">{head}{hd}{hl}{diag}{sop_block}{q_block}{bid_block}'
+    return (f'<div class="aicard">{head}{hd}{hl}{pc_block}{diag}{sop_block}{q_block}{bid_block}'
             f'{mid_block}{dp_block}{tgt_block}{dt}{kw_block}{ind_block}'
             f'<div class="aidisc">AI 套用《京东快车底层逻辑》+《1小时吃透快车》官方课程知识库生成，<b>仅供参考</b>；'
             f'算数与口径由规则层代码保证，执行前请人工复核。'

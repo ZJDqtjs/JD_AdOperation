@@ -98,6 +98,13 @@ KEEPALIVE_JITTER = _env_int("JD_KEEPALIVE_JITTER", 120)           # 每次随机
 AI_ENABLED = _env_bool("JD_AI_ENABLED", True)
 AI_RANGE_DAYS = _env_int("JD_AI_RANGE_DAYS", 7)                   # 自动生成的区间天数
 
+# 每日调计划：白天固定时刻先跑规则层（保本 ROI / 预算利用率 / 0 单 / SKU 结构），
+# 再让 AI 按这份清单写复盘。规则层不依赖模型，模型挂了也有一份可执行清单。
+DAILY_REVIEW_ENABLED = _env_bool("JD_DAILY_REVIEW", True)
+DAILY_REVIEW_HOUR = _env_int("JD_DAILY_REVIEW_HOUR", 16)
+DAILY_REVIEW_MINUTE = _env_int("JD_DAILY_REVIEW_MINUTE", 0)
+DAILY_REVIEW_AI = _env_bool("JD_DAILY_REVIEW_AI", True)
+
 # ---------------- 京准通「行业大盘」 ----------------
 # 1=启用报表里的行业大盘页签；缺缓存时自动起后台任务补齐（与登录/保活共用 Profile 锁）。
 # dev 里把 JD_INDUSTRY_AUTO_FETCH=0，避免冷冻的登录态副本打出真实请求。

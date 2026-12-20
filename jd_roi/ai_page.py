@@ -126,6 +126,30 @@ AI_PAGE_CSS = report2.CSS + report2.UI_CSS + report2.AI_CSS + """
   background:var(--canvas);color:var(--primary);border-radius:9999px;padding:5px 14px;font-size:12px;
   cursor:pointer;font-family:inherit;font-weight:500;box-shadow:var(--shadow-soft)}
 .jumpbtn:hover{background:var(--primary);color:var(--on-primary)}
+/* 每日调计划：规则层确定性清单（黄底=待确认，不是已执行） */
+.rvwrap{margin:0 0 16px;border:1px solid var(--hair);border-radius:var(--r-lg);
+  background:var(--surface-card);padding:14px 16px}
+.rvhead{display:flex;align-items:center;gap:9px;font-size:13.5px;font-weight:600;color:var(--ink)}
+.rvhead .tag{margin-left:auto;font-size:11px;font-weight:400;color:var(--muted2)}
+.rvkpi{font-size:12.3px;color:var(--body);line-height:1.8;margin-top:7px}
+.rvkpi b{color:var(--ink)}
+.rvwarn{margin-top:8px;font-size:11.8px;color:var(--amberink);background:var(--amberbg);
+  border:1px solid var(--amber);border-radius:var(--r-sm);padding:7px 11px;line-height:1.7}
+.rvitem{border:1px solid var(--hair);border-radius:var(--r-sm);padding:10px 12px;
+  margin-top:8px;background:var(--canvas)}
+.rvitem .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rvitem .act{font-weight:600;color:var(--ink);font-size:13px}
+.rvitem .tg{font-size:11.5px;color:var(--muted2);font-family:var(--mono)}
+.rvitem .b{font-size:12.3px;color:var(--body);margin-top:4px;line-height:1.7}
+.rvitem .b span.k{color:var(--muted2)}
+.rvitem .prm{display:inline-block;background:var(--soft);border:1px solid var(--hair);
+  border-radius:4px;padding:1px 6px;font-family:var(--mono);font-size:11.4px;color:var(--primary-a);
+  margin:2px 4px 0 0}
+.rvmore{margin-top:10px}
+.rvmore>summary{cursor:pointer;font-size:12px;color:var(--muted);list-style:none;padding:2px 0}
+.rvmore>summary::-webkit-details-marker{display:none}
+.rvmore>summary:before{content:"▸ "}
+.rvmore[open]>summary:before{content:"▾ "}
 """
 
 
@@ -474,6 +498,27 @@ function statTick(){
     el.textContent = s.running ? '正在生成报告…' : (s.error? ('上次失败：'+s.error) : '就绪');
   }).catch(function(){});
 }
+/* 重新生成「今日 AI 调计划」：后台跑 1~2 分钟，完成后刷新页面 */
+function regenDaily(btn){
+  if(btn.disabled) return;
+  btn.disabled=true; var old=btn.textContent; btn.textContent='生成中…';
+  var tip=document.getElementById('dailyAiTip'); if(tip) tip.textContent='后台生成中…';
+  var qs='start='+encodeURIComponent(CHAT_START)+'&end='+encodeURIComponent(CHAT_END)
+        +'&accounts='+encodeURIComponent(CHAT_KEYS);
+  fetch('/api/daily-review/ai?'+qs,{method:'POST'}).then(function(r){return r.json();}).then(function(j){
+    if(!j.ok){ btn.disabled=false; btn.textContent=old; if(tip) tip.textContent='失败：'+(j.error||'未知'); return; }
+    var n=0, tm=setInterval(function(){
+      n++;
+      fetch('/api/daily-review/ai/status').then(function(r){return r.json();}).then(function(st){
+        if(st.running) return;
+        clearInterval(tm);
+        if(st.error){ btn.disabled=false; btn.textContent=old; if(tip) tip.textContent='失败：'+st.error; }
+        else { if(tip) tip.textContent='生成完成，正在刷新…'; setTimeout(function(){ location.reload(); }, 500); }
+      }).catch(function(){});
+      if(n>40){ clearInterval(tm); btn.disabled=false; btn.textContent=old; if(tip) tip.textContent='仍在生成，稍后刷新页面查看'; }
+    }, 5000);
+  }).catch(function(e){ btn.disabled=false; btn.textContent=old; if(tip) tip.textContent='请求失败：'+e; });
+}
 function bootstrap(){
   // 0) 恢复「自主执行」开关
   try{ AGENT_MODE = localStorage.getItem('aiAgentMode')==='1'; }catch(e){}
@@ -491,7 +536,9 @@ function bootstrap(){
 document.addEventListener('DOMContentLoaded', bootstrap);
 """
 
-_QUICK = ["定向人群（DMP 人群包）要不要做？先怎么做？",
+_QUICK = ["今天先调哪几个计划？按 P0 顺序说",
+          "把 P0 动作写成可直接执行的参数（预算/目标ROI/否定词）",
+          "定向人群（DMP 人群包）要不要做？先怎么做？",
           "哪些地域该屏蔽、哪些该加价？",
           "行业大盘里本店 CTR/转化率和行业差多少？先改什么？",
           "行业热词和飙升词有哪些本店还没投？怎么加词测试？",
@@ -504,7 +551,150 @@ _QUICK = ["定向人群（DMP 人群包）要不要做？先怎么做？",
           "对比两个账号近 7 天的地域投产差异，写个小脚本算并给出结论"]
 
 
-def render(ai, d, ui: str = "", title: str = "AI 运营分析台") -> str:
+_PR_CLS = {"P0": "bad", "P1": "warn", "P2": "info", "高": "bad", "中": "warn", "低": "info"}
+
+
+def _fmt_params(p) -> str:
+    """把动作参数渲染成一眼能看懂的标签（模型可能给 dict 或一句话）。"""
+    if not p:
+        return ""
+    if isinstance(p, str):
+        return f'<span class="prm">{_AI(p)}</span>'
+    keys = {
+        "budget_pct": lambda v: f"预算 {int(v):+d}%",
+        "budget_new": lambda v: f"预算调到 ¥{v}",
+        "target_roi": lambda v: f"目标ROI {v}",
+        "bid_pct": lambda v: f"出价 {int(v):+d}%",
+        "skuId": lambda v: f"SKU {v}",
+        "match": lambda v: "精确匹配" if str(v) == "exact" else str(v),
+        "mode": lambda v: str(v),
+        "days": lambda v: f"观察 {v} 天",
+    }
+    out = []
+    for k, v in p.items():
+        if v is None or v == "" or k == "note":
+            continue
+        fn = keys.get(k)
+        val = fn(v) if fn else (f"{'、'.join(map(str, v))}" if isinstance(v, list) else str(v))
+        out.append(f'<span class="prm">{_AI(val)}</span>')
+    if p.get("note"):
+        out.append(f'<span class="prm">{_AI(p["note"])}</span>')
+    return "".join(out)
+
+
+def _action_html(x: dict, ai: bool = False) -> str:
+    pr = str(x.get("priority") or "")
+    cls = _PR_CLS.get(pr, "info")
+    name = x.get("name") or x.get("planName") or ""
+    cid = x.get("campaignId") or ""
+    tt = x.get("targetType") or ""
+    tg = x.get("target") or ""
+    target = f'{_AI(tt)} {_AI(tg)}' if tg and tg != name else ""
+    evidence = x.get("evidence") or ""
+    why = x.get("why") or x.get("reason") or ""
+    exp = x.get("expected") or ""
+    rows = [f'<div class="top"><span class="sopv {cls}">{_AI(pr)}</span>'
+            f'<span class="act">{_AI(str(x.get("action") or ""))}</span>'
+            f'<span class="tg">{_AI(name)}'
+            + (f' · {_AI(cid)}' if cid and cid != name else "") + '</span></div>']
+    if target:
+        rows.append(f'<div class="b"><span class="k">对象：</span>{target}</div>')
+    prm = _fmt_params(x.get("params"))
+    if prm:
+        rows.append(f'<div class="b">{prm}</div>')
+    if evidence:
+        rows.append(f'<div class="b"><span class="k">证据：</span>{_AI(evidence)}</div>')
+    if why:
+        rows.append(f'<div class="b"><span class="k">依据：</span>{_AI(why)}</div>')
+    if exp:
+        rows.append(f'<div class="b"><span class="k">预期：</span>{_AI(exp)}</div>')
+    return f'<div class="rvitem">{"".join(rows)}</div>'
+
+
+def _review_block(review: dict | None, ai: dict | None, tips: dict | None = None) -> str:
+    """每日调计划卡片：优先展示 AI 调计划结果（轻量日更），其次全量报告的重排，最后规则层原始清单。
+
+    tips = data/daily_tips.json（每天 16:00 的轻量 AI 调计划：summary/plan_changes/hold/risks）
+    ai   = data/ai_advice.json（全量报告里也可带 plan_changes）
+    """
+    if not review:
+        return ""
+    k = review.get("kpis") or {}
+    rule_acts = [x for x in (review.get("actions") or []) if isinstance(x, dict)]
+    tips_a = (tips or {}).get("advice") or {}
+    tips_acts = [x for x in (tips_a.get("plan_changes") or []) if isinstance(x, dict)]
+    ai_acts = [x for x in (((ai or {}).get("advice") or {}).get("plan_changes") or [])
+               if isinstance(x, dict)]
+    if tips_acts:
+        acts, source = tips_acts, "AI 调计划（轻量日更）"
+    elif ai_acts:
+        acts, source = ai_acts, "AI 已按规则重排（全量报告）"
+    else:
+        acts, source = rule_acts, "规则层直接生成"
+    if not acts:
+        return ""
+    rng = review.get("range") or {}
+    cost = float(k.get("cost") or 0)
+    amt = float(k.get("amt") or 0)
+    bleed = float(k.get("bleedPerDay") or 0)
+    kpi = (f'区间 <b>{_AI(str(rng.get("start") or ""))} ~ {_AI(str(rng.get("end") or ""))}</b>'
+           f'（{_AI(str(rng.get("days") or ""))} 天）　花费 <b>¥{cost:,.0f}</b>'
+           f'　成交 <b>¥{amt:,.0f}</b>'
+           f'　ROI <b>{_AI(str(k.get("roi")))}</b> vs 保本 <b>{_AI(str(k.get("breakeven")))}</b>'
+           f'　待确认 <b>P0 {k.get("p0", 0)}</b> / P1 {k.get("p1", 0)} / P2 {k.get("p2", 0)}'
+           f'　预计止损 <b>¥{bleed:,.0f}/天</b>')
+    warn = ""
+    if review.get("notes"):
+        warn = '<div class="rvwarn">' + "<br>".join(_AI(str(x)) for x in review["notes"][:3]) + "</div>"
+    summary = ""
+    if tips_acts and tips_a.get("summary"):
+        summary = f'<div class="rvkpi" style="margin-top:6px"><b>AI 结论：</b>{_AI(str(tips_a["summary"]))}</div>'
+    top = "".join(_action_html(x) for x in acts[:6])
+    rest = acts[6:]
+    more = ""
+    if rest:
+        more = (f'<details class="rvmore"><summary>看其余 {len(rest)} 条动作</summary>'
+                + "".join(_action_html(x) for x in rest) + "</details>")
+    # 轻量日更的观察项/风险
+    extra = ""
+    if tips_acts:
+        hold = [h for h in (tips_a.get("hold") or []) if h]
+        risks = [r for r in (tips_a.get("risks") or []) if r]
+        watch = [w for w in (tips_a.get("watch") or []) if w]
+        bits = []
+        if hold:
+            bits.append('<div class="rvkpi" style="margin-top:6px"><b>先不动：</b>'
+                        + "；".join(_AI(str(h.get("name", "")) + "：" + str(h.get("reason", ""))
+                                        if isinstance(h, dict) else str(h)) for h in hold[:4]) + "</div>")
+        if watch:
+            bits.append('<div class="rvkpi"><b>观察信号：</b>'
+                        + "；".join(_AI(str(w)) for w in watch[:4]) + "</div>")
+        if risks:
+            bits.append('<div class="rvkpi"><b>风险：</b>'
+                        + "；".join(_AI(str(r)) for r in risks[:4]) + "</div>")
+        extra = "".join(bits)
+    # AI 重排后仍保留规则原始清单，便于核对「AI 有没有漏掉 P0」
+    raw = ""
+    if (tips_acts or ai_acts) and rule_acts:
+        raw = (f'<details class="rvmore"><summary>看规则层原始清单（{len(rule_acts)} 条，'
+               f'AI 已按它整理）</summary>'
+               + "".join(_action_html(x) for x in rule_acts[:20]) + "</details>")
+    tag = source
+    gen = (tips or {}).get("generatedAt") if tips_acts else review.get("generatedAt")
+    return (f'<div class="rvwrap"><div class="rvhead"><span class="aibadge">调计划</span>'
+            f'今日调计划（待确认）<span class="tag">{_AI(tag)} · {_AI(str(gen or ""))}</span></div>'
+            f'<div class="rvkpi">{kpi}</div>{warn}{summary}{top}{more}{extra}{raw}'
+            f'<div class="aidt" style="margin-top:9px">'
+            f'<button class="btn sec mini" type="button" id="dailyAiBtn" onclick="regenDaily(this)">'
+            f'重新生成 AI 调计划</button>'
+            f' <span class="hint" id="dailyAiTip" style="font-size:11.5px;color:var(--muted2)">'
+            f'每天 16:00 自动生成；约 1~2 分钟</span></div>'
+            f'<div class="aidisc" style="margin-top:6px">只给建议，不会自动改计划；'
+            f'执行前请对照证据复核，改完可在右侧追问复盘。</div></div>')
+
+
+def render(ai, d, ui: str = "", title: str = "AI 运营分析台",
+           review: dict | None = None, tips: dict | None = None) -> str:
     """渲染独立 AI 分析台（报告 + 对话框）。"""
     meta = d.get("meta") or {}
     rng = meta.get("range") or {}
@@ -512,6 +702,8 @@ def render(ai, d, ui: str = "", title: str = "AI 运营分析台") -> str:
     end = rng.get("end") or (meta.get("windows") or [{}])[-1].get("end") or ""
     keys = ",".join(a.get("key", "") for a in (meta.get("accounts") or []))
     labels = " / ".join(str(a.get("label") or a.get("key")) for a in (meta.get("accounts") or []))
+    review = review or (ai or {}).get("review")
+    review_html = _review_block(review, ai, tips)
 
     report_html = report2._ai_block(ai, d, link=False, default_open=True)
     if not ai:
@@ -555,6 +747,7 @@ def render(ai, d, ui: str = "", title: str = "AI 运营分析台") -> str:
   <div class="ailayout">
     <div>
       <div class="rptprog" id="rptprog" style="display:none"></div>
+      {review_html}
       {report_html}
     </div>
     <aside class="chatcard">
