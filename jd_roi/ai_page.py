@@ -126,30 +126,94 @@ AI_PAGE_CSS = report2.CSS + report2.UI_CSS + report2.AI_CSS + """
   background:var(--canvas);color:var(--primary);border-radius:9999px;padding:5px 14px;font-size:12px;
   cursor:pointer;font-family:inherit;font-weight:500;box-shadow:var(--shadow-soft)}
 .jumpbtn:hover{background:var(--primary);color:var(--on-primary)}
-/* 每日调计划：规则层确定性清单（黄底=待确认，不是已执行） */
-.rvwrap{margin:0 0 16px;border:1px solid var(--hair);border-radius:var(--r-lg);
-  background:var(--surface-card);padding:14px 16px}
-.rvhead{display:flex;align-items:center;gap:9px;font-size:13.5px;font-weight:600;color:var(--ink)}
-.rvhead .tag{margin-left:auto;font-size:11px;font-weight:400;color:var(--muted2)}
-.rvkpi{font-size:12.3px;color:var(--body);line-height:1.8;margin-top:7px}
-.rvkpi b{color:var(--ink)}
-.rvwarn{margin-top:8px;font-size:11.8px;color:var(--amberink);background:var(--amberbg);
-  border:1px solid var(--amber);border-radius:var(--r-sm);padding:7px 11px;line-height:1.7}
-.rvitem{border:1px solid var(--hair);border-radius:var(--r-sm);padding:10px 12px;
-  margin-top:8px;background:var(--canvas)}
-.rvitem .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.rvitem .act{font-weight:600;color:var(--ink);font-size:13px}
-.rvitem .tg{font-size:11.5px;color:var(--muted2);font-family:var(--mono)}
-.rvitem .b{font-size:12.3px;color:var(--body);margin-top:4px;line-height:1.7}
-.rvitem .b span.k{color:var(--muted2)}
-.rvitem .prm{display:inline-block;background:var(--soft);border:1px solid var(--hair);
-  border-radius:4px;padding:1px 6px;font-family:var(--mono);font-size:11.4px;color:var(--primary-a);
-  margin:2px 4px 0 0}
-.rvmore{margin-top:10px}
-.rvmore>summary{cursor:pointer;font-size:12px;color:var(--muted);list-style:none;padding:2px 0}
-.rvmore>summary::-webkit-details-marker{display:none}
-.rvmore>summary:before{content:"▸ "}
-.rvmore[open]>summary:before{content:"▾ "}
+/* ============================================================================
+   今日调计划：先看清「哪个计划 / 做什么 / 动多少」，细节点开再看。
+   折叠时每行只有两小行，避免一屏堆满长文；已核对（先观察 / 已止血）单独一条。
+   ============================================================================ */
+.dpr{margin:0 0 16px;border:1px solid var(--hair);border-radius:var(--r-lg);
+  background:var(--canvas);box-shadow:var(--shadow-soft);overflow:hidden}
+.dpr-hd{display:flex;align-items:center;gap:9px;padding:12px 16px;background:var(--surface-card);
+  border-bottom:1px solid var(--hair);flex-wrap:wrap}
+.dpr-hd h3{margin:0;font-size:15px;font-family:var(--serif);font-weight:600;color:var(--ink);letter-spacing:-.2px}
+.dpr-hd .sub{font-size:11.5px;color:var(--muted2)}
+.dpr-hd .grow{flex:1;min-width:4px}
+.dpr-btn{border:1px solid var(--hair);background:var(--canvas);color:var(--body);border-radius:9999px;
+  padding:4px 12px;font-size:11.5px;cursor:pointer;font-family:inherit;white-space:nowrap}
+.dpr-btn:hover{border-color:var(--primary);color:var(--primary)}
+.dpr-btn:disabled{opacity:.55;cursor:default}
+.dpr-kpis{display:flex;flex-wrap:wrap;gap:6px;padding:11px 16px 0}
+.dpr-kpi{display:inline-flex;align-items:baseline;gap:5px;background:var(--soft);border:1px solid var(--hair);
+  border-radius:9999px;padding:3px 10px;font-size:11.5px;color:var(--muted);line-height:1.5}
+.dpr-kpi b{font-size:12.5px;color:var(--ink);font-variant-numeric:tabular-nums}
+.dpr-kpi.bad b{color:var(--redink)}
+.dpr-kpi.good b{color:var(--greenink)}
+.dpr-sum{margin:10px 16px 0;padding:8px 12px;border-left:3px solid var(--primary);
+  background:var(--soft);border-radius:0 var(--r-sm) var(--r-sm) 0;font-size:12.5px;line-height:1.75;color:var(--body)}
+.dpr-sum b{color:var(--ink)}
+.dpr-sec{display:flex;align-items:center;gap:7px;padding:12px 16px 6px;font-size:11.5px;
+  font-weight:600;color:var(--muted);letter-spacing:.4px}
+.dpr-sec .n{font-weight:400;color:var(--muted2)}
+.dpr-sec .hint{font-weight:400;color:var(--muted2);margin-left:auto;letter-spacing:0}
+.dpr-list{padding:0 12px}
+.dpr-row{border:1px solid var(--hair);border-radius:var(--r-sm);background:var(--surface-card);
+  margin-bottom:6px;transition:border-color .15s,box-shadow .15s}
+.dpr-row:hover{border-color:var(--primary-dim)}
+.dpr-row[open]{border-color:var(--primary-dim);box-shadow:0 1px 6px rgba(204,120,92,.08)}
+.dpr-row>summary{display:block;padding:8px 11px 7px;cursor:pointer;list-style:none;user-select:none}
+.dpr-row>summary::-webkit-details-marker{display:none}
+.dpr-l1{display:flex;align-items:center;gap:8px;min-width:0}
+.dpr-pri{flex:0 0 auto;font-size:10.5px;font-weight:700;letter-spacing:.4px;padding:2px 7px;border-radius:4px;
+  line-height:1.5}
+.dpr-pri.p0{background:var(--redbg);color:var(--redink)}
+.dpr-pri.p1{background:var(--amberbg);color:var(--amberink)}
+.dpr-pri.p2{background:var(--soft);color:var(--muted)}
+.dpr-name{font-size:14.5px;font-weight:600;color:var(--ink);line-height:1.4;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:80px}
+.dpr-meta{flex:0 0 auto;font-size:11px;color:var(--muted2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.dpr-act{flex:0 0 auto;font-size:11.5px;font-weight:600;padding:2px 9px;border-radius:9999px;
+  background:var(--soft);color:var(--primary-a);border:1px solid var(--hair);white-space:nowrap}
+.dpr-l2{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:5px;padding-left:2px}
+.dpr-prm{display:inline-block;font-size:11px;background:var(--soft);border:1px solid var(--hair);
+  border-radius:4px;padding:1px 6px;color:var(--ink);font-family:var(--mono);line-height:1.6}
+.dpr-ev{font-size:11.6px;color:var(--muted);line-height:1.6;flex:1 1 100%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dpr-row[open] .dpr-ev{white-space:normal}
+.dpr-body{padding:9px 11px 10px;border-top:1px dashed var(--hair);font-size:12px;line-height:1.75;color:var(--body)}
+.dpr-body div+div{margin-top:3px}
+.dpr-body .k{color:var(--muted2)}
+.dpr-body .tgt{display:inline-block;background:var(--soft);border:1px solid var(--hair);border-radius:4px;
+  padding:0 6px;font-family:var(--mono);font-size:11.3px;color:var(--body)}
+.dpr-more{margin:1px 4px 9px}
+.dpr-more>summary{cursor:pointer;font-size:12px;color:var(--primary);list-style:none;padding:4px 2px}
+.dpr-more>summary::-webkit-details-marker{display:none}
+.dpr-more>summary:before{content:"▸ "}
+.dpr-more[open]>summary:before{content:"▾ "}
+.dpr-skip{padding:0 16px 10px;font-size:11.8px;line-height:1.9;color:var(--muted)}
+.dpr-skip .row{margin-top:3px}
+.dpr-skip b{color:var(--ink);font-weight:600}
+.dpr-skip .tag{display:inline-block;background:var(--soft);border:1px solid var(--hair);border-radius:9999px;
+  padding:1px 9px;margin:2px 4px 2px 0;font-size:11px;color:var(--body);line-height:1.65}
+.dpr-skip .tag i{font-style:normal;color:var(--muted2)}
+.dpr-skip details{margin-top:2px}
+.dpr-skip details>summary{cursor:pointer;font-size:11.5px;color:var(--muted2);list-style:none}
+.dpr-skip details>summary::-webkit-details-marker{display:none}
+.dpr-notes{margin:0 16px 11px;font-size:11.8px}
+.dpr-notes>summary{cursor:pointer;color:var(--amberink);list-style:none}
+.dpr-notes>summary::-webkit-details-marker{display:none}
+.dpr-notes>summary:before{content:"▸ "}
+.dpr-notes[open]>summary:before{content:"▾ "}
+.dpr-notes .bd{margin-top:5px;background:var(--amberbg);border:1px solid var(--amber);border-radius:var(--r-sm);
+  padding:7px 10px;line-height:1.75;color:var(--amberink)}
+.dpr-foot{padding:2px 16px 11px;font-size:11.5px;color:var(--muted2);line-height:1.7}
+.chips-more{padding:0 14px 10px;background:var(--soft)}
+.chips-more>summary{cursor:pointer;font-size:11.5px;color:var(--muted);list-style:none;padding:2px 0;user-select:none}
+.chips-more>summary::-webkit-details-marker{display:none}
+.chips-more>summary:before{content:"▸ "}
+.chips-more[open]>summary:before{content:"▾ "}
+.chips-more .cl{display:flex;flex-direction:column;gap:4px;margin-top:4px}
+.chips-more .cl button{text-align:left;border:1px solid var(--hair);background:var(--canvas);color:var(--muted);
+  border-radius:var(--r-sm);padding:5px 9px;font-size:11.5px;cursor:pointer;font-family:inherit;line-height:1.5}
+.chips-more .cl button:hover{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
 """
 
 
@@ -536,33 +600,34 @@ function bootstrap(){
 document.addEventListener('DOMContentLoaded', bootstrap);
 """
 
-_QUICK = ["今天先调哪几个计划？按 P0 顺序说",
-          "把 P0 动作写成可直接执行的参数（预算/目标ROI/否定词）",
-          "定向人群（DMP 人群包）要不要做？先怎么做？",
-          "哪些地域该屏蔽、哪些该加价？",
-          "行业大盘里本店 CTR/转化率和行业差多少？先改什么？",
-          "行业热词和飙升词有哪些本店还没投？怎么加词测试？",
-          "昨天哪几个时段在烧钱？分时折扣怎么设？",
-          "这周只改三件事，先改哪三件？",
-          "拉新和收割的计划结构平衡吗？",
-          "哪些词该否定、哪些该提价？",
-          "看看 10 月这几天缺哪些数据，缺的直接抓一下",
-          "把近 20 天的日花费和 ROI 导出成 CSV（自己写脚本跑）",
-          "对比两个账号近 7 天的地域投产差异，写个小脚本算并给出结论"]
+_QUICK_MAIN = ["今天先调哪几个计划？按 P0 顺序说",
+               "把 P0 动作写成可直接执行的参数（预算/目标ROI/否定词）",
+               "为什么这几个计划先观察不动？"]
+_QUICK_MORE = ["定向人群（DMP 人群包）要不要做？先怎么做？",
+               "哪些地域该屏蔽、哪些该加价？",
+               "行业大盘里本店 CTR/转化率和行业差多少？先改什么？",
+               "行业热词和飙升词有哪些本店还没投？怎么加词测试？",
+               "昨天哪几个时段在烧钱？分时折扣怎么设？",
+               "这周只改三件事，先改哪三件？",
+               "拉新和收割的计划结构平衡吗？",
+               "哪些词该否定、哪些该提价？",
+               "看看 10 月这几天缺哪些数据，缺的直接抓一下",
+               "把近 20 天的日花费和 ROI 导出成 CSV（自己写脚本跑）",
+               "对比两个账号近 7 天的地域投产差异，写个小脚本算并给出结论"]
 
 
 _PR_CLS = {"P0": "bad", "P1": "warn", "P2": "info", "高": "bad", "中": "warn", "低": "info"}
 
 
 def _fmt_params(p) -> str:
-    """把动作参数渲染成一眼能看懂的标签（模型可能给 dict 或一句话）。"""
+    """把动作参数渲染成紧凑标签（模型可能给 dict 或一句话）。"""
     if not p:
         return ""
     if isinstance(p, str):
-        return f'<span class="prm">{_AI(p)}</span>'
+        return f'<span class="dpr-prm">{_AI(p)}</span>'
     keys = {
         "budget_pct": lambda v: f"预算 {int(v):+d}%",
-        "budget_new": lambda v: f"预算调到 ¥{v}",
+        "budget_new": lambda v: f"预算→¥{v}",
         "target_roi": lambda v: f"目标ROI {v}",
         "bid_pct": lambda v: f"出价 {int(v):+d}%",
         "skuId": lambda v: f"SKU {v}",
@@ -576,121 +641,262 @@ def _fmt_params(p) -> str:
             continue
         fn = keys.get(k)
         val = fn(v) if fn else (f"{'、'.join(map(str, v))}" if isinstance(v, list) else str(v))
-        out.append(f'<span class="prm">{_AI(val)}</span>')
+        out.append(f'<span class="dpr-prm">{_AI(val)}</span>')
     if p.get("note"):
-        out.append(f'<span class="prm">{_AI(p["note"])}</span>')
+        out.append(f'<span class="dpr-prm">{_AI(p["note"])}</span>')
     return "".join(out)
 
 
-def _action_html(x: dict, ai: bool = False) -> str:
-    pr = str(x.get("priority") or "")
-    cls = _PR_CLS.get(pr, "info")
-    name = x.get("name") or x.get("planName") or ""
-    cid = x.get("campaignId") or ""
-    tt = x.get("targetType") or ""
-    tg = x.get("target") or ""
-    target = f'{_AI(tt)} {_AI(tg)}' if tg and tg != name else ""
-    evidence = x.get("evidence") or ""
-    why = x.get("why") or x.get("reason") or ""
-    exp = x.get("expected") or ""
-    rows = [f'<div class="top"><span class="sopv {cls}">{_AI(pr)}</span>'
-            f'<span class="act">{_AI(str(x.get("action") or ""))}</span>'
-            f'<span class="tg">{_AI(name)}'
-            + (f' · {_AI(cid)}' if cid and cid != name else "") + '</span></div>']
-    if target:
-        rows.append(f'<div class="b"><span class="k">对象：</span>{target}</div>')
+def _canon_plan(review: dict, x: dict):
+    """把 AI/规则的动作对回规则层的计划行（取最新计划名、账号、类型、ID）。"""
+    plans = review.get("plans") or []
+    by_id = {str(p.get("campaignId")): p for p in plans if p.get("campaignId")}
+    cid = str(x.get("campaignId") or "")
+    p = by_id.get(cid)
+    if p is None and x.get("skuId"):
+        sku = str(x.get("skuId"))
+        ra = next((a for a in (review.get("actions") or [])
+                   if str(a.get("skuId") or "") == sku), None)
+        if ra:
+            p = by_id.get(str(ra.get("campaignId") or ""))
+    if p is None:
+        nm = str(x.get("name") or x.get("planName") or "")
+        if nm:
+            p = next((q for q in plans if q.get("name") == nm), None)
+            if p is None:
+                p = next((q for q in plans
+                          if nm and ((q.get("name") or "") in nm or nm in (q.get("name") or ""))), None)
+    return p
+
+
+def _action_row(review: dict, x: dict) -> str:
+    """一条待确认动作（折叠行）：
+
+    第一行：优先级 + **计划名**（醒目）+ 计划ID/账号/类型 + 动作
+    第二行：参数标签 + 证据一行（超长省略，点开后展开全文）
+    点开：对象(SKU/词) + 依据 + 预期
+    """
+    pr = str(x.get("priority") or "P1")
+    pcls = {"P0": "p0", "P1": "p1"}.get(pr, "p2")
+    p = _canon_plan(review, x)
+    if p:
+        name = str(p.get("name") or "")
+        cid = str(p.get("campaignId") or "")
+        acct = str(p.get("accountLabel") or "")
+        ptype = str(p.get("type") or "")
+    else:
+        name = str(x.get("name") or x.get("planName") or x.get("target") or "—")
+        cid = str(x.get("campaignId") or "")
+        acct = str(x.get("accountLabel") or "")
+        ptype = ""
+    meta = " · ".join(b for b in (cid, acct, ptype) if b)
+    act = str(x.get("action") or "")
     prm = _fmt_params(x.get("params"))
-    if prm:
-        rows.append(f'<div class="b">{prm}</div>')
-    if evidence:
-        rows.append(f'<div class="b"><span class="k">证据：</span>{_AI(evidence)}</div>')
+    evidence = str(x.get("evidence") or "")
+    why = str(x.get("why") or x.get("reason") or "")
+    exp = str(x.get("expected") or "")
+    # 对象：商品/关键词动作把 SKU 名称也带出来
+    tgt = ""
+    tt = str(x.get("targetType") or "")
+    tv = str(x.get("target") or "")
+    sku_id = str(x.get("skuId") or "")
+    if sku_id:
+        sku_nm = next((s.get("name") for s in (review.get("skus") or [])
+                       if str(s.get("skuId")) == sku_id), "")
+        tgt = f"SKU {sku_id}" + (f" · {sku_nm}" if sku_nm else "")
+    elif tt in ("商品", "关键词") and tv and tv != name:
+        tgt = tv
+    body = []
+    if len(name) > 22:
+        body.append(f'<div><span class="k">计划全名：</span>{_AI(name)}</div>')
+    if tgt:
+        body.append(f'<div><span class="k">对象：</span><span class="tgt">{_AI(tgt)}</span></div>')
     if why:
-        rows.append(f'<div class="b"><span class="k">依据：</span>{_AI(why)}</div>')
+        body.append(f'<div><span class="k">依据：</span>{_AI(why)}</div>')
     if exp:
-        rows.append(f'<div class="b"><span class="k">预期：</span>{_AI(exp)}</div>')
-    return f'<div class="rvitem">{"".join(rows)}</div>'
+        body.append(f'<div><span class="k">预期：</span>{_AI(exp)}</div>')
+    l2 = prm + (f'<span class="dpr-ev">{_AI(evidence)}</span>' if evidence else "")
+    return (f'<details class="dpr-row"><summary>'
+            f'<div class="dpr-l1"><span class="dpr-pri {pcls}">{_AI(pr)}</span>'
+            f'<span class="dpr-name" title="{_AI(name)}">{_AI(name)}</span>'
+            f'<span class="dpr-meta">{_AI(meta)}</span>'
+            f'<span class="dpr-act">{_AI(act)}</span></div>'
+            + (f'<div class="dpr-l2">{l2}</div>' if l2 else "")
+            + '</summary>'
+            + (f'<div class="dpr-body">{"".join(body)}</div>' if body else "")
+            + '</details>')
+
+
+def _skip_tags(items: list, reason_key: str = "reason", limit: int = 4) -> str:
+    """先观察/已止血的紧凑标签：名称 + 一句原因（短的）。"""
+    out = []
+    for it in items[:limit]:
+        nm = str(it.get("planName") or "")
+        rs = str(it.get(reason_key) or "").split("，先观察")[0]
+        out.append(f'<span class="tag">{_AI(nm)} <i>{_AI(rs)}</i></span>')
+    return "".join(out)
+
+
+def _skip_block(review: dict) -> str:
+    """已核对：先观察（刚调过） / 已止血（暂停·无花费）——一条一行的紧凑条。"""
+    hold = [h for h in (review.get("hold") or []) if isinstance(h, dict)]
+    stopped = [x for x in (review.get("stopped") or []) if isinstance(x, dict)]
+    if not hold and not stopped:
+        return ""
+    rows = []
+    if hold:
+        more = ""
+        if len(hold) > 4:
+            more = (f'<details><summary>看全部 {len(hold)} 个先观察计划</summary>'
+                    + "".join(
+                        f'<span class="tag">{_AI(str(h.get("planName") or ""))} '
+                        f'<i>{_AI(str(h.get("reason") or ""))}</i></span>' for h in hold)
+                    + '</details>')
+        rows.append('<div class="row"><b>已核对 · 先观察 ' + str(len(hold)) + ' 个</b>'
+                    '（近 3 天人工调过，先跑满 3 天不重复下动作）<br>'
+                    + _skip_tags(hold) + more + '</div>')
+    if stopped:
+        more = ""
+        if len(stopped) > 4:
+            more = (f'<details><summary>看全部 {len(stopped)} 个已止血计划</summary>'
+                    + "".join(
+                        f'<span class="tag">{_AI(str(x.get("planName") or ""))} '
+                        f'<i>{_AI(str(x.get("reason") or ""))}</i></span>' for x in stopped)
+                    + '</details>')
+        rows.append('<div class="row"><b>已核对 · 已止血/已暂停 ' + str(len(stopped)) + ' 个</b>'
+                    '（不再给动作）<br>' + _skip_tags(stopped) + more + '</div>')
+    return f'<div class="dpr-skip">{"".join(rows)}</div>'
 
 
 def _review_block(review: dict | None, ai: dict | None, tips: dict | None = None) -> str:
-    """每日调计划卡片：优先展示 AI 调计划结果（轻量日更），其次全量报告的重排，最后规则层原始清单。
+    """今日调计划卡片（重写版）：计划名醒目、默认只展开前 5 条、细节点开看。
 
-    tips = data/daily_tips.json（每天 16:00 的轻量 AI 调计划：summary/plan_changes/hold/risks）
-    ai   = data/ai_advice.json（全量报告里也可带 plan_changes）
+    数据来源优先级：tips（每天 16:00 轻量 AI 调计划）> 全量 AI 的 plan_changes > 规则层清单；
+    展示前会用规则层「先观察 / 已止血」核对剔除过期动作（避免对已暂停或刚调过的计划重复下建议）。
     """
     if not review:
         return ""
     k = review.get("kpis") or {}
     rule_acts = [x for x in (review.get("actions") or []) if isinstance(x, dict)]
+    hold = review.get("hold") or []
+    stopped = review.get("stopped") or []
+    hold_ids = {str(h.get("campaignId")) for h in hold if isinstance(h, dict) and h.get("campaignId")}
+    hold_names = {str(h.get("planName") or "") for h in hold if isinstance(h, dict)}
+    stop_ids = {str(s.get("campaignId")) for s in stopped if isinstance(s, dict) and s.get("campaignId")}
+    stop_names = {str(s.get("planName") or "") for s in stopped if isinstance(s, dict)}
+
     tips_a = (tips or {}).get("advice") or {}
     tips_acts = [x for x in (tips_a.get("plan_changes") or []) if isinstance(x, dict)]
     ai_acts = [x for x in (((ai or {}).get("advice") or {}).get("plan_changes") or [])
                if isinstance(x, dict)]
+
+    def _skip(x: dict) -> bool:
+        p = _canon_plan(review, x)
+        cid = str((p or {}).get("campaignId") or x.get("campaignId") or "")
+        nm = str((p or {}).get("name") or x.get("name") or x.get("planName") or "")
+        return cid in stop_ids or cid in hold_ids or nm in stop_names or nm in hold_names
+
+    dropped = 0
     if tips_acts:
-        acts, source = tips_acts, "AI 调计划（轻量日更）"
+        acts = [x for x in tips_acts if not _skip(x)]
+        dropped = len(tips_acts) - len(acts)
+        source = "AI 调计划 · 日更"
     elif ai_acts:
-        acts, source = ai_acts, "AI 已按规则重排（全量报告）"
+        acts = [x for x in ai_acts if not _skip(x)]
+        dropped = len(ai_acts) - len(acts)
+        source = "AI 整理 · 全量报告"
     else:
-        acts, source = rule_acts, "规则层直接生成"
+        acts = [x for x in rule_acts if not _skip(x)]
+        source = "规则层"
     if not acts:
+        acts = [x for x in rule_acts if not _skip(x)]
+        source = "规则层"
+    if not acts and not hold and not stopped:
         return ""
+
     rng = review.get("range") or {}
+    r0 = str(rng.get("start") or "")
+    r1 = str(rng.get("end") or "")
     cost = float(k.get("cost") or 0)
     amt = float(k.get("amt") or 0)
     bleed = float(k.get("bleedPerDay") or 0)
-    kpi = (f'区间 <b>{_AI(str(rng.get("start") or ""))} ~ {_AI(str(rng.get("end") or ""))}</b>'
-           f'（{_AI(str(rng.get("days") or ""))} 天）　花费 <b>¥{cost:,.0f}</b>'
-           f'　成交 <b>¥{amt:,.0f}</b>'
-           f'　ROI <b>{_AI(str(k.get("roi")))}</b> vs 保本 <b>{_AI(str(k.get("breakeven")))}</b>'
-           f'　待确认 <b>P0 {k.get("p0", 0)}</b> / P1 {k.get("p1", 0)} / P2 {k.get("p2", 0)}'
-           f'　预计止损 <b>¥{bleed:,.0f}/天</b>')
-    warn = ""
-    if review.get("notes"):
-        warn = '<div class="rvwarn">' + "<br>".join(_AI(str(x)) for x in review["notes"][:3]) + "</div>"
+    gap = k.get("roi_gap")
+    n0 = sum(1 for x in acts if str(x.get("priority")) == "P0")
+    n1 = sum(1 for x in acts if str(x.get("priority")) == "P1")
+    n2 = sum(1 for x in acts if str(x.get("priority")) == "P2")
+    todo_txt = f"P0 {n0} · P1 {n1}" + (f" · P2 {n2}" if n2 else "")
+    kpi_items = [
+        ("区间", f"{r0[5:]}~{r1[5:]} · {rng.get('days')}天", ""),
+        ("花费", f"¥{cost:,.0f}", ""),
+        ("成交", f"¥{amt:,.0f}", ""),
+        ("ROI", f"{k.get('roi')} / 保本 {k.get('breakeven')}",
+         "good" if (gap is not None and float(gap) >= 0) else "bad"),
+        ("待确认", todo_txt, "bad" if n0 else ""),
+        ("预计止损", f"¥{bleed:,.0f}/天", ""),
+        ("已核对", f"先观察 {len(hold)} · 已止血 {len(stopped)}", ""),
+    ]
+    kpis = "".join(f'<span class="dpr-kpi {cls}">{_AI(lab)} <b>{_AI(val)}</b></span>'
+                   for lab, val, cls in kpi_items)
+
     summary = ""
     if tips_acts and tips_a.get("summary"):
-        summary = f'<div class="rvkpi" style="margin-top:6px"><b>AI 结论：</b>{_AI(str(tips_a["summary"]))}</div>'
-    top = "".join(_action_html(x) for x in acts[:6])
-    rest = acts[6:]
-    more = ""
-    if rest:
-        more = (f'<details class="rvmore"><summary>看其余 {len(rest)} 条动作</summary>'
-                + "".join(_action_html(x) for x in rest) + "</details>")
-    # 轻量日更的观察项/风险
-    extra = ""
+        summary = f'<div class="dpr-sum"><b>AI 结论</b>　{_AI(str(tips_a["summary"]))}</div>'
+
+    notes = [str(x) for x in (review.get("notes") or []) if x]
+    notes_html = ""
+    if notes:
+        notes_html = (f'<details class="dpr-notes"><summary>数据提示 {len(notes)} 条'
+                      f'（口径/异常，影响判断时先看）</summary><div class="bd">'
+                      + "<br>".join(_AI(x) for x in notes) + '</div></details>')
+
+    acts_html = ""
+    if acts:
+        rows = "".join(_action_row(review, x) for x in acts[:5])
+        rest = acts[5:]
+        more = ""
+        if rest:
+            more = (f'<details class="dpr-more"><summary>展开其余 {len(rest)} 条动作</summary>'
+                    + "".join(_action_row(review, x) for x in rest) + '</details>')
+        acts_html = (f'<div class="dpr-sec">待你确认的动作 <span class="n">{len(acts)} 条</span>'
+                     f'<span class="hint">点行动作看依据 / 预期</span></div>'
+                     f'<div class="dpr-list">{rows}</div>{more}')
+
+    skip_html = _skip_block(review)
+    if dropped:
+        skip_html = (f'<div class="dpr-skip" style="padding-bottom:2px"><b>已核对剔除 {dropped} 条'
+                     f'</b>（对应计划已暂停或刚调过，不再重复建议）</div>' + skip_html)
+
+    ai_extra = ""
     if tips_acts:
-        hold = [h for h in (tips_a.get("hold") or []) if h]
-        risks = [r for r in (tips_a.get("risks") or []) if r]
-        watch = [w for w in (tips_a.get("watch") or []) if w]
+        watch = [w for w in (tips_a.get("watch") or []) if w][:4]
+        risks = [r for r in (tips_a.get("risks") or []) if r][:4]
         bits = []
-        if hold:
-            bits.append('<div class="rvkpi" style="margin-top:6px"><b>先不动：</b>'
-                        + "；".join(_AI(str(h.get("name", "")) + "：" + str(h.get("reason", ""))
-                                        if isinstance(h, dict) else str(h)) for h in hold[:4]) + "</div>")
         if watch:
-            bits.append('<div class="rvkpi"><b>观察信号：</b>'
-                        + "；".join(_AI(str(w)) for w in watch[:4]) + "</div>")
+            bits.append('<div><span class="k">观察信号：</span>'
+                        + "；".join(_AI(str(w)) for w in watch) + '</div>')
         if risks:
-            bits.append('<div class="rvkpi"><b>风险：</b>'
-                        + "；".join(_AI(str(r)) for r in risks[:4]) + "</div>")
-        extra = "".join(bits)
-    # AI 重排后仍保留规则原始清单，便于核对「AI 有没有漏掉 P0」
+            bits.append('<div><span class="k">AI 风险提示：</span>'
+                        + "；".join(_AI(str(r)) for r in risks) + '</div>')
+        if bits:
+            ai_extra = f'<div class="dpr-foot">{"".join(bits)}</div>'
+
     raw = ""
     if (tips_acts or ai_acts) and rule_acts:
-        raw = (f'<details class="rvmore"><summary>看规则层原始清单（{len(rule_acts)} 条，'
-               f'AI 已按它整理）</summary>'
-               + "".join(_action_html(x) for x in rule_acts[:20]) + "</details>")
-    tag = source
+        raw = (f'<div class="dpr-skip"><details><summary>核对：规则层原始清单'
+               f'（{len(rule_acts)} 条，AI 已据此整理）</summary>'
+               + "".join(_action_row(review, x) for x in rule_acts[:15]) + '</details></div>')
+
     gen = (tips or {}).get("generatedAt") if tips_acts else review.get("generatedAt")
-    return (f'<div class="rvwrap"><div class="rvhead"><span class="aibadge">调计划</span>'
-            f'今日调计划（待确认）<span class="tag">{_AI(tag)} · {_AI(str(gen or ""))}</span></div>'
-            f'<div class="rvkpi">{kpi}</div>{warn}{summary}{top}{more}{extra}{raw}'
-            f'<div class="aidt" style="margin-top:9px">'
-            f'<button class="btn sec mini" type="button" id="dailyAiBtn" onclick="regenDaily(this)">'
-            f'重新生成 AI 调计划</button>'
-            f' <span class="hint" id="dailyAiTip" style="font-size:11.5px;color:var(--muted2)">'
-            f'每天 16:00 自动生成；约 1~2 分钟</span></div>'
-            f'<div class="aidisc" style="margin-top:6px">只给建议，不会自动改计划；'
-            f'执行前请对照证据复核，改完可在右侧追问复盘。</div></div>')
+    hd = (f'<div class="dpr-hd"><span class="aibadge">调计划</span><h3>今日调计划</h3>'
+          f'<span class="sub">{_AI(source)} · {_AI(str(gen or ""))}</span>'
+          f'<span class="grow"></span>'
+          f'<span class="sub" id="dailyAiTip">每天 16:00 自动生成</span>'
+          f'<button class="dpr-btn" type="button" id="dailyAiBtn" onclick="regenDaily(this)">'
+          f'重新生成 AI 调计划</button></div>')
+    foot = ('<div class="dpr-foot">只给建议，不会自动改计划；执行前请对照证据复核。'
+            '改完可在右侧追问复盘。</div>')
+    return (f'<div class="dpr">{hd}<div class="dpr-kpis">{kpis}</div>{summary}{notes_html}'
+            f'{acts_html}{skip_html}{ai_extra}{raw}{foot}</div>')
 
 
 def render(ai, d, ui: str = "", title: str = "AI 运营分析台",
@@ -705,7 +911,15 @@ def render(ai, d, ui: str = "", title: str = "AI 运营分析台",
     review = review or (ai or {}).get("review")
     review_html = _review_block(review, ai, tips)
 
-    report_html = report2._ai_block(ai, d, link=False, default_open=True)
+    # 全量解读里若也带 plan_changes（旧规则生成的），本页已经有「今日调计划」卡片了：
+    # 复制一份去掉 plan_changes 再渲染，避免同一页出现两套动作（旧的那套还可能已过期）
+    ai_report = ai
+    if ai:
+        ai_report = dict(ai)
+        adv2 = dict(ai.get("advice") or {})
+        adv2.pop("plan_changes", None)
+        ai_report["advice"] = adv2
+    report_html = report2._ai_block(ai_report, d, link=False, default_open=False)
     if not ai:
         report_html = (
             '<div class="aicard empty"><div class="aihd"><span class="aibadge off">AI</span> 暂无本区间解读'
@@ -718,7 +932,9 @@ def render(ai, d, ui: str = "", title: str = "AI 运营分析台",
             f'onclick="genAiTop(this,\'{_AI(start)}\',\'{_AI(end)}\',\'{_AI(keys)}\')">生成本区间解读</button></div></div>')
 
     chips = "".join(f'<button type="button" onclick="askAi(this.textContent)">{_AI(q)}</button>'
-                    for q in _QUICK)
+                    for q in _QUICK_MAIN)
+    chips_more = "".join(f'<button type="button" onclick="askAi(this.textContent)">{_AI(q)}</button>'
+                         for q in _QUICK_MORE)
     js = (f"var CHAT_START={json.dumps(start)};var CHAT_END={json.dumps(end)};"
           f"var CHAT_KEYS={json.dumps(keys)};")
 
@@ -763,6 +979,8 @@ def render(ai, d, ui: str = "", title: str = "AI 运营分析台",
       </div>
       <div class="chatlog" id="chatlog"></div>
       <div class="chips">{chips}</div>
+      <details class="chips-more"><summary>更多快捷提问（{len(_QUICK_MORE)}）</summary>
+        <div class="cl">{chips_more}</div></details>
       <button id="jumpBtn" class="jumpbtn" style="display:none" type="button" onclick="jumpBottom()">↓ 回到底部</button>
       <div class="chatbox">
         <textarea id="chatq" placeholder="例如：定向人群要不要开？开的话怎么设溢价？（Ctrl/⌘+Enter 发送）"

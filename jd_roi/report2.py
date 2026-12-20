@@ -2190,7 +2190,7 @@ def _ai_block(ai, d, link: bool = True, default_open: bool = False) -> str:
         if x.get("expected"):
             bits.append(f'<div class="b"><b>预期：</b>{_e(str(x.get("expected")))}</div>')
         pcs.append('<div class="aip">' + "".join(bits) + '</div>')
-    pc_block = (f'<details class="aidt" open><summary>今日调计划（待人工确认 · {len(pcs)} 条）</summary>'
+    pc_block = (f'<details class="aidt"{opn}><summary>今日调计划（待人工确认 · {len(pcs)} 条）</summary>'
                 f'{"".join(pcs)}</details>' if pcs else "")
 
     ps = []

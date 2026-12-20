@@ -529,7 +529,8 @@ SYSTEM = """你是资深京东快车（搜索广告）投放操盘手。你的�
     文字简短（evidence/why 各 ≤60 字），避免整份 JSON 被截断；
   * 若你认为某条规则判断不对（例如成本口径可疑），把它降级为「继续观察」并说明理由，
     但 `review.notes` 里的数据异常必须原样提示，不能装作没看见；
-  * `review.actions` 为空时，`plan_changes` 才可以为空。
+  * `review.actions` 为空时，`plan_changes` 才可以为空；
+  * `review.hold`（刚调过、观察期内）与 `review.stopped`（已暂停/已止血）里的计划**不要**给动作。
 - 【只给待审建议】不要发号施令，只给**待人工审阅**的建议（不必输出 confirm 字段）。
 - 【课程硬规则必须落地】方法论里的《1小时吃透快车》规则不是背景知识，必须在下列字段里被引用：
   * `quality_diagnosis`：按「基础质量分 / 相关性 / 创意质量分 / 转化质量分」四项拆，
@@ -1180,19 +1181,23 @@ DAILY_SYSTEM = """你是资深京东快车投放操盘手。输入是**规则层
   - `kpis`：区间花费/成交/ROI/保本线/P0P1P2 数量/预计止损；
   - `actions`：该不该动、动哪条、动多少（由规则层按保本 ROI、预算利用率、SKU/词分层算出）；
   - `plan_flags`：计划当前状态（花费/ROI/保本/预算/利用率/状态）；
-  - `recent_ops`：最近的人工操作（改预算/改价/暂停等），用来判断「刚调过先别动」；
+  - `hold`：规则层已核对「近 3 天刚人工调过、在观察期内」的计划，**不要**给动作；
+  - `stopped`：已暂停 / 连续无花费 = 已止血的计划，**不要**给动作；
+  - `recent_ops`：最近的人工操作（改预算/改价/暂停等）；
   - `notes`：数据口径异常（成本存疑、SPU 未拆分等）。
 
 任务：把 `actions` 转成**今天可直接执行、待人工确认**的调计划建议。
 硬性规则：
 1. 【不新增方向】只对输入 `actions` 里的对象给动作，不自己发明新的计划级动作；可合并同计划的多条。
 2. 【保留数字】优先级、预算幅度、目标 ROI、出价幅度、否定词、SKU ID 必须保留输入里的数值，不许改。
-3. 【覆盖 P0】`actions` 里所有 P0 都必须在 `plan_changes` 里出现（通常 ≤12 条）；P1 只挑最重要的 2~3 条，
-   合计 ≤15 条；同一计划已有 P0 暂停/收缩动作时，不再重复列它下面的 SKU 级动作。
-4. 【与近期操作冲突就 hold】若某动作对应的计划在 `recent_ops` 里 1~2 天内刚调过，把它挪到 `hold`
-   并写明「刚调过，先观察满 3 天」，不要重复建议。
+3. 【覆盖 P0】`actions` 里所有 P0 都必须在 `plan_changes` 里出现（通常 ≤10 条）；P1 只挑最重要的 2~3 条，
+   合计 ≤12 条；同一计划已有 P0 暂停/收缩动作时，不再重复列它下面的 SKU 级动作。
+4. 【hold / stopped 不要给动作】规则层已经把「刚调过（观察期内）」放进 `hold`、把「已暂停/已止血」
+   放进 `stopped`。这两类计划**禁止**出现在 `plan_changes` 里；输出 `hold` 时直接沿用输入即可
+   （可精简为 name + reason），不要自己新造对它们的动作。
 5. 【数据异常必须保留】`notes` 里的成本存疑 / SPU 未拆分等，要写进 `risks`，不能当作没看见。
 6. 【简短】每条 evidence/why 各 ≤60 字，params 用一句话写清具体数值；总输出 ≤2400 字。
+   汇总金额只能直接引用 `kpis.bleedPerDay` 或单个动作的 expected，**不要自己重新求和/估算**。
 7. 只输出一个 JSON 对象，符合 schema，不要任何额外文字。
 """
 
@@ -1273,10 +1278,20 @@ def validate_daily(advice: dict, ctx: dict) -> dict:
         plan_names.add(str(p.get("name") or ""))
     issues, warnings = [], []
     changes = advice.get("plan_changes") or []
+    # 规则层核对结果：已暂停/已止血、观察期内（刚调过）的计划都不该再被下动作
+    hold_ids = {str(h.get("campaignId")) for h in (ctx.get("hold") or []) if h.get("campaignId")}
+    hold_names = {str(h.get("planName") or "") for h in (ctx.get("hold") or []) if h.get("planName")}
+    stop_ids = {str(x.get("campaignId")) for x in (ctx.get("stopped") or []) if x.get("campaignId")}
+    stop_names = {str(x.get("planName") or "") for x in (ctx.get("stopped") or []) if x.get("planName")}
     for x in changes:
         cid = str(x.get("campaignId") or "")
+        nm = str(x.get("name") or x.get("target") or "")
         if cid and cid not in plan_ids and cid not in plan_names:
             issues.append(f"plan_changes 引用了不存在的 campaignId={cid}（{x.get('name')}）")
+        if cid in stop_ids or nm in stop_names:
+            warnings.append(f"「{nm or cid}」已暂停/已止血，不应再给动作")
+        elif cid in hold_ids or nm in hold_names:
+            warnings.append(f"「{nm or cid}」在观察期内（刚调过），不建议重复下动作")
         act = str(x.get("action") or "")
         if act and not any(k in act for k in _DAILY_ACT_VERBS):
             warnings.append(f"动作「{act}」不在约定枚举里，请人工确认")

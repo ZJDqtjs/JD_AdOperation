@@ -36,6 +36,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -50,6 +51,12 @@ _ZERO_ORDER_COST_PER_DAY = 5.0    # 0 单但日均花费超过此值 = 吸血
 _LOW_UTIL = 60.0                  # 预算利用率低于此值 = 花不出去
 _HIGH_UTIL = 92.0                 # 高于此值 = 预算打满
 _OVER_UTIL = 108.0                # 高于此值 = 超投
+_OBSERVE_DAYS = 3                 # 人工调整后至少观察 3 天再动手（课程：至少跑 3~4 天）
+_OP_KIND_LABEL = {
+    "bid": "调出价/目标投产比", "budget": "改预算", "status": "改计划状态",
+    "negative": "加否定词", "blacklist": "改商品黑名单", "keyword": "改关键词",
+    "creative": "改创意/商品", "create": "新建计划", "delete": "删除计划", "other": "调整",
+}
 
 # 动作代码 → 中文（展示与 AI 共用，避免两套词）
 ACTION_LABEL = {
@@ -93,13 +100,17 @@ def _days_of(data: dict) -> int:
 
 # ---------------------------------------------------------------- 预算利用率
 def budget_usage(account: str, start: str, end: str) -> dict:
-    """从按天计划行还原「每个计划的日预算 / 利用率 / 在投状态」。
+    """从按天计划行还原「每个计划的日预算 / 利用率 / 在投状态 / 连续无花费天数」。
 
     京准通计划行的 `costProgress` 就是预算消耗百分比；`budget` 是日预算。
-    取区间内**最后一个有花费的天**作为「当前状态」，避免拿已停投的旧行说事。
+    - `day`：该计划在区间内最后一天有行的日期（含 0 花费的行）；
+    - `status`：该天京准通给的计划状态（"2"=在投，其它=暂停/预算用完等）；
+    - `trailingZeroDays`：从区间最后一天往回数，连续没有花费的天数
+      （用来识别「早就停投 / 已止血」的计划，别再对它下动作）。
     """
+    days = ds.day_span(start, end)
     out: dict[str, dict] = {}
-    for day in ds.day_span(start, end):
+    for day in days:
         payload = ds.load_day(account, day, "jzt_campaign")
         for r in ((payload or {}).get("rows") or []):
             cid = str(r.get("campaignId") or "")
@@ -110,15 +121,124 @@ def budget_usage(account: str, start: str, end: str) -> dict:
             budget = _f(r.get("budget")) or (_f(r.get("dayBudget")))
             if not budget and cost > 0 and prog > 0:
                 budget = cost / (prog / 100.0)
-            if cost <= 0 and prog <= 0 and not budget:
+            e = out.setdefault(cid, {"costs": {}})
+            e["costs"][day] = cost
+            if day >= e.get("day", ""):
+                e.update({"day": day, "cost": cost, "progress": prog,
+                          "budget": round(budget, 2) if budget else 0.0,
+                          "status": r.get("status"),
+                          "statusLabel": "在投" if str(r.get("status")) == "2" else "已暂停",
+                          "name": r.get("campaignName") or ""})
+    for cid, e in out.items():
+        costs = e.pop("costs", {})
+        last_spend = max([d for d, c in costs.items() if c > 0], default="")
+        zero = 0
+        for d in reversed(days):
+            if d > (e.get("day") or ""):        # 计划行已消失的天，也算没花钱
+                zero += 1
                 continue
-            prev = out.get(cid) or {}
-            if not prev or day >= prev.get("day", ""):
-                out[cid] = {"day": day, "cost": cost, "progress": prog,
-                            "budget": round(budget, 2) if budget else 0.0,
-                            "status": r.get("status"),
-                            "statusLabel": "在投" if str(r.get("status")) == "2" else "已暂停"}
+            if costs.get(d, 0) > 0:
+                break
+            zero += 1
+        e["lastSpendDay"] = last_spend
+        e["trailingZeroDays"] = zero
     return out
+
+
+# ---------------------------------------------------------------- 人工操作核对
+def _parse_rename(detail: str) -> tuple[str, str]:
+    """从「修改计划名称」日志里取 (旧名, 新名)。"""
+    s = str(detail or "")
+    m = re.search(r"由[“\"']?(.+?)[”\"']?修改为[“\"']?(.+?)[”\"']?\s*$", s)
+    if not m:
+        return "", ""
+    return m.group(1).strip(" 【】“”\"'"), m.group(2).strip(" 【】“”\"'")
+
+
+def rename_aliases(data: dict) -> dict:
+    """计划改名历史：{旧名: 新名}。用来把 SKU 表/词表里的旧计划名对齐到当前名。"""
+    alias: dict[str, str] = {}
+    for op in (data.get("ops") or []):
+        c = str(op.get("content") or "")
+        if "修改计划名称" not in c and "计划名称" not in c:
+            continue
+        old, new = _parse_rename(op.get("detail") or "")
+        if old and new and old != new:
+            alias[old] = new
+    return alias
+
+
+def _alias_resolve(name: str, alias: dict) -> str:
+    seen = set()
+    cur = str(name or "")
+    while cur in alias and cur not in seen:
+        seen.add(cur)
+        cur = alias[cur]
+    return cur
+
+
+def recent_plan_ops(data: dict, end: str, observe_days: int = _OBSERVE_DAYS) -> dict:
+    """{(账号, campaignId): 观察期内最近一次人工操作}。
+
+    口径：end 前 observe_days 天内、人工做的、会影响投放效果的操作（改出价/目标投产比、
+    改预算、改状态、拉黑 SKU、否定词、新建计划…）。这类计划刚动过，按方法论
+    「至少跑 3~4 天再调」→ 应进入「先观察」，不再重复给动作。
+    """
+    out: dict = {}
+    try:
+        end_d = _dt.date.fromisoformat(str(end))
+    except (TypeError, ValueError):
+        return out
+    useful = {"bid", "budget", "status", "negative", "blacklist", "keyword", "creative", "create"}
+    for op in (data.get("adjustments") or []):
+        if not op.get("manual") or op.get("kind") not in useful:
+            continue
+        day = str(op.get("day") or "")
+        if not day:
+            continue
+        try:
+            gap = (end_d - _dt.date.fromisoformat(day)).days
+        except ValueError:
+            continue
+        if gap < 0 or gap >= observe_days:
+            continue
+        cid = str(op.get("campaignId") or "")
+        if not cid:
+            continue
+        key = (op.get("account"), cid)
+        prev = out.get(key)
+        if not prev or day >= str(prev.get("day") or ""):
+            out[key] = op
+    return out
+
+
+def _short_val(s: str) -> str:
+    v = str(s or "").strip().strip("｜|").strip("“”\"' ")
+    v = re.sub(r"^(?:期望成交投产比|目标成交投产比|目标投产比|统一日预算|每日预算|日预算)[：:]\s*", "", v)
+    return v.strip("｜| ")
+
+
+def _op_desc(op: dict) -> str:
+    """把操作压成一句短话：「调出价/目标投产比 4.80→5.10」。"""
+    kind = str(op.get("kind") or "")
+    label = _OP_KIND_LABEL.get(kind, "调整")
+    content = str(op.get("content") or "")
+    detail = str(op.get("detail") or "")
+    if kind == "status" and "创意" in content:
+        label = "改创意状态"
+    m = re.search(r"由[“\"']?(.+?)[”\"']?修改为[“\"']?(.+?)[”\"']?\s*$", detail)
+    if m:
+        a, b = _short_val(m.group(1)), _short_val(m.group(2))
+        # 只保留简短取值（如 4.80→5.10）；「自动提升预算」这类长配置串退回只报类别
+        if a and b and len(a) <= 16 and len(b) <= 16:
+            return f"{label} {a}→{b}"
+    if kind == "blacklist":
+        return f"{label}（已拉黑部分 SKU）"
+    if kind == "status":
+        mm = re.search(r"(暂停|有效|启动|预算用完)", detail)
+        if mm and "暂停" in mm.group(1):
+            return f"{label}（已暂停）"
+    return label
 
 
 # ---------------------------------------------------------------- 主流程
@@ -149,8 +269,15 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
     actions: list[dict] = []
     plan_rows: list[dict] = []
     sku_rows: list[dict] = []
+    hold_list: list[dict] = []          # 规则层已核对：刚调过/观察期内，先不动
+    stopped_list: list[dict] = []       # 已暂停 / 连续多天无花费 = 已止血，不再下动作
     notes: list[str] = []
     seen_plan_action: set[tuple[str, str]] = set()
+    alias = rename_aliases(data)
+    recent_map = recent_plan_ops(data, end) if end else {}
+    if meta.get("costUnranged"):
+        notes.append("成本口径异常：本轮成本表未按所选区间（用了整表历史均价），保本 ROI 可能有偏差——"
+                     "先别按它下止损动作，等成本表按区间刷新后再看。")
 
     # 成本口径异常：单件成本明显高于售价（gross 低于售价一半或毛利率 < -50%）。
     # 这类 SKU 的「保本线」是错的，不能据此让用户拉黑/暂停，只能先让他核对成本。
@@ -220,6 +347,43 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
             "budget": budget, "budgetUtil": round(util, 1) if util else None,
             "costMapped": bool(p.get("costMapped")), "costSuspect": plan_suspect,
         })
+        row = plan_rows[-1]
+
+        # 0) 先核对现实：
+        #    a) 最新状态不是「在投」（已暂停/预算用完…）→ 已经止血，不再给动作；
+        #    b) 连续 3 天以上没花费 → 视为已停投。
+        zero_days = int(u.get("trailingZeroDays") or 0)
+        paused = bool(u) and str(u.get("status")) != "2"
+        if paused or zero_days >= 3:
+            why = (f"最新状态：{status or '已暂停'}（{u.get('day') or '—'}）" if paused
+                   else f"近 {zero_days} 天无花费（已停投）")
+            stopped_list.append({
+                "campaignId": cid, "planName": name, "account": acct,
+                "accountLabel": acct_labels.get(acct, acct), "type": plan_type,
+                "reason": why, "cost": round(cost, 1), "roi": round(roi, 2),
+            })
+            row["stopped"] = why
+            continue
+
+        # 0.5) 观察期内刚人工调过（改目标投产比/预算/出价/拉黑 SKU/新建…）：
+        #      按「至少跑 3~4 天再调」，列入先观察，不重复下动作（避免把止血动作再说一遍）
+        op = recent_map.get((acct, cid))
+        if op:
+            op_day = str(op.get("day") or "")
+            hold_until = (_dt.date.fromisoformat(op_day)
+                          + _dt.timedelta(days=_OBSERVE_DAYS)).isoformat()
+            desc = _op_desc(op)
+            reason = (f"{op_day[5:]} 已{desc}，先观察满 {_OBSERVE_DAYS} 天"
+                      f"（至 {hold_until[5:]}）")
+            hold_list.append({
+                "campaignId": cid, "planName": name, "account": acct,
+                "accountLabel": acct_labels.get(acct, acct), "type": plan_type,
+                "opDay": op_day, "opKind": op.get("kind"), "opDesc": desc,
+                "holdUntil": hold_until, "reason": reason,
+                "cost": round(cost, 1), "roi": round(roi, 2),
+            })
+            row["hold"] = reason
+            continue
 
         base = {"account": acct, "accountLabel": acct_labels.get(acct, acct),
                 "campaignId": cid, "planName": name, "targetType": "计划",
@@ -289,6 +453,13 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
                           "先把预算砍半、把目标投产比抬到保本线之上，观察 3 天。")
                 expected = f"预计减少失血 ¥{_money(daily_cost * 0.5)}/天"
                 impact = daily_cost
+            elif below_before and roi1 > 0 and roi > roi1:
+                pri, code, act = "P1", "observe", "继续观察（ROI 环比回升）"
+                params = {"days": 3, "note": "ROI 环比回升但仍低于保本，先观察 2~3 天；不回升再收缩"}
+                reason = ("上一期也低于保本，但本期 ROI 环比回升：说明调整在起效，"
+                          "按「至少跑 3~4 天再调」先观察，避免来回折腾把数据打断。")
+                expected = "3 天内 ROI 回到保本线以上"
+                impact = daily_cost * 0.3
             elif below_before:
                 pri, code, act = "P0", "pause_plan", "暂停或重构"
                 params = {"mode": "暂停", "rebuild": "保留高效词/人群，新建小预算计划重跑"}
@@ -374,6 +545,8 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
                  "expected": "让该计划用上 SKU 自己的保本线"}, 0)
 
     # ---------- SKU 级 ----------
+    hold_stop_names = {x.get("planName") for x in (hold_list + stopped_list) if x.get("planName")}
+    active_names = {r["name"] for r in plan_rows if not r.get("hold") and not r.get("stopped")}
     seen_sku = set()
     sku_candidates = [s for s in (data.get("skus") or [])
                       if not str(s.get("skuId") or "").startswith("spu:")]
@@ -394,7 +567,13 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
             continue
         acct = accts[0] if accts else ""
         name = (s.get("name") or sid)[:40]
-        plan_name = ((s.get("plans") or [None])[0]) or ""
+        # SKU 表里的计划名可能是改名前旧名（娃娃菜→四合一+西兰苔）：先对齐到当前名
+        rel_plans = [_alias_resolve(str(x), alias) for x in (s.get("plans") or [])]
+        # 关联计划全部已暂停/在观察期 → 不对这个 SKU 下动作（计划层面已处理/已止血）
+        if rel_plans and all(x in hold_stop_names for x in rel_plans):
+            continue
+        plan_name = (next((x for x in rel_plans if x in active_names), "")
+                     or (rel_plans[0] if rel_plans else ""))
         sku_rows.append({"skuId": sid, "name": name, "account": acct,
                          "accountLabel": acct_labels.get(acct, acct),
                          "cost": round(cost, 1), "ord": ord_, "roi": round(roi, 2),
@@ -455,8 +634,11 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
     for acct, by_win in words_root.items():
         if keys and acct not in keys:
             continue
-        for pname, pv in ((by_win or {}).get("w2") or {}).items():
+        for raw_name, pv in ((by_win or {}).get("w2") or {}).items():
             # words 的键是计划名（搜索词接口只返回 campaignName），要换回真实 campaignId
+            pname = _alias_resolve(str(raw_name), alias)
+            if pname in hold_stop_names:
+                continue                      # 计划已暂停/在观察期，不再给词级动作
             plan_type = plan_type_by_name.get(pname) or ""
             cid = plan_id_by_name.get(pname) or ""
             bank = (pv or {}).get("sw") or (pv or {}).get("kw") or []
@@ -587,8 +769,12 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
             "p2": sum(1 for a in sorted_actions if a.get("priority") == "P2"),
             "bleedPerDay": round(bleed, 1),
             "costPerDay": round(cost_sum / days, 1) if days else 0,
+            "hold": len(hold_list),
+            "stopped": len(stopped_list),
         },
         "actions": sorted_actions,
+        "hold": hold_list,
+        "stopped": stopped_list,
         "plans": sorted(plan_rows, key=lambda x: -x["cost"]),
         "skus": sorted(sku_rows, key=lambda x: -x["cost"])[:30],
         "notes": notes,
@@ -646,6 +832,10 @@ def compact(review: dict, max_actions: int = 10, max_plans: int = 12) -> dict:
         })
     return {"range": review.get("range"), "kpis": review.get("kpis"),
             "actions": acts, "plan_flags": flags, "notes": review.get("notes") or [],
+            "hold": [{"campaignId": h.get("campaignId"), "name": h.get("planName"),
+                      "reason": h.get("reason")} for h in (review.get("hold") or [])[:12]],
+            "stopped": [{"campaignId": x.get("campaignId"), "name": x.get("planName"),
+                         "reason": x.get("reason")} for x in (review.get("stopped") or [])[:12]],
             "caliber": review.get("caliber")}
 
 
@@ -668,13 +858,18 @@ def ai_context(review: dict, data: dict | None = None, *, p0_cap: int = 12,
         "reason": a.get("reason"), "expected": a.get("expected"),
     } for a in picked]
     flags = []
+    held = {h.get("campaignId"): h.get("reason") for h in (review.get("hold") or [])}
+    stopped = {x.get("campaignId"): x.get("reason") for x in (review.get("stopped") or [])}
     for p in (review.get("plans") or [])[:15]:
+        cid = p.get("campaignId")
         flags.append({
-            "campaignId": p.get("campaignId"), "name": p.get("name"),
+            "campaignId": cid, "name": p.get("name"),
             "account": p.get("account"), "type": p.get("type"), "status": p.get("status"),
             "cost": p.get("cost"), "dailyCost": p.get("dailyCost"), "roi": p.get("roi"),
             "breakeven": p.get("breakeven"), "budget": p.get("budget"),
             "budgetUtil": p.get("budgetUtil"), "ord": p.get("ord"),
+            **({"hold": held[cid]} if cid in held else {}),
+            **({"stopped": stopped[cid]} if cid in stopped else {}),
         })
     ops = []
     for op in ((data or {}).get("adjustments") or [])[-8:]:
@@ -683,6 +878,12 @@ def ai_context(review: dict, data: dict | None = None, *, p0_cap: int = 12,
                     "after_roi": (op.get("after") or {}).get("roi")})
     return {"range": review.get("range"), "kpis": review.get("kpis"),
             "actions": acts, "plan_flags": flags, "recent_ops": ops,
+            "hold": [{"campaignId": h.get("campaignId"), "planName": h.get("planName"),
+                      "opDay": h.get("opDay"), "reason": h.get("reason")}
+                     for h in (review.get("hold") or [])],
+            "stopped": [{"campaignId": x.get("campaignId"), "planName": x.get("planName"),
+                         "reason": x.get("reason")}
+                        for x in (review.get("stopped") or [])],
             "notes": review.get("notes") or [], "caliber": review.get("caliber")}
 
 
@@ -731,6 +932,16 @@ def to_markdown(review: dict) -> str:
         L.append(f"- 依据：{a.get('reason')}")
         if a.get("expected"):
             L.append(f"- 预期：{a.get('expected')}")
+        L.append("")
+    if review.get("hold"):
+        L += ["## 先观察（刚调过 / 观察期内，不重复下动作）", ""]
+        for h in review["hold"]:
+            L.append(f"- {h.get('planName')}（{h.get('campaignId')}）：{h.get('reason')}")
+        L.append("")
+    if review.get("stopped"):
+        L += ["## 已止血 / 已暂停（不再给动作）", ""]
+        for x in review["stopped"]:
+            L.append(f"- {x.get('planName')}（{x.get('campaignId')}）：{x.get('reason')}")
         L.append("")
     if review.get("notes"):
         L += ["## 数据提示", ""] + [f"- {x}" for x in review["notes"]] + [""]

@@ -1188,13 +1188,41 @@ def swa_rows(accts):
 
 
 # ---------------- 计划级 ----------------
-def plan_rows(accts, model, skus=None):
+def _latest_plan_names(accts, end=None) -> dict:
+    """{(账号, campaignId): 最新计划名}：从 end 往前找最近一天有数据的计划行。
+
+    窗口按天聚合时会把同一计划多天的行合成一条、名字取窗口第一天——
+    计划中途改过名（如 娃娃菜→娃娃菜+西兰苔→四合一+西兰苔）就会显示旧名，
+    所以这里用最后一天的行覆盖成最新名字。
+    """
+    from . import dailystore as dstore
+    out: dict = {}
+    if not end:
+        return out
+    day = str(end)
+    for _ in range(7):
+        hit = False
+        for a in accts:
+            payload = dstore.load_day(a["key"], day, "jzt_campaign")
+            for r in ((payload or {}).get("rows") or []):
+                cid = str(r.get("campaignId") or "")
+                if cid and r.get("campaignName"):
+                    out[(a["key"], cid)] = r.get("campaignName")
+                    hit = True
+        if hit:
+            break
+        day = (_dt.date.fromisoformat(day) - _dt.timedelta(days=1)).isoformat()
+    return out
+
+
+def plan_rows(accts, model, skus=None, end=None):
     """计划级分层。计划可能同时投多个 SKU，所以保本线用「该计划内各 SKU 按成交额加权的毛利率」，
     而不是全店一条线；SKU 里查不到的部分才落回全店毛利率。返回 (out, beOfPlan)。"""
     marginOf = {s["skuId"]: _f(s.get("margin")) for s in (skus or [])}
     srcOf = {s["skuId"]: (s.get("costSource") or "store") for s in (skus or [])}
     spumap = spu_sku_maps(accts)
     planmap = plan_sku_maps(accts)
+    latestNames = _latest_plan_names(accts, end)
     skuAmt = defaultdict(dict)        # (account, campaignId) -> {skuId: 成交额}
     planBe = {}
     out = []
@@ -1228,7 +1256,12 @@ def plan_rows(accts, model, skus=None):
                 cid = str(r.get("campaignId"))
                 e = ids.setdefault(cid, {"campaignId": cid, "name": r.get("campaignName"),
                                          "type": _i(r.get("campaignType")), "wins": {}})
-                e["name"] = e["name"] or r.get("campaignName")
+                # 计划改过名（如 娃娃菜→娃娃菜+西兰苔→四合一+西兰苔）时取**最新**的名字：
+                # 窗口按 w0→w2 遍历，后面的覆盖前面的
+                if r.get("campaignName"):
+                    e["name"] = r.get("campaignName")
+                if r.get("campaignType") is not None:
+                    e["type"] = _i(r.get("campaignType"))
                 e["wins"][wk] = _metrics(r.get("impressions"), r.get("clicks"), r.get("cost"),
                                          r.get("totalOrderCnt"), r.get("totalOrderSum"),
                                          r.get("totalCartCnt"))
@@ -1236,6 +1269,8 @@ def plan_rows(accts, model, skus=None):
                 cid = str(r.get("campaignId"))
                 e = ids.setdefault(cid, {"campaignId": cid, "name": r.get("campaignName"),
                                          "type": None, "wins": {}})
+                if r.get("campaignName"):
+                    e["name"] = r.get("campaignName")
                 e["jstWins"] = e.get("jstWins") or {}
                 e["jstWins"][wk] = _metrics(r.get("impressions"), r.get("clicks"), r.get("cost"),
                                             r.get("totalOrderCnt"), r.get("totalOrderSum"),
@@ -1244,11 +1279,15 @@ def plan_rows(accts, model, skus=None):
                 cid = str(r.get("campaignId"))
                 e = ids.setdefault(cid, {"campaignId": cid, "name": r.get("campaignName"),
                                          "type": None, "wins": {}})
+                if r.get("campaignName"):
+                    e["name"] = r.get("campaignName")
                 # 快车关键词计划兜底认类型（targetingType=2=关键词），
                 # 免得概览(jzt) 缺 campaignType 时被归进「其他」
                 if e.get("type") is None and _i(r.get("targetingType")) == 2:
                     e["type"] = 2
         for cid, e in ids.items():
+            if latestNames.get((k, cid)):
+                e["name"] = latestNames[(k, cid)]
             for wk in WKEYS:
                 e["wins"].setdefault(wk, _empty())
                 if e.get("jstWins"):
@@ -1410,6 +1449,8 @@ def _op_kind(content, detail):
         return "delete"
     if "创建计划" in c:
         return "create"
+    if "黑名单" in c or "黑名单" in d:
+        return "blacklist"
     if "暂停" in d or "状态修改" in c:
         return "status"
     if "否定词" in c or "否定" in d:
@@ -1480,6 +1521,15 @@ def adjustments(accts, ops, plans, windows=None, span_from=None, span_to=None):
     planIdx = {}
     for p in plans:
         planIdx[(p["account"], p["campaignId"])] = p
+    # 全站智能（153）的操作日志里 actionObjectId 是 **SPU id**，不是 campaignId；
+    # 用「计划→SPU」映射把它对回计划，否则调目标投产比/拉黑 SKU 会挂不到计划上
+    planBySpu = {}
+    for a in accts:
+        blob = _load("spu_plan_skus", a["key"]) or {}
+        for cid, v in (blob.get("map") or {}).items():
+            spu = str((v or {}).get("spu") or "")
+            if spu:
+                planBySpu.setdefault((a["key"], spu), str(cid))
 
     out = []
     for op in ops:
@@ -1496,9 +1546,13 @@ def adjustments(accts, ops, plans, windows=None, span_from=None, span_to=None):
         acct = next((a for a in accts if a["key"] == op["account"]), None)
         if not acct:
             continue
-        # 通过 campaignId 匹配；否则用名称匹配
+        # 通过 campaignId 匹配；153 计划先按 SPU 映射对回；否则用名称匹配
         cid, pname = op["targetId"], op["target"]
         p = planIdx.get((op["account"], cid))
+        if not p:
+            alt = planBySpu.get((op["account"], cid))
+            if alt:
+                p = planIdx.get((op["account"], alt))
         if not p:
             p = next((x for x in plans if x["account"] == op["account"] and
                       (x["name"] == pname or (pname and pname in (x["name"] or ""))
@@ -1510,9 +1564,9 @@ def adjustments(accts, ops, plans, windows=None, span_from=None, span_to=None):
             s_hi = (dd + _dt.timedelta(days=8)).isoformat()
         else:
             s_lo = s_hi = ""
-        series = _daily_series(op["account"], cid, s_lo, s_hi) if day else {}
-        if not series and p is not None and day:
-            series = _daily_series(op["account"], p["campaignId"], s_lo, s_hi)
+        series = {}
+        if day:
+            series = _daily_series(op["account"], (p or {}).get("campaignId") or cid, s_lo, s_hi)
         win = None
         if series and day:
             d0 = _dt.date.fromisoformat(day)
@@ -1581,6 +1635,12 @@ def _judge(op, before, after, plan):
                                 f"ROI {before['roi']} → {after['roi']}")
             return "存疑", f"重启后 ROI {before['roi']} → {after['roi']}，尚未达到保本 {be}"
         return "待观察", f"状态变更后 ROI {before['roi']} → {after['roi']}"
+    if kind == "blacklist":
+        if after["roi"] >= be:
+            return "正确", f"拉黑 SKU 后 ROI {before['roi']} → {after['roi']}，已达保本 {be}"
+        if dr > 0:
+            return "有效但不彻底", f"拉黑 SKU 后 ROI 提升 {dr:+.2f}（{before['roi']} → {after['roi']}），仍低于保本 {be}"
+        return "待观察", f"拉黑 SKU 后 ROI {before['roi']} → {after['roi']}（保本 {be}）"
     if kind == "negative":
         if before["roi"] < be and after["roi"] >= be:
             return "正确", f"否定后 ROI {before['roi']} → {after['roi']}，由亏转平"
@@ -2032,7 +2092,7 @@ def build(start=None, end=None, windows=None, accounts=None):
         costs = settings.load_costs()
     totals = {a["key"]: account_totals(a) for a in active}
     skus, no_ad = sku_rows(active, model, costs)
-    plans, planBe = plan_rows(active, model, skus)
+    plans, planBe = plan_rows(active, model, skus, end=win2[2])
     beByName = {(p["account"], p["name"]): _f(p.get("breakeven")) for p in plans}
     ops = op_rows(active, wins[0][1], win2[2])
     words = word_rows(active, model, beByName)
