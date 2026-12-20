@@ -3850,7 +3850,9 @@ def api_activity_config_get():
     hints = activity.account_activity_hints()
     return JSONResponse(
         {"ok": True, "accounts": hints,
-         "enabled": activity.get_scrape_account_keys(), "total": len(hints)},
+         "enabled": activity.get_scrape_account_keys(),
+         "autoRealtime": activity.get_auto_realtime(),
+         "total": len(hints)},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -3862,12 +3864,17 @@ async def api_activity_config_set(request: Request):
     except Exception:  # noqa: BLE001
         body = {}
     keys = body.get("accounts") if isinstance(body, dict) else []
+    auto_rt = body.get("autoRealtime") if isinstance(body, dict) and "autoRealtime" in body else None
     try:
-        saved = activity.set_scrape_account_keys(keys if isinstance(keys, list) else [])
+        saved = activity.set_scrape_account_keys(
+            keys if isinstance(keys, list) else [],
+            auto_realtime=bool(auto_rt) if auto_rt is not None else None,
+        )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     total = len(settings.ad_accounts())
-    return JSONResponse({"ok": True, "accounts": saved, "total": total})
+    return JSONResponse({"ok": True, "accounts": saved,
+                         "autoRealtime": activity.get_auto_realtime(), "total": total})
 
 
 @app.post("/api/activity/run")
@@ -4053,9 +4060,10 @@ details.pwfold .pwfold-body{margin-top:10px;padding-top:10px;border-top:1px soli
 .skday.today .top b{color:#c0272d}
 .skst{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .skst-active{background:#fdeaea;color:#c0272d;border:1px solid #f6c9c9}
+.skst-preview,.skst-preview_today{background:#fff4e5;color:#b45309;border:1px solid #f5c88a}
 .skst-today{background:#fff0e6;color:#c4511a;border:1px solid #f4cfb8}
 .skst-pending{background:#fffaf0;color:#9a6700;border:1px dashed #e2c574}
-.skst-missed{background:var(--soft);color:var(--muted2);border:1px solid var(--hair);text-decoration:line-through}
+.skst-missed{background:var(--soft);color:var(--muted2);border:1px solid var(--hair)}
 .skst-tomorrow{background:#fef7e6;color:#a86b08;border:1px solid #f1dfae}
 .skst-upcoming{background:var(--soft);color:var(--muted);border:1px solid var(--hair)}
 .skprobe-mini{padding:1px 6px;border-radius:4px;border:1px solid var(--hair);background:var(--canvas);
@@ -4124,7 +4132,7 @@ var INIT = window.PW_INIT || {};
 var API = INIT.api || '/api/price';
 var DAYS = [], ROWS = [], TOT = {}, SEL = null, LAST = null, CH = null, MCH = null;
 var RT = null, SNAP = null, PROBE_BUSY = false;
-var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '';
+var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '', SK_SORT = {k:'eta', d:1};
 var WATCH_LIST = (INIT.watchlist || []).slice(), WATCH_SET = {};
 WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
 var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
@@ -4294,9 +4302,13 @@ function priceTags(r){
   var usk = r.unionSeckill || {};
   var psk = r.probeSeckill || {};
   var hasSk = !!(usk.on || psk.on || (r.probeBadges || []).some(function(b){ return b && b.key === 'seckill'; }));
+  var hasPreview = !hasSk && !!(usk.upcoming || psk.upcoming);
   if(hasSk){
     var skp = num(usk.price) !== null ? num(usk.price) : num(psk.price);
     out.push('<span class="pwbadge pb-seckill">秒杀' + (skp !== null ? (' ¥'+fx(skp,2)) : '') + '</span>');
+  } else if(hasPreview){
+    var pvp = num(usk.price) !== null ? num(usk.price) : num(psk.price);
+    out.push('<span class="pwbadge pb-coupon" title="京东商品页已挂秒杀预告（尚未开场）">秒杀预告' + (pvp !== null ? (' ¥'+fx(pvp,2)) : '') + '</span>');
   }
   var cpn = r.unionCoupon || r.probeCoupon || '';
   if(cpn){
@@ -4324,10 +4336,16 @@ function probeReason(r){
   if(acts.length) bits.push(acts.join(' + '));
   if(ms.on){
     var sp = num(ms.price);
+    var remLive = ms.endTime ? Math.max(0, (Number(ms.endTime) - Date.now()) / 1000) : Number(ms.remainSeconds || 0);
     bits.push('秒杀价 ' + (sp !== null ? money(sp) : '—')
       + (num(ms.finalPrice) !== null && num(ms.finalPrice) !== sp
           ? ('（到手 ' + money(ms.finalPrice) + '）') : '')
-      + (ms.remainSeconds ? ('，剩余 ' + fx(ms.remainSeconds / 3600, 1) + ' 小时') : ''));
+      + (remLive > 0 ? ('，距结束 ' + fx(remLive / 3600, 1) + ' 小时') : ''));
+  } else if(ms.upcoming){
+    var psp = num(ms.price);
+    var remPre = ms.startTime ? Math.max(0, (Number(ms.startTime) - Date.now()) / 1000) : Number(ms.remainSeconds || 0);
+    bits.push('秒杀预告价 ' + (psp !== null ? money(psp) : '—')
+      + (remPre > 0 ? ('，距开场 ' + fx(remPre / 3600, 1) + ' 小时') : ''));
   }
   if(pp !== null && cp !== null && cp){
     var d = pp - cp;
@@ -4578,21 +4596,56 @@ function cover(){
   $('pwCover').innerHTML = html;
 }
 
+function skRemainTxt(psk){
+  if(!psk) return '';
+  var nowMs = Date.now(), sec = 0;
+  if(psk.on){
+    sec = psk.endTime ? Math.max(0, (Number(psk.endTime) - nowMs) / 1000) : Number(psk.remainSeconds || 0);
+    if(sec <= 0) return '';
+    return sec >= 3600 ? ('距结束 ' + fx(sec / 3600, 1) + 'h') : ('距结束 ' + Math.max(1, Math.round(sec / 60)) + 'm');
+  }
+  if(psk.upcoming){
+    sec = psk.startTime ? Math.max(0, (Number(psk.startTime) - nowMs) / 1000) : Number(psk.remainSeconds || 0);
+    if(sec <= 0) return '';
+    return sec >= 3600 ? ('距开场 ' + fx(sec / 3600, 1) + 'h') : ('距开场 ' + Math.max(1, Math.round(sec / 60)) + 'm');
+  }
+  return '';
+}
+
+function skStatusLabel(sk){
+  if(!sk) return '';
+  var md = (sk.targetDate || '').slice(5);
+  if(sk.status === 'active') return (sk.probeSeckill && sk.probeSeckill.on) ? '秒杀进行中' : '今日已降价';
+  if(sk.status === 'preview_today') return '今日预告 待开场';
+  if(sk.status === 'preview') return sk.eta === 1 ? ('明日预告 ' + md) : (md + ' 预告已出');
+  if(sk.status === 'today') return '预计今日';
+  if(sk.status === 'pending') return '今日暂常规价';
+  if(sk.status === 'tomorrow') return '预计明日 ' + md;
+  if(sk.status === 'missed') return '今日未开 → ' + md;
+  if(sk.eta === 2) return '预计后天 ' + md;
+  return '预计 ' + sk.eta + '天后 ' + md;
+}
+
 function skBannerHtml(sk){
   if(!sk) return '';
-  var stTxt = sk.status === 'active' ? (sk.probeSeckill ? '实测秒杀中' : '今日已降价（命中周期）')
+  var md = (sk.targetDate || '').slice(5);
+  var stTxt = sk.status === 'active' ? ((sk.probeSeckill && sk.probeSeckill.on) ? '秒杀进行中' : '今日已降价（命中周期）')
+    : (sk.status === 'preview_today' ? ('今日秒杀预告（' + (sk.previewStartStr || '待开场') + '）')
+    : (sk.status === 'preview' ? ('官方秒杀预告已出（' + (sk.previewStartStr || md) + '）')
     : (sk.status === 'today' ? '预计今日秒杀'
     : (sk.status === 'pending' ? '今日暂常规价（晚场或轮空）'
-    : (sk.status === 'missed' ? '今日实测未开秒杀'
-    : (sk.status === 'tomorrow' ? '预计明日秒杀 ('+sk.targetDate.slice(5)+')'
-    : ('预计 '+sk.eta+' 天后秒杀 ('+sk.targetDate.slice(5)+')')))));
+    : (sk.status === 'missed' ? ('今日未开 → 下轮 ' + md)
+    : (sk.status === 'tomorrow' ? ('预计明日秒杀 (' + md + ')')
+    : ('预计 ' + sk.eta + ' 天后秒杀 (' + md + ')')))))));
+  var tgtPrice = num(sk.officialPrice) !== null ? sk.officialPrice : sk.estSeckillPrice;
+  var tgtLbl = num(sk.officialPrice) !== null ? '官方秒杀价' : '预计秒杀价';
   return '<div class="skbanner">'
     + '<span class="skst skst-'+sk.status+'">'+stTxt+'</span>'
     + '<span>周期 <b>每 '+sk.period+' 天</b>（近 '+sk.totalGaps+' 次命中 '+sk.exactHits+' 次 · '+sk.confidence+'置信度'
     + (sk.qtyRatio >= 1.2 ? (' · 销量 '+fx(sk.qtyRatio,1)+'×') : '') + '）</span>'
-    + (sk.probeVerified ? '<span class="skver">商品页秒杀已验证</span>' : '')
-    + '<span>常规价 <b>'+money(sk.normalPrice)+'</b> → 预计秒杀价 <b class="down">'+money(sk.estSeckillPrice)+'</b>（'+fx(sk.dropPct,1)+'%）</span>'
-    + (sk.status === 'active' || sk.status === 'missed' ? ('<span>下次周期 <b>'+sk.nextDate.slice(5)+'</b></span>') : '')
+    + (sk.probeVerified ? '<span class="skver">商品页已验证</span>' : '')
+    + '<span>常规价 <b>'+money(sk.normalPrice)+'</b> → '+tgtLbl+' <b class="down">'+money(tgtPrice)+'</b>（'+fx(sk.dropPct,1)+'%）</span>'
+    + '<span>下轮周期 <b>'+esc((sk.nextDate||'').slice(5))+'</b></span>'
     + '</div>';
 }
 
@@ -4658,15 +4711,18 @@ function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk,
         realPrices.push(null);
         coupons.push('');
         qtys.push(null);
-        predSeries.push(sk.futureDates.indexOf(ndStr) >= 0 ? sk.estSeckillPrice : null);
+        predSeries.push(sk.futureDates.indexOf(ndStr) >= 0
+          ? ((ndStr === sk.targetDate && num(sk.officialPrice) !== null) ? sk.officialPrice : sk.estSeckillPrice)
+          : null);
       }
     }
     sk.futureDates.forEach(function(fd){
       var idx = allDays.indexOf(fd);
       if(idx >= 0){
         if(fd > lastDayStr){
-          markLines.push({xAxis: idx, lineStyle:{type:'dashed', color:'#e07a38', width:1.5},
-            label:{formatter:'预计秒杀 '+fd.slice(5), position:'insideEndTop', fontSize:10, color:'#c4511a'}});
+          var isOffPrev = (fd === sk.targetDate && (sk.status === 'preview' || sk.status === 'preview_today'));
+          markLines.push({xAxis: idx, lineStyle:{type: isOffPrev ? 'solid' : 'dashed', color:'#e07a38', width:1.5},
+            label:{formatter:(isOffPrev ? '官方预告 ' : '预计秒杀 ') + fd.slice(5), position:'insideEndTop', fontSize:10, color:'#c4511a'}});
         }
       }
     });
@@ -4876,11 +4932,20 @@ function loadForecast(acc){
         + '（高置信 <b>' + cnt(sm.high) + '</b> 个 · 商品页已验证 <b>' + cnt(sm.verified) + '</b> 个'
         + (sm.paused ? (' · 已剔除近期改价 <b>' + cnt(sm.paused) + '</b> 个') : '') + '）'
         + '　今日 <b class="down">' + cnt(sm.today) + '</b> 个（进行中 ' + cnt(sm.active) + '）'
-        + ' · 明日 <b>' + cnt(sm.tomorrow) + '</b> 个';
+        + ' · 明日 <b style="color:#b45309">' + cnt(sm.tomorrow) + '</b> 个'
+        + (sm.tomorrowPreview ? ('（官方预告已出 ' + cnt(sm.tomorrowPreview) + '）') : '');
       var tb = $('tabBadgeSk');
       if(tb){
-        tb.textContent = sm.today ? ('今日 ' + sm.today) : String(sm.total || 0);
-        tb.className = 'pill' + (sm.today ? ' hot' : '');
+        if(sm.today){
+          tb.textContent = '今日 ' + sm.today + (sm.tomorrow ? (' · 明' + sm.tomorrow) : '');
+          tb.className = 'pill hot';
+        } else if(sm.tomorrow){
+          tb.textContent = '明日 ' + sm.tomorrow;
+          tb.className = 'pill hot';
+        } else {
+          tb.textContent = String(sm.total || 0);
+          tb.className = 'pill';
+        }
       }
       renderForecast();
     })
@@ -4893,11 +4958,14 @@ function renderForecast(){
   cal.innerHTML = (SK.calendar || []).map(function(c, idx){
     var on = (SK_DAY === c.day) ? ' on' : '';
     var td = (idx === 0) ? ' today' : '';
+    var subBits = [];
+    if(idx === 0 && c.activeCount) subBits.push('进行中 ' + c.activeCount);
+    if(c.previewCount) subBits.push('<span style="color:#b45309;font-weight:600">预告已出 ' + c.previewCount + '</span>');
+    subBits.push('高置信 ' + cnt(c.highCount));
     return '<button type="button" class="skday'+on+td+'" onclick="PW.skDay(\''+esc(c.day)+'\')">'
       + '<div class="top"><b>'+esc(c.label)+'</b><span>'+esc(c.md)+' '+esc(c.weekday)+'</span></div>'
       + '<div class="cnt">'+cnt(c.count)+'<span>个</span></div>'
-      + '<div class="sub">'+(idx===0 && c.activeCount ? ('进行中 '+c.activeCount+' · ') : '')
-      + '高置信 '+cnt(c.highCount)+'</div></button>';
+      + '<div class="sub">'+subBits.join(' · ')+'</div></button>';
   }).join('');
 
   var kw = ($('pwSkSearch') ? $('pwSkSearch').value : '').trim();
@@ -4910,7 +4978,29 @@ function renderForecast(){
     if(SK_FILTER === 'verified' && !x.probeVerified) return false;
     if(kw && !_matchQ(String(x.skuId) + ' ' + String(x.itemName), kw)) return false;
     return true;
-  });
+  }).slice();
+
+  // 默认按临近时间（eta 升序 → 进行中/官方预告优先 → 结束/开场时刻）排序，也支持点表头切换
+  if(SK_SORT && (SK_SORT.k !== 'eta' || SK_SORT.d !== 1)){
+    list.sort(function(a, b){
+      var ka = 0, kb = 0;
+      if(SK_SORT.k === 'eta'){
+        ka = Number(a.eta || 0); kb = Number(b.eta || 0);
+      } else if(SK_SORT.k === 'dropPct'){
+        ka = Number(a.dropPct || 0); kb = Number(b.dropPct || 0);
+      } else if(SK_SORT.k === 'spread'){
+        var pa = num(a.officialPrice) !== null ? a.officialPrice : a.estSeckillPrice;
+        var pb = num(b.officialPrice) !== null ? b.officialPrice : b.estSeckillPrice;
+        ka = (pa !== null && num(a.supplyGross) !== null) ? (pa - a.supplyGross) : 99999;
+        kb = (pb !== null && num(b.supplyGross) !== null) ? (pb - b.supplyGross) : 99999;
+      } else if(SK_SORT.k === 'period'){
+        ka = Number(a.period || 99); kb = Number(b.period || 99);
+      }
+      if(ka !== kb) return (ka - kb) * SK_SORT.d;
+      return (Number(a.eta || 0) - Number(b.eta || 0)) || ((Number(b.amt || 0)) - (Number(a.amt || 0)));
+    });
+  }
+
   var cntEl = $('pwSkCount');
   if(cntEl){
     cntEl.textContent = '显示 ' + list.length + ' / ' + (SK.rows || []).length + ' 个'
@@ -4920,68 +5010,110 @@ function renderForecast(){
     box.innerHTML = '<div class="pwempty">当前筛选条件下没有符合的周期秒杀 SKU。</div>';
     return;
   }
+  var arw = function(k){ return SK_SORT.k === k ? (SK_SORT.d > 0 ? ' ↑' : ' ↓') : ''; };
   box.innerHTML = '<div class="tblwrap long" style="margin-top:10px"><table><thead><tr>'
     + '<th class="l noSort">商品</th>'
-    + '<th class="l noSort">预测状态</th>'
-    + '<th class="l noSort">周期规律与依据</th>'
-    + '<th class="n noSort">常规价 / 预计秒杀价</th>'
-    + '<th class="l noSort">今日前台实测</th>'
+    + '<th class="l noSort">当前状态</th>'
+    + '<th class="l" style="cursor:pointer" onclick="PW.skSort(\'period\')" title="点击按秒杀周期天数排序">周期规律与依据' + arw('period') + '</th>'
+    + '<th class="n" style="cursor:pointer" onclick="PW.skSort(\'dropPct\')" title="点击按降价幅度排序">常规价 → 秒杀价' + arw('dropPct') + '</th>'
+    + '<th class="n" style="cursor:pointer" onclick="PW.skSort(\'spread\')" title="点击按秒杀价-采购价排序（越小力度越大）">采购价 / 毛利空间' + arw('spread') + '</th>'
+    + '<th class="l noSort">今日商品页实测</th>'
     + '<th class="l noSort">近期历史秒杀日</th>'
-    + '<th class="n noSort">下次周期</th>'
+    + '<th class="n" style="cursor:pointer" onclick="PW.skSort(\'eta\')" title="默认按最近一场秒杀的临近时间由近到远排序">最近场次 / 下轮' + arw('eta') + '</th>'
     + '</tr></thead><tbody>'
     + list.map(function(x){
         var img = x.img ? '<img src="'+esc(x.img)+'" alt="" loading="lazy">' : '<span class="pwph"></span>';
-        var stLbl = x.status === 'active' ? (x.probeSeckill ? '实测秒杀中' : '今日已降价')
-          : (x.status === 'today' ? '预计今日'
-          : (x.status === 'pending' ? '今日暂常规价'
-          : (x.status === 'missed' ? '今日实测未开'
-          : (x.status === 'tomorrow' ? ('明日 ' + x.targetDate.slice(5))
-          : (x.eta + '天后 ' + x.targetDate.slice(5))))));
+        var stLbl = skStatusLabel(x);
         var chips = (x.historyDips || []).map(function(h){
           var isTd = (h.day === SK.today);
-          return '<span class="skchip'+(isTd?' today':'')+'" title="'+esc(h.day)+' 前台价 '+money(h.price)+'（'+fx(h.dropPct,1)+'%）">'
+          return '<span class="skchip'+(isTd?' today':'')+'" title="'+esc(h.day)+' 商智均价 '+money(h.price)+'（'+fx(h.dropPct,1)+'%）">'
             + esc(h.day.slice(5)) + '</span>';
         }).join('');
         var showP = num(x.probePrice) !== null ? x.probePrice
                   : (num(x.todayPrice) !== null ? x.todayPrice
                   : (num(x.latestPrice) !== null ? x.latestPrice : x.normalPrice));
+
+        var psk = x.probeSeckill || null;
         var liveHtml = '';
-        if(x.probeSeckill){
-          var skp = num(x.probeSeckill.price) !== null ? x.probeSeckill.price : x.probePrice;
-          var rem = x.probeSeckill.remainSeconds ? (' · 剩' + fx(x.probeSeckill.remainSeconds / 3600, 1) + 'h') : '';
-          liveHtml = '<span class="pwbadge pb-seckill">秒杀 ' + money(skp) + '</span>'
-            + '<div class="pwsub">商品页已实测' + rem + '</div>';
+        var cpnBadge = x.probeCoupon ? (' <span class="pwbadge pb-coupon">' + esc(x.probeCoupon) + '</span>') : '';
+        if(psk && psk.on){
+          var skp = num(psk.price) !== null ? psk.price : x.probePrice;
+          var remTxt = skRemainTxt(psk);
+          liveHtml = '<span class="pwbadge pb-seckill">秒杀中 ' + money(skp) + '</span>' + cpnBadge
+            + '<div class="pwsub">' + (num(x.probePrice) !== null && num(x.probePrice) < Number(skp) - 0.05
+                ? ('券后到手 ' + money(x.probePrice) + (remTxt ? (' · ' + remTxt) : ''))
+                : ('商品页已实测' + (remTxt ? (' · ' + remTxt) : ''))) + '</div>';
+        } else if(psk && psk.upcoming){
+          var pvp = num(psk.price) !== null ? psk.price : x.estSeckillPrice;
+          var remPre = skRemainTxt(psk);
+          var curPart = num(x.probePrice) !== null ? ('当前 ' + money(x.probePrice)) : '当前常规价';
+          liveHtml = '<span class="pwbadge pb-coupon" title="京东商品页已挂官方秒杀预告，尚未开场">预告 ' + money(pvp) + '</span>'
+            + '<div class="pwsub">' + curPart
+            + (remPre ? (' · ' + remPre) : '')
+            + (x.previewStartStr ? ('（' + esc(x.previewStartStr) + ' 开）') : '') + '</div>';
         } else if(num(x.probePrice) !== null){
-          liveHtml = '<span class="pwcur">' + money(x.probePrice) + '</span>'
-            + '<div class="pwsub">商品页实测（无秒杀）</div>';
+          liveHtml = '<span class="pwcur">' + money(x.probePrice) + '</span>' + cpnBadge
+            + '<div class="pwsub">今日实测无秒杀</div>';
         } else if(num(x.todayPrice) !== null){
           var dropToday = x.normalPrice ? ((x.todayPrice - x.normalPrice) / x.normalPrice * 100) : 0;
           liveHtml = '<span class="pwcur'+(dropToday <= -3.5 ? ' down' : '')+'">' + money(x.todayPrice) + '</span>'
-            + (x.eta === 0 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验是否开秒杀">核验</button>' : '')
+            + (x.eta <= 1 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页核验实时秒杀或明日预告">核验</button>' : '')
             + '<div class="pwsub">商智实时 · ' + cnt(x.todayQty) + '件'
             + (dropToday <= -3.5 ? (' (' + fx(dropToday, 1) + '%)') : ' (常规价)') + '</div>';
         } else {
           liveHtml = '<span class="flat">今日暂无成交</span>'
-            + (x.eta === 0 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验是否开秒杀">核验</button>' : '');
+            + (x.eta <= 1 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页核验实时秒杀或明日预告">核验</button>' : '');
         }
+
+        var tgtP = num(x.officialPrice) !== null ? x.officialPrice : x.estSeckillPrice;
+        var tgtTag = num(x.officialPrice) !== null
+          ? '<span style="font-size:10.5px;color:#b45309;margin-left:3px" title="京东商品页官方已公布价格">官方</span>'
+          : '<span style="font-size:10.5px;color:var(--muted2);margin-left:3px" title="按近期历史秒杀均价估算">预计</span>';
+
+        var sup = num(x.supplyGross);
+        var supHtml = '<span class="flat">—</span>';
+        if(sup !== null && sup > 0){
+          var spDiff = tgtP !== null ? Number((tgtP - sup).toFixed(2)) : null;
+          if(spDiff !== null && spDiff < 0){
+            supHtml = '<span>' + money(sup) + '</span>'
+              + '<div class="pwsub"><span class="down" style="font-weight:600">倒挂 ' + fx(spDiff, 2) + '元</span></div>';
+          } else if(spDiff !== null){
+            supHtml = '<span>' + money(sup) + '</span>'
+              + '<div class="pwsub">差 +' + fx(spDiff, 2) + '元</div>';
+          } else {
+            supHtml = '<span>' + money(sup) + '</span>';
+          }
+        }
+
+        var tMd = (x.targetDate || '').slice(5);
+        var nMd = (x.nextDate || '').slice(5);
+        var sessMain = x.eta === 0 ? ('<b class="down">今天 ' + esc(tMd) + '</b>')
+          : (x.eta === 1 ? ('<b style="color:#b45309">明天 ' + esc(tMd) + '</b>')
+          : (x.eta === 2 ? ('<b>后天 ' + esc(tMd) + '</b>')
+          : ('<b>' + x.eta + '天后 ' + esc(tMd) + '</b>')));
+        var sessSub = '<div class="pwsub">'
+          + (x.missedToday ? '今日轮空 · ' : '')
+          + '下轮 ' + esc(nMd) + '</div>';
+
         var evSub = [];
         if(x.qtyRatio >= 1.2) evSub.push('销量 ' + fx(x.qtyRatio, 1) + '×');
         if(x.dipSpreadPct !== null && x.dipSpreadPct !== undefined) evSub.push('低价波动 ±' + fx(x.dipSpreadPct, 1) + '%');
         return '<tr class="pwrow" data-sku="'+esc(x.skuId)+'" onclick="PW.openModal(\''+esc(x.skuId)+'\')">'
-          + '<td class="l"><div class="pwsku">'+copyBtn(x.skuId, x.itemName, showP)+img
+          + '<td class="l"><div class="pwsku">'+copyBtn(x.skuId, x.itemName, showP)+watchBtn(x.skuId)+img
             + '<div><div class="nm" title="'+esc(x.itemName)+'">'+esc(shortName(x.itemName)||x.skuId)+'</div>'
             + '<div class="id">'+skuLink(x.skuId)+'</div></div></div></td>'
           + '<td class="l"><span class="skst skst-'+x.status+'">'+stLbl+'</span></td>'
           + '<td class="l"><b>每 '+x.period+' 天</b>'
             + '<span class="skconf '+(x.confidence==='高'?'skconf-hi':'skconf-mid')+'">'+x.confidence+' ('+x.exactHits+'/'+x.totalGaps+')</span>'
-            + (x.probeVerified ? '<span class="skver" title="历史商品页已验证京东秒杀：'+esc((x.probeDates||[]).join('、'))+'">已验证</span>' : '')
+            + (x.probeVerified ? '<span class="skver" title="商品页已验证京东秒杀/官方预告：'+esc((x.probeDates||[]).join('、') || tMd)+'">已验证</span>' : '')
             + (evSub.length ? '<div class="pwsub">'+evSub.join(' · ')+'</div>' : '')
             + '</td>'
-          + '<td><span>'+money(x.normalPrice)+'</span> → <span class="pwcur down">'+money(x.estSeckillPrice)+'</span>'
-            + '<div class="pwsub">'+fx(x.dropPct,1)+'% · -'+fx(x.dropYuan,2)+'元</div></td>'
+          + '<td><span>'+money(x.normalPrice)+'</span> → <span class="pwcur down">'+money(tgtP)+'</span>' + tgtTag
+            + '<div class="pwsub">'+fx(x.dropPct,1)+'% · '+(x.dropYuan>=0?'-':'+')+fx(Math.abs(x.dropYuan),2)+'元</div></td>'
+          + '<td>'+supHtml+'</td>'
           + '<td class="l">'+liveHtml+'</td>'
           + '<td class="l"><div class="skchips">'+chips+'</div></td>'
-          + '<td><b>'+esc(x.nextDate.slice(5))+'</b></td>'
+          + '<td>'+sessMain+sessSub+'</td>'
           + '</tr>';
       }).join('')
     + '</tbody></table></div>';
@@ -5870,6 +6002,14 @@ window.PW = {
     SK_DAY = (SK_DAY === d) ? '' : d;
     renderForecast();
   },
+  skSort: function(k){
+    if(SK_SORT.k === k){
+      SK_SORT.d = -SK_SORT.d;
+    } else {
+      SK_SORT = {k: k, d: 1};
+    }
+    renderForecast();
+  },
   renderForecast: renderForecast,
   renderPromo: renderPromo,
   promoFilter: function(f, btn){
@@ -6160,17 +6300,17 @@ window.PW = {
     if(sm && CUR_TAB === 'seckill') sm.textContent = '正在打开京东商品页核验 SKU ' + sid + '（约 5 秒）…';
     msg('正在探寻 SKU ' + sid + ' 的商品页真实到手价（约 5 秒）…');
   },
-  /* 一键核验今日预测的所有秒杀 SKU（走商品页实测，验证是否真的开启秒杀） */
+  /* 一键核验今日与明日秒杀 SKU（京东商品页提前 24 小时挂出明日秒杀预告，一次核验今明两天） */
   probeSeckill: function(){
-    var list = ((SK && SK.rows) || []).filter(function(x){ return x.eta === 0; });
+    var list = ((SK && SK.rows) || []).filter(function(x){ return x.eta <= 1; });
     if(!list.length){
       var sm = $('pwSkMsg');
-      if(sm) sm.textContent = '今日没有待核验的预测秒杀 SKU';
+      if(sm) sm.textContent = '今明两天没有待核验的预测秒杀 SKU';
       return;
     }
     var ids = list.map(function(x){ return x.skuId; }).join(',');
     var sm = $('pwSkMsg');
-    if(sm) sm.textContent = '正在核验今日 ' + list.length + ' 个预测 SKU 的商品页实时价格与秒杀标识…';
+    if(sm) sm.textContent = '正在核验今明两天 ' + list.length + ' 个预测 SKU 的商品页实时秒杀与明日预告…';
     startProbe(ids, true);
   },
   /* 前台查价统一设置弹窗（按天分批查全店 + 油猴 + OpenAPI） */
@@ -6870,9 +7010,9 @@ def price_page(request: Request):
 <!-- 页签 2：秒杀预测 -->
 <div class="pwPane" data-pane="seckill">
   <div class="card" id="pwSkCard">
-    <h2>秒杀周期预测 <span class="tagline">局部 V 型降价 + 销量放量 + 调价拦截 · 点任意行看走势与预测标线</span>
+    <h2>秒杀周期预测 <span class="tagline">局部 V 型降价 + 销量放量 + 官方预告校准 · 按临近场次排序，点任意行看走势</span>
       <button type="button" class="btn sec mini" style="margin-left:auto" onclick="PW.probeSeckill()"
-              title="打开今日预测秒杀 SKU 的京东商品页，实时核验是否真的开启了京东秒杀">核验今日秒杀</button></h2>
+              title="京东商品页会提前 24h 挂出秒杀预告，一键核验今天进行中与明天待开场的秒杀 SKU">核验今明秒杀</button></h2>
     <div class="hint" id="pwSkMsg" style="margin-bottom:0">分析近 60 天价格周期中…</div>
     <div class="skcal" id="pwSkCal"></div>
     <div class="toolbar" id="pwSkFilters" style="margin-top:12px">
@@ -7078,6 +7218,19 @@ def api_price_seckill(account: str | None = None, lookback: int = 60):
         unionprice.attach_history(data.get("rows") or [], data.get("days") or [])
     except Exception:  # noqa: BLE001
         pass
+    try:
+        days_list = data.get("days") or []
+        if days_list:
+            cost_skus = (settings.load_costs(days_list[0], days_list[-1]) or {}).get("skus") or {}
+            for r in data.get("rows") or []:
+                c = cost_skus.get(str(r.get("skuId") or "")) or {}
+                sg = c.get("supplyGross")
+                if sg is not None and sg != "":
+                    v = float(sg)
+                    if v > 0:
+                        r["supplyGross"] = round(v, 2)
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
@@ -7260,25 +7413,42 @@ def api_price(account: str | None = None, start: str = "", end: str = ""):
         return {"ok": False, "error": "区间最长 400 天，请缩小范围"}
     # 价格会随着商智回补/补抓变化，别让浏览器缓存住上一次的结果
     data = pricewatch.build(acc, span[0], span[-1])
-    # 商品页探寻结果：只补齐「最新价就是今天」的行，避免把今天的商品页价贴到历史日
+    # 计算商智最新有价日锚点：连续 2 天以上无商智数据的旧链接保留历史记录，但不贴今天的他店商品页价
+    today_iso = ds.today().isoformat()
+    rows_all = data.get("rows") or []
+    anchor_day = max((str(r.get("latestDay") or "") for r in rows_all), default=today_iso)
+    stale_cutoff = (dt.date.fromisoformat(anchor_day) - dt.timedelta(days=1)).isoformat() if anchor_day else ""
+    data["staleCutoff"] = stale_cutoff
     try:
-        data["probe"] = itemprobe.attach(data.get("rows") or [],
-                                         ds.today().isoformat(),
-                                         only_day_field="latestDay")
+        wl_skus = unionprice.load_watchlist().get("skus") or []
+    except Exception:  # noqa: BLE001
+        wl_skus = []
+    # 商品页探寻结果：查询区间包含今天时，给活跃 SKU（latestDay >= stale_cutoff 或观察池）挂上今日实测
+    try:
+        if span[-1] >= today_iso:
+            data["probe"] = itemprobe.attach(
+                rows_all, today_iso,
+                active_cutoff=stale_cutoff, keep_skus=wl_skus,
+            )
+        else:
+            data["probe"] = itemprobe.attach(
+                rows_all, span[-1],
+                only_day_field="latestDay",
+            )
     except Exception as exc:  # noqa: BLE001
         data["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
-    # 计算商智最新有价日锚点：连续 2 天以上无商智数据的旧链接保留历史记录，但不贴今天的他店商品页价
     try:
-        rows_all = data.get("rows") or []
-        anchor_day = max((str(r.get("latestDay") or "") for r in rows_all), default=ds.today().isoformat())
-        stale_cutoff = (dt.date.fromisoformat(anchor_day) - dt.timedelta(days=1)).isoformat() if anchor_day else ""
-        data["staleCutoff"] = stale_cutoff
-        wl_skus = unionprice.load_watchlist().get("skus") or []
-        data["union"] = unionprice.attach(
-            rows_all, ds.today().isoformat(),
-            active_cutoff=stale_cutoff, keep_skus=wl_skus,
-        )
+        if span[-1] >= today_iso:
+            data["union"] = unionprice.attach(
+                rows_all, today_iso,
+                active_cutoff=stale_cutoff, keep_skus=wl_skus,
+            )
+        else:
+            data["union"] = unionprice.attach(
+                rows_all, span[-1],
+                only_day_field="latestDay",
+            )
         data["realHistory"] = unionprice.attach_history(rows_all, data.get("days") or [])
         data["watchlist"] = wl_skus
     except Exception as exc:  # noqa: BLE001
@@ -11563,7 +11733,7 @@ def _sz_retry_loop() -> None:
     while True:
         time.sleep(300)
         try:
-            if not (settings.SZ_RETRY_ENABLED or settings.SZ_RT_ENABLED or settings.ACTIVITY_RT_ENABLED):
+            if not (settings.SZ_RETRY_ENABLED or settings.SZ_RT_ENABLED or activity.get_auto_realtime()):
                 continue
             now = dt_now()
             if not (settings.SZ_RETRY_START_HOUR <= now.hour <= settings.SZ_RETRY_END_HOUR):
@@ -11576,8 +11746,8 @@ def _sz_retry_loop() -> None:
                 wres = unionprice.start_watchlist_sync(log=_log_progress)
                 if not wres.get("ok"):
                     _log_progress(f"观察池自动查价未启动：{wres.get('error')}")
-            # ①.8 团长诊断今日实时自动刷新（默认白天每 60 分钟一次，按账号独立加锁）
-            if (settings.ACTIVITY_RT_ENABLED
+            # ①.8 团长诊断今日实时自动刷新（默认关闭、推荐手动按需刷新；若用户开启则白天按间隔执行）
+            if (activity.get_auto_realtime()
                     and not activity.runtime_status().get("active")
                     and time.time() - _sz_retry_state.get("act_rt_at", 0.0)
                     >= settings.ACTIVITY_RT_INTERVAL):
