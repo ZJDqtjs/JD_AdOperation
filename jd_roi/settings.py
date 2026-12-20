@@ -865,9 +865,14 @@ def _guard_costs_drop(data: dict, ref: dict) -> dict:
 
 
 def _costs_cache_write(data: dict, date_from: str = "", date_to: str = "") -> None:
-    """区间文件 + 「最近一次」两份都写（后者给状态页和成本护栏对比用）。"""
+    """区间文件 + 「最近一次」两份都写（后者给状态页和成本护栏对比用）。
+
+    ⚠️ `_unranged` 的表（带区间请求失败、退化成整表历史均价）**不写区间文件**：
+    否则下一次 load_costs 会把它当作「本区间表」直接使用，保本线按历史均价算偏
+    （实测黑紫土豆5斤保本 6.09 vs 真实 4.04；整表 61/272 个 SKU 偏差 >5%）。
+    """
     targets = [COSTS_CACHE_FILE]
-    if date_from or date_to:
+    if (date_from or date_to) and not data.get("_unranged"):
         targets.insert(0, _costs_range_file(date_from, date_to))
     for p in targets:
         try:
@@ -1031,7 +1036,9 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
     if COSTS_URL:
         rng = f"{date_from or '—'} ~ {date_to or '—'}"
         own = _costs_cache_read(date_from, date_to)      # 本区间的表
-        own_has = bool(own.get("skus"))
+        # _unranged 的表是整表历史均价（未按区间），不能当作本区间表直接用；
+        # 之前只判 skus 非空 → 退化的历史均价被当成本区间成本，保本线整体失真
+        own_has = bool(own.get("skus")) and not own.get("_unranged")
         own_age = time_ago(own.get("_fetched_at"))
         latest = _costs_cache_read()                     # 最近一次拉到的（可能是别的区间）
         latest_has = bool(latest.get("skus"))
@@ -1052,7 +1059,9 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                                           f"{fq.get('date_from') or '默认窗口'} ~ "
                                           f"{fq.get('date_to') or '默认窗口'}｜"
                                           f"updatedAt {fresh.get('updatedAt', '—')}"
-                                          f"｜耗时 {time.time() - t0:.1f}s"}
+                                          f"｜耗时 {time.time() - t0:.1f}s"
+                                          + ("｜⚠ 未按区间（整表历史均价），保本线可能有偏差"
+                                             if fresh.get("_unranged") else "")}
                 return _guard_costs_drop(fresh, latest)
             except Exception as e:  # noqa: BLE001  断网/Token 失效/5xx 都走缓存，不阻断报表
                 print(f"[成本表] 接口拉取失败，改用本地缓存/costs.json：{type(e).__name__}: {e}")
@@ -1098,7 +1107,9 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                                           f"{lq.get('date_from') or '—'} ~ "
                                           f"{lq.get('date_to') or '—'} 的均价"
                                           f"（{int(l_age / 60)} 分钟前）立即出报表，"
-                                          f"已在后台按 {rng} 拉取，拉完再查即以本区间为准"}
+                                          f"已在后台按 {rng} 拉取，拉完再查即以本区间为准"
+                                          + ("｜⚠ 该表未按区间（整表历史均价），保本线可能有偏差"
+                                             if latest.get("_unranged") else "")}
                 _costs_refresh_async(date_from, date_to)
             return latest
     if COSTS_FILE.exists():

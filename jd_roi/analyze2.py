@@ -868,7 +868,7 @@ def sku_rows(accts, model, costs=None):
             spu_id = sid.split(":", 1)[1]
             name = f"{campaign or '全站智能'} · SPU {spu_id}（未取到在投SKU，按SPU记账）"
         aovRef = 0.0
-        for wk in WKEYS:
+        for wk in ("w2", "w1", "w0"):
             if per[wk]["szAmt"] and per[wk]["szOrders"]:
                 aovRef = per[wk]["szAmt"] / per[wk]["szOrders"]
                 break
@@ -877,9 +877,11 @@ def sku_rows(accts, model, costs=None):
                 if per[wk]["amt"] and per[wk]["ord"]:
                     aovRef = per[wk]["amt"] / per[wk]["ord"]
                     break
-        # 商智件数（qty）才是 ERP 成本项的分母；一件 multi-pack 的 2~3 倍很常见
+        # 商智件数（qty）才是 ERP 成本项的分母；一件 multi-pack 的 2~3 倍很常见。
+        # 取「所选区间」(w2) 的件单价——用 w1（上一期）会让保本线停在旧价上
+        # （实测黑紫土豆5斤 w2 件单价 28.35 vs w1 29.70，保本 4.04 vs 4.23）
         unit_price = 0.0
-        for e in (szMap["w1"].get(sid), szMap["w2"].get(sid), szMap["w0"].get(sid)):
+        for e in (szMap["w2"].get(sid), szMap["w1"].get(sid), szMap["w0"].get(sid)):
             if e and _f(e.get("qty")) > 0:
                 unit_price = round(_f(e["amt"]) / _f(e["qty"]), 2)
                 break
@@ -2055,6 +2057,7 @@ def build(start=None, end=None, windows=None, accounts=None):
             "breakevenBlend": beBlend, "marginBlend": marginBlend,
             "growFactor": GROW_FACTOR,
             "costSource": dict(settings.COSTS_SOURCE or {}),
+            "costUnranged": bool(costs.get("_unranged")),
             "costCoverage": _cost_coverage(skus, costs),
             "kwSpend": kwSpend,
             "costUpdatedAt": costs.get("updatedAt") or "",
