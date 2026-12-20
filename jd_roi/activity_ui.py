@@ -682,6 +682,8 @@ ACT_JS = r"""
           + '</div>' + badge + '</label>';
       });
       list.innerHTML = html || '<div class="hint">暂无可用账号</div>';
+      var rtCb = document.getElementById('actCfgAutoRt');
+      if(rtCb) rtCb.checked = !!j.autoRealtime;
     }).catch(function(){
       if(list) list.innerHTML = '<div class="warn">加载失败，请重试</div>';
     });
@@ -717,10 +719,12 @@ ACT_JS = r"""
     }
     var btn = document.getElementById('actCfgSaveBtn');
     if(btn){ btn.disabled = true; btn.textContent = '保存中…'; }
+    var rtCb = document.getElementById('actCfgAutoRt');
+    var autoRt = rtCb ? !!rtCb.checked : false;
     fetch('/api/activity/config', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({accounts: keys})
+      body: JSON.stringify({accounts: keys, autoRealtime: autoRt})
     }).then(function(r){ return r.json(); }).then(function(j){
       if(btn){ btn.disabled = false; btn.textContent = '保存配置'; }
       if(!j.ok){ alert(j.error || '保存失败'); return; }
@@ -1983,7 +1987,7 @@ def render_page(params: dict, dash_css: str) -> str:
     <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
     <p><b>SPU → 实际报名 SKU 智能纠偏</b>：京东团长诊断接口按 SPU 主品汇总（例如报了同 SPU 下的皂角米，京东源数据仍返回主品黄芪）；系统结合 SPU 成员表、团长推广列表与报名明细自动还原为您实际报名的 SKU、活动与生效期，悬停「源SPU」标签可查看京东原始主品。</p>
     <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细每单的 <code>cpActId</code> 精确归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）。</p>
-    <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号约 5~8 秒，白天每 {rt_min} 分钟自动刷新）；不跑团长活动的账号可在右上角「抓取账号」里取消勾选，避免白跑。</p>
+    <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号仅约 3~5 秒）。白天自动轮询默认关闭，推荐手动按需点击刷新，降低额外访问频次（如需定时自动刷新，可在「抓取账号」弹窗中开启，默认每 {rt_min} 分钟一次）。</p>
   </details>
 
 </div>
@@ -1997,6 +2001,15 @@ def render_page(params: dict, dash_css: str) -> str:
     <div class="modal-body">
       <div class="hint" style="margin-top:0">勾选需要参与团长活动抓取的账号（同时作用于「刷新今日实时」「增量同步」与定时任务）。取消不跑团长活动的账号可显著提速。</div>
       <div id="actCfgList" class="cfg-list"></div>
+      <label class="cfg-item" style="margin-bottom:12px;background:var(--soft)">
+        <div class="cfg-item-l">
+          <input type="checkbox" id="actCfgAutoRt">
+          <div>
+            <div class="cfg-item-nm" style="font-size:12.5px">白天自动刷新今日实时（每 {rt_min} 分钟）</div>
+            <div class="cfg-item-sub">默认关闭，推荐看数时手动点「刷新今日实时」（约 3~5 秒）</div>
+          </div>
+        </div>
+      </label>
       <div class="cfg-foot">
         <div style="display:flex;gap:6px">
           <button class="btn ghost mini" type="button" onclick="actCfgSelectActive()">只选有出单账号</button>
