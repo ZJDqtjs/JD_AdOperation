@@ -1335,20 +1335,9 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
     sku_accs: list = []
     sku_trs = []
 
-    def _pick_sku_recs(rs: list):
-        """单 SKU 报名记录：优先所选区间内生效的，没有则回退到最近一次报名。"""
-        in_rng = [r for r in rs if _in_range_rec(r)]
-        if in_rng:
-            return in_rng, False
-        if not rs:
-            return [], False
-        rs_sorted = sorted(
-            rs,
-            key=lambda r: (str(r.get("endDate") or ""), str(r.get("optTime") or "")),
-            reverse=True,
-        )
-        latest_end = str(rs_sorted[0].get("endDate") or "")
-        return [r for r in rs_sorted if str(r.get("endDate") or "") == latest_end], True
+    def _pick_sku_recs(rs: list) -> list:
+        """单 SKU 报名记录：只保留与所选时间区间有交集的，不再把区间外的历史报名带进来。"""
+        return [r for r in rs if _in_range_rec(r)]
 
     for g_idx, e in enumerate(sku_rows):
         ak = e["account"]
@@ -1366,33 +1355,35 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
                 recs_by_sku.setdefault(rsid, []).append(r)
 
         # 商品效果按「SPU 汇总指标 + 实际报名 SKU 逐行展开」展示：
-        # 源 SPU 主品固定保留一行，同 SPU 下其他报名 SKU 各自成行，不再合并/吞掉团长与活动。
-        src_recs, src_stale = _pick_sku_recs(recs_by_sku.get(src_sid) or [])
-        sku_groups = [{
-            "sid": src_sid, "name": orig_name, "recs": src_recs,
-            "stale": src_stale, "is_src": src_sid == spu,
-        }]
+        # 只展示所选时间区间内生效报名的 SKU，各自独立成行；区间内没有任何报名时才回退展示源 SPU 主品行。
+        src_recs = _pick_sku_recs(recs_by_sku.get(src_sid) or [])
         seen_sid = {src_sid}
         others = []
         for sid, srecs in recs_by_sku.items():
             if sid in seen_sid:
                 continue
-            sel, stale = _pick_sku_recs(srecs)
-            nm = rich_names.get(sid) or str((sel[0] if sel else {}).get("skuName") or "").strip() or sid
+            sel = _pick_sku_recs(srecs)
+            if not sel:
+                continue
+            nm = rich_names.get(sid) or str(sel[0].get("skuName") or "").strip() or sid
             latest_opt = max((str(r.get("optTime") or "") for r in sel), default="")
-            others.append((0 if stale else 1, latest_opt, sid, nm, sel, stale))
+            others.append((latest_opt, sid, nm, sel))
         others.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        for _f, _lo, sid, nm, sel, stale in others:
-            sku_groups.append({"sid": sid, "name": nm, "recs": sel, "stale": stale, "is_src": False})
+        sku_groups = []
+        if src_recs or not others:
+            sku_groups.append({
+                "sid": src_sid, "name": orig_name, "recs": src_recs, "is_src": src_sid == spu,
+            })
+        for _lo, sid, nm, sel in others:
+            sku_groups.append({"sid": sid, "name": nm, "recs": sel, "is_src": False})
 
         n_rows = len(sku_groups)
         n_enrolled = sum(1 for g in sku_groups if g["recs"])
         group_id = f"g{g_idx}"
         tip_specs = "；".join(
             f"SKU {g['sid']} {g['name']}"
-            + (f"（{g['recs'][0].get('commission', '')}%+{g['recs'][0].get('serviceFee', '')}%）"
-               if g["recs"] else "（无报名记录）")
-            for g in sku_groups
+            f"（{g['recs'][0].get('commission', '')}%+{g['recs'][0].get('serviceFee', '')}%）"
+            for g in sku_groups if g["recs"]
         )
         qoq = e.get("qoq") or {}
         for r_i, g in enumerate(sku_groups):
@@ -1476,11 +1467,7 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             ee = sorted({str(r.get("endDate")) for r in sel_recs if r.get("endDate")})
             s0, e0 = (ss[0] if ss else ""), (ee[-1] if ee else "")
             anames_txt = " / ".join(act_names)
-            eff_tip = anames_txt
-            if g["stale"] and (s0 or e0):
-                eff_tip = ("所选区间内无生效报名，展示该 SKU 最近一次报名" +
-                           (f"：{anames_txt}" if anames_txt else ""))
-            eff_html = (f'<span title="{_e(eff_tip)}">{_fmt_period(s0, e0)}</span>'
+            eff_html = (f'<span title="{_e(anames_txt)}">{_fmt_period(s0, e0)}</span>'
                         if (s0 or e0) else '—')
 
             s_txt = " ".join(p for p in (
@@ -2055,7 +2042,7 @@ def render_page(params: dict, dash_css: str) -> str:
   <details class="act-foot-note">
     <summary>数据口径与智能缓存说明</summary>
     <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
-    <p><b>SPU → 实际报名 SKU 智能纠偏</b>：京东团长诊断接口按 SPU 主品汇总（例如报了同 SPU 下的皂角米，京东源数据仍返回主品黄芪）；系统结合 SPU 成员表、团长推广列表与报名明细自动还原为您实际报名的 SKU、活动与生效期。同一 SPU 下多个报名 SKU 分行展示，各行独立列出该 SKU 的团长、活动与生效期，SPU 汇总指标由同组行共享（不重复计算）；悬停「源SPU」标签可查看京东原始主品。</p>
+    <p><b>SPU → 实际报名 SKU 智能纠偏</b>：京东团长诊断接口按 SPU 主品汇总（例如报了同 SPU 下的皂角米，京东源数据仍返回主品黄芪）；系统结合 SPU 成员表、团长推广列表与报名明细自动还原为您实际报名的 SKU、活动与生效期。同一 SPU 下多个报名 SKU 分行展示，各行只展示所选时间区间内生效的报名，独立列出该 SKU 的团长、活动与生效期，SPU 汇总指标由同组行共享（不重复计算）；悬停「源SPU」标签可查看京东原始主品。</p>
     <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细每单的 <code>cpActId</code> 精确归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）。</p>
     <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号仅约 3~5 秒）。白天自动轮询默认关闭，推荐手动按需点击刷新，降低额外访问频次（如需定时自动刷新，可在「抓取账号」弹窗中开启，默认每 {rt_min} 分钟一次）。</p>
   </details>
