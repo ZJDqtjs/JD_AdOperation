@@ -110,6 +110,30 @@ def _fmt_period(s: str, e: str) -> str:
     return "—"
 
 
+_DB_SUM_KEYS = ("clicks", "uv", "orderCnt", "orderGmv", "preCommAmount",
+                "fiOrderCnt", "fiOrderGmv", "payCommAmount")
+
+
+def _db_num(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _sum_db_days(days: dict) -> dict:
+    out = {k: 0.0 for k in _DB_SUM_KEYS}
+    n = 0
+    for row in (days or {}).values():
+        if not isinstance(row, dict):
+            continue
+        n += 1
+        for k in _DB_SUM_KEYS:
+            out[k] += _db_num(row.get(k))
+    out["_n"] = n
+    return out
+
+
 def _sku_link(sid: str, label: str | None = None, cls: str = "skulink",
               title: str = "在新标签打开京东商品页") -> str:
     s = str(sid or "").strip()
@@ -1319,26 +1343,18 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
         '<th class="n">ROI</th><th class="n">出单商品</th><th class="n">调动推客数</th>'
         f'</tr></thead><tbody>{cp_body}</tbody></table></div></div>')
 
-    # ---- 商品效果表：整合 SPU→实际报名SKU映射 + 推广团长(cp.spuList) + 活动/佣金/生效期 ----
-    spu_map = activity.load_spu_map(acc_keys)
-    # 补充全量商品名词典（商智 + SPU 成员表 + 历史订单明细）
+    # ---- 商品效果表：SKU 级（数据看板·团长招商计划 + 本地订单明细兜底，不再按 SPU 合并） ----
     rich_names = dict(sku_names)
-    for info in spu_map.values():
-        for sid, nm in (info.get("names") or {}).items():
-            if sid and nm:
-                rich_names.setdefault(str(sid), str(nm))
-
-    # 索引报名记录：按 (account, skuId) 和 (account, cpUnionId)
     signup_by_as: dict = {}
-    signup_by_au: dict = {}
     for r in signups:
         ak = str(r.get("account") or "").strip()
         sid = str(r.get("skuId") or "").strip()
-        uid = str(r.get("cpUnionId") or "").strip()
-        if sid:
-            signup_by_as.setdefault((ak, sid), []).append(r)
-        if uid:
-            signup_by_au.setdefault((ak, uid), []).append(r)
+        if not ak or not sid:
+            continue
+        signup_by_as.setdefault((ak, sid), []).append(r)
+        nm = str(r.get("skuName") or "").strip()
+        if nm:
+            rich_names.setdefault(sid, nm)
 
     def _in_range_rec(r: dict) -> bool:
         s0 = str(r.get("startDate") or "")
@@ -1347,143 +1363,197 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             return False
         return (s0 <= end) and ((e0 or "9999-99-99") >= start)
 
-    sku_rows = sorted(sku_map.values(), key=lambda e: (-e["gmv"], -e["order"]))
+    # 本地订单明细：按活动 × SKU 聚合，下单量/GMV/费用口径与数据看板「团长招商计划」一致
+    ord_data = activity.load_orders(acc_keys, start, end)
+    ord_map: dict = {}
+    for d in ord_data.get("days") or []:
+        ak = str(d.get("account") or "").strip()
+        for _aid, act_row in (d.get("acts") or {}).items():
+            for sid, sk in (((act_row or {}).get("skus")) or {}).items():
+                sid = str(sid)
+                nm = str((sk or {}).get("name") or "").strip()
+                e = ord_map.setdefault((ak, sid), {"orders": 0, "gmv": 0.0,
+                                                  "fee": 0.0, "name": ""})
+                e["orders"] += int(_db_num((sk or {}).get("orders")))
+                e["gmv"] += _db_num((sk or {}).get("gmv"))
+                e["fee"] += (_db_num((sk or {}).get("cosFee"))
+                             + _db_num((sk or {}).get("cpFee"))
+                             + _db_num((sk or {}).get("platformFee")))
+                if nm:
+                    e["name"] = e["name"] or nm
+                    rich_names.setdefault(sid, nm)
 
-    # Pass 1：基于 SPU 成员表（spu_map.json / spu_skus.json / 直接 ID）精确关联实际报名 SKU
-    # 注意：这里保留 SPU 下全部成员 SKU 的报名记录（不按单个团长/单个活跃 SKU 过滤掉），
-    # 后续按实际报名 SKU 分行展示，避免同 SPU 下的 SKU / 团长 / 活动被合并或吞掉。
-    matched_recs: dict = {}        # (ak, spu) -> list[signup_rec]
-    claimed_skus: set = set()      # (ak, uid, skuId)
-    for e in sku_rows:
-        ak = e["account"]
-        spu = e.get("spuId") or e["skuId"]
-        members = set((spu_map.get(spu) or {}).get("skus") or set()) | {spu, e["skuId"]}
-        cands = []
-        for msid in members:
-            cands.extend(signup_by_as.get((ak, msid)) or [])
-        if not cands:
-            continue
-        matched_recs[(ak, spu)] = cands
-        for r in cands:
-            claimed_skus.add((ak, str(r.get("cpUnionId") or ""), str(r.get("skuId") or "")))
+    db_doc = activity.load_db_sku(acc_keys, start, end)
+    db_days_map = db_doc.get("days") or {}
+    db_rt_map = db_doc.get("realtime") or {}
+    rt_ready = any(str((db_rt_map.get(k) or {}).get("date") or "") == today_iso
+                   for k in acc_keys)
 
-    # Pass 2：本地 SPU 成员表尚未覆盖到的 SPU，用「同账号 × 同推广团长」的在期报名做唯一/兜底反推
-    # （如大东客仅推 1 个 SPU 对应三色彩椒、买手妈妈仅推 1 个 SPU 对应红彩椒、牧羊人剩余 1 个 SPU 对应皂角米）
-    for (ak, uid), spus_set in cap_spus.items():
-        unmatched_spus = [sp for sp in spus_set
-                          if (ak, sp) in sku_map and (ak, sp) not in matched_recs]
-        if not unmatched_spus:
-            continue
-        cap_active = [
-            r for r in (signup_by_au.get((ak, uid)) or [])
-            if _in_range_rec(r)
-            and (ak, uid, str(r.get("skuId") or "")) not in claimed_skus
-        ]
-        if not cap_active:
-            continue
-        if len(unmatched_spus) == 1:
-            sp = unmatched_spus[0]
-            matched_recs[(ak, sp)] = cap_active
-            for r in cap_active:
-                claimed_skus.add((ak, uid, str(r.get("skuId") or "")))
-        else:
-            # 多个未匹配 SPU 时，用标题共有中文词做辅助唯一匹配
-            still_sp = []
-            used_sids: set = set()
-            for sp in unmatched_spus:
-                orig_nm = str((sku_map.get((ak, sp)) or {}).get("name") or "")
-                hits = []
-                for r in cap_active:
-                    rsid = str(r.get("skuId") or "")
-                    if rsid in used_sids:
-                        continue
-                    rnm = rich_names.get(rsid, "")
-                    # 匹配商品核心词（如 彩椒/花生/西兰苔/雪燕/皂角/黄芪/番茄/娃娃菜）
-                    tokens = [t for t in ("彩椒", "圆椒", "西兰苔", "花生", "皂角", "桃胶",
-                                          "雪燕", "黄芪", "番茄", "娃娃菜", "玉米", "菌", "土豆")
-                              if t in orig_nm and t in rnm]
-                    if tokens:
-                        hits.append(r)
-                if hits:
-                    matched_recs[(ak, sp)] = hits
-                    for r in hits:
-                        used_sids.add(str(r.get("skuId") or ""))
-                        claimed_skus.add((ak, uid, str(r.get("skuId") or "")))
-                else:
-                    still_sp.append(sp)
-            rem_recs = [r for r in cap_active if str(r.get("skuId") or "") not in used_sids]
-            if len(still_sp) == 1 and rem_recs:
-                matched_recs[(ak, still_sp[0])] = rem_recs
+    union_allowed = None
+    if union_sel:
+        union_allowed = {str(r.get("skuId") or "").strip() for r in signups
+                         if str(r.get("cpUnionId") or "") == union_sel and r.get("skuId")}
+    cand: dict = {}
 
-    sku_accs: list = []
-    sku_trs = []
-    for e in sku_rows:
-        ak = e["account"]
-        spu = e.get("spuId") or e["skuId"]
-        orig_name = e["name"]
-        if e["accountLabel"] and e["accountLabel"] not in sku_accs:
-            sku_accs.append(e["accountLabel"])
+    def _cand(ak: str, sid: str, nm: str = ""):
+        if not ak or not sid:
+            return
+        if union_allowed is not None and sid not in union_allowed:
+            return
+        e = cand.get((ak, sid))
+        if e is None:
+            e = {"account": ak, "skuId": sid, "name": nm or ""}
+            cand[(ak, sid)] = e
+        elif nm and not e["name"]:
+            e["name"] = nm
+        return e
 
-        # 京东团长诊断接口按 SPU 汇总，一行就是该 SPU 的汇总指标；
-        # 这里只关联所选时间区间内生效的报名，不拆行、不带入区间外历史报名。
-        recs = [r for r in (matched_recs.get((ak, spu)) or []) if _in_range_rec(r)]
-        recs_sorted = sorted(
-            recs,
-            key=lambda r: (1 if str(r.get("skuId") or "") == spu else 0, str(r.get("optTime") or "")),
-            reverse=True,
-        )
-        enrolled_skus: list = []
-        seen_esku: set = set()
-        for r in recs_sorted:
-            rsid = str(r.get("skuId") or "").strip()
-            if not rsid or rsid in seen_esku:
+    for (ak, sid), recs in signup_by_as.items():
+        if any(_in_range_rec(r) for r in recs):
+            _cand(ak, sid, rich_names.get(sid, ""))
+    for (ak, sid), e in ord_map.items():
+        _cand(ak, sid, e.get("name") or rich_names.get(sid, ""))
+    for ak, skus_d in db_days_map.items():
+        for sid, info in skus_d.items():
+            m = _sum_db_days(info.get("days") or {})
+            if any(m.get(k) for k in _DB_SUM_KEYS):
+                _cand(ak, sid, info.get("name") or rich_names.get(sid, ""))
+
+    rt_rows_used: dict = {}
+    if is_today:
+        for ak in acc_keys:
+            rt = db_rt_map.get(ak) or {}
+            if str(rt.get("date") or "") != today_iso:
                 continue
-            seen_esku.add(rsid)
-            rnm = rich_names.get(rsid) or str(r.get("skuName") or "").strip() or orig_name
-            enrolled_skus.append((rsid, rnm, r))
+            for r in rt.get("rows") or []:
+                sid = str(r.get("skuId") or "").strip()
+                if not sid:
+                    continue
+                _cand(ak, sid, str(r.get("skuName") or "").strip())
+                rt_rows_used[(ak, sid)] = r
 
-        if enrolled_skus:
-            primary_sid, primary_name, _pr = enrolled_skus[0]
-            disp_name = primary_name
-            disp_sid = primary_sid
-            ss = sorted({str(r.get("startDate")) for r in recs if r.get("startDate")})
-            ee = sorted({str(r.get("endDate")) for r in recs if r.get("endDate")})
-            s0, e0 = (ss[0] if ss else ""), (ee[-1] if ee else "")
+    try:
+        d0 = dt.date.fromisoformat(start)
+        d1e = min(dt.date.fromisoformat(end), dt.date.fromisoformat(yday_iso))
+        expected_days = (d1e - d0).days + 1 if d1e >= d0 else 0
+    except ValueError:
+        expected_days = 0
+
+    sku_items: list = []
+    for (ak, sid), c in cand.items():
+        acct_lab = labels.get(ak, ak)
+        recs = [r for r in (signup_by_as.get((ak, sid)) or []) if _in_range_rec(r)]
+        if union_sel:
+            recs = [r for r in recs if str(r.get("cpUnionId") or "") == union_sel]
+        recs_sorted = sorted(recs, key=lambda r: str(r.get("optTime") or ""), reverse=True)
+
+        ordm = ord_map.get((ak, sid))
+        dbm = None
+        info = (db_days_map.get(ak) or {}).get(sid)
+        if info and info.get("days"):
+            dbm = _sum_db_days(info.get("days"))
+
+        src = ""
+        clicks = None
+        order_cnt = 0
+        order_gmv = 0.0
+        fee = None
+        fi_order = None
+        fi_gmv = None
+        pay_comm = None
+        if is_today:
+            rtrow = rt_rows_used.get((ak, sid))
+            if rtrow is None:
+                continue
+            src = "realtime"
+            clicks = int(_db_num(rtrow.get("clicks")))
+            order_cnt = int(_db_num(rtrow.get("orderCnt")))
+            order_gmv = _db_num(rtrow.get("orderGmv"))
+            fi_order = int(_db_num(rtrow.get("fiOrderCnt")))
+            fi_gmv = _db_num(rtrow.get("fiOrderGmv"))
         else:
-            disp_name = orig_name
-            disp_sid = e["skuId"]
-            s0, e0 = "", ""
+            db_ok = (dbm is not None and (
+                any(dbm.get(k) for k in _DB_SUM_KEYS)
+                or (expected_days and int(dbm.get("_n") or 0) >= expected_days)))
+            if db_ok:
+                src = "db"
+                clicks = int(_db_num(dbm.get("clicks")))
+                order_cnt = int(_db_num(dbm.get("orderCnt")))
+                order_gmv = _db_num(dbm.get("orderGmv"))
+                fee = _db_num(dbm.get("preCommAmount"))
+                fi_order = int(_db_num(dbm.get("fiOrderCnt")))
+                fi_gmv = _db_num(dbm.get("fiOrderGmv"))
+                pay_comm = _db_num(dbm.get("payCommAmount"))
+            elif ordm and (ordm["orders"] or ordm["gmv"]):
+                src = "ord"
+                order_cnt = int(ordm["orders"])
+                order_gmv = float(ordm["gmv"])
+                fee = float(ordm["fee"])
+            else:
+                if not recs:
+                    continue
+                src = "none"
+                order_cnt = 0
+                order_gmv = 0.0
+                fee = 0.0
 
-        # 推广团长（团长诊断 cp.spuList 精确关联 + 报名记录里的团长）
-        cap_dict = dict(spu_captains.get((ak, spu)) or {})
+        disp_name = (c.get("name") or rich_names.get(sid)
+                     or (ordm or {}).get("name") or sid)
+        cap_dict: dict = {}
+        act_meta: dict = {}
+        s0s: list = []
+        e0s: list = []
         for r in recs_sorted:
-            ruid = str(r.get("cpUnionId") or "").strip()
-            if ruid and ruid not in cap_dict:
-                cap_dict[ruid] = (r.get("cpUnionName")
-                                  or (unions.get(ruid) or {}).get("name") or ruid)
+            uid = str(r.get("cpUnionId") or "").strip()
+            if uid:
+                cap_dict.setdefault(uid, (r.get("cpUnionName")
+                                          or (unions.get(uid) or {}).get("name") or uid))
+            rs0 = str(r.get("startDate") or "")
+            re0 = str(r.get("endDate") or "")
+            if rs0:
+                s0s.append(rs0)
+            if re0:
+                e0s.append(re0)
+            aid = str(r.get("activityId") or "").strip()
+            if not aid:
+                continue
+            opt = str(r.get("optTime") or "")
+            am = act_meta.get(aid)
+            if am is None:
+                act_meta[aid] = {
+                    "name": str(r.get("activityName") or aid).strip(),
+                    "commission": r.get("commission"), "serviceFee": r.get("serviceFee"),
+                    "start": rs0, "end": re0, "opt": opt,
+                }
+            else:
+                if rs0 and (not am["start"] or rs0 < am["start"]):
+                    am["start"] = rs0
+                if re0 and (not am["end"] or re0 > am["end"]):
+                    am["end"] = re0
+                if opt > str(am.get("opt") or ""):
+                    am["name"] = str(r.get("activityName") or am["name"]).strip()
+                    am["commission"] = r.get("commission")
+                    am["serviceFee"] = r.get("serviceFee")
+                    am["opt"] = opt
+
         cap_pills = "".join(
             f'<a class="cpbtn" href="javascript:void(0)" '
             f'onclick="actSeeCaptain(\'{_e(uid)}\');return false;" '
             f'title="点击查看 {_e(unm)} 的报名活动">{_e(unm)}</a>'
             for uid, unm in cap_dict.items()
-        )
-        # 关联活动（带佣金+服务费，点击直接展开该活动订单明细）
+        ) or '<span class="hint" style="margin:0">—</span>'
+        act_items = sorted(act_meta.items(),
+                           key=lambda kv: str(kv[1].get("opt") or ""), reverse=True)
+        act_names = [it["name"] for _aid, it in act_items]
         act_links = []
-        act_names = []
-        seen_aid: set = set()
-        for r in recs_sorted:
-            aid = str(r.get("activityId") or "").strip()
-            if not aid or aid in seen_aid:
-                continue
-            seen_aid.add(aid)
-            anm = str(r.get("activityName") or aid).strip()
-            act_names.append(anm)
-            cm = r.get("commission")
-            sf = r.get("serviceFee")
+        for aid, it in act_items:
+            cm = it.get("commission")
+            sf = it.get("serviceFee")
             rate_s = ""
             if cm not in (None, ""):
-                rate_s = f" · {cm:g}%" + (f"+{sf:g}%" if sf not in (None, "") else "")
-            rs0, re0 = str(r.get("startDate") or ""), str(r.get("endDate") or "")
+                rate_s = f" · {float(cm):g}%" + (f"+{float(sf):g}%" if sf not in (None, "") else "")
+            rs0, re0 = str(it.get("start") or ""), str(it.get("end") or "")
+            anm = str(it.get("name") or aid)
             act_links.append(
                 f'<a class="actlnk" href="javascript:void(0)" '
                 f'onclick="actOpenActivity(\'{_e(aid)}\',\'{_e(rs0)}\',\'{_e(re0)}\');return false;" '
@@ -1493,70 +1563,91 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             shown_links.append(
                 f'<span class="hint" style="margin:0" title="{_e(" / ".join(act_names))}">'
                 f'等{len(act_links)}个活动</span>')
-        if not cap_pills:
-            cap_pills = f'<span class="hint" style="margin:0">{e["unionCnt"]} 个团长</span>'
         prom_sub = ('<span class="sub" title="' + _e(" / ".join(act_names)) + '">'
                     + " / ".join(shown_links) + '</span>') if shown_links else ""
         prom_cell = f'<div>{cap_pills}</div>{prom_sub}'
 
-        # 商品列：实际报名 SKU + 同 SPU 多报名 SKU 明细提示 + 源 SPU 溯源 + 效果评级
-        extra_html = ""
-        other_sub = ""
-        if len(enrolled_skus) > 1:
-            tip_specs = "；".join(
-                f"SKU {sid} {nm}（{r.get('commission', '')}%+{r.get('serviceFee', '')}%）"
-                for sid, nm, r in enrolled_skus
-            )
-            extra_html = f'<span class="speccnt" title="{_e(tip_specs)}">同SPU共 {len(enrolled_skus)} 个报名SKU</span>'
-            others = []
-            for sid, nm, _r in enrolled_skus[1:3]:
-                short_nm = nm.replace("京鲜生", "").replace("甄选", "").replace("精选", "").strip()[:14]
-                others.append(
-                    f'{_e(short_nm)}({_sku_link(sid, title=f"打开京东商品页：{nm}")})'
-                )
-            if len(enrolled_skus) > 3:
-                others.append(f"等{len(enrolled_skus)}个")
-            other_sub = f'<span class="sub" title="{_e(tip_specs)}">含：{" · ".join(others)}</span>'
-        spu_note = ""
-        if disp_sid != spu:
-            spu_tip = f"京东团长诊断按 SPU 汇总，点击打开源主品：{orig_name}（SPU {spu}）"
-            spu_note = _sku_link(spu, label=f"源SPU {spu}", cls="sputag", title=spu_tip)
-        lv = e.get("effectLevel")
-        lv_html = (f'<span class="efflv {_EFF_LV[lv][0]}">{_EFF_LV[lv][1]}</span>'
-                   if lv in _EFF_LV else "")
-
-        anames_txt = " / ".join(act_names)
-        eff_html = f'<span title="{_e(anames_txt)}">{_fmt_period(s0, e0)}</span>' if (s0 or e0) else '—'
-        qoq = e.get("qoq") or {}
-        show_q = single_day and bool(qoq)
+        s0 = min(s0s) if s0s else ""
+        e0 = max(e0s) if e0s else ""
+        eff_html = (f'<span title="{_e(" / ".join(act_names))}">{_fmt_period(s0, e0)}</span>'
+                    if (s0 or e0) else '—')
         s_txt = " ".join(p for p in (
-            disp_name, orig_name, disp_sid, spu, e["accountLabel"], s0, e0, anames_txt,
+            disp_name, sid, acct_lab, s0, e0, " ".join(act_names),
             " ".join(cap_dict.values()),
-            " ".join(f"{sid} {nm}" for sid, nm, _r in enrolled_skus),
         ) if p).lower()
-        name_lnk = _sku_link(disp_sid, label=disp_name, cls="nmlink", title=f"打开京东商品页：{disp_name}")
-        sid_lnk = _sku_link(disp_sid)
+        sku_items.append({
+            "accountLabel": acct_lab, "skuId": sid, "name": disp_name,
+            "clicks": clicks, "order_cnt": order_cnt, "order_gmv": order_gmv,
+            "fee": fee, "fi_order": fi_order, "fi_gmv": fi_gmv,
+            "pay_comm": pay_comm, "src": src, "search": s_txt,
+            "prom_cell": prom_cell, "eff_html": eff_html,
+            "name_lnk": _sku_link(sid, label=disp_name, cls="nmlink",
+                                  title=f"打开京东商品页：{disp_name}"),
+            "sid_lnk": _sku_link(sid),
+        })
+
+    sku_items.sort(key=lambda e: (-e["order_gmv"], -e["order_cnt"], e["name"]))
+    sku_trs = []
+    for e in sku_items:
+        clk_txt = _an(e["clicks"]) if e["clicks"] is not None else "—"
+        ord_sub = (f'<span class="sub">完成 {_an(e["fi_order"])}</span>'
+                   if e["fi_order"] is not None else "")
+        gmv_sub = (f'<span class="sub">完成 {_amoney(e["fi_gmv"])}</span>'
+                   if e["fi_gmv"] is not None else "")
+        fee = e["fee"]
+        fee_txt = _amoney(fee) if fee is not None else "—"
+        fee_sub = (f'<span class="sub">付 {_amoney(e["pay_comm"])}</span>'
+                   if e["pay_comm"] is not None else "")
+        roi_html = f'<b>{_an(e["order_gmv"] / fee, 2)}</b>' if fee else "—"
         sku_trs.append(
             f'<tr data-sku-row="1" data-acc="{_e(e["accountLabel"])}"'
-            f' data-search="{_e(s_txt)}"'
-            f' data-orders="{e["order"]:.0f}" data-gmv="{e["gmv"]:.2f}" data-fee="{e["fee"]:.2f}">'
-            f'<td class="l sku"><span class="nm" title="{_e(disp_name)}">{name_lnk}</span>'
-            f'<span class="sub">SKU {sid_lnk}{extra_html}{spu_note}{lv_html}</span>{other_sub}</td>'
-            f'<td class="l promcell" style="max-width:210px">{prom_cell}</td>'
+            f' data-search="{_e(e["search"])}"'
+            f' data-orders="{e["order_cnt"]:.0f}" data-gmv="{e["order_gmv"]:.2f}"'
+            f' data-fee="{(fee or 0):.2f}">'
+            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{e["name_lnk"]}</span>'
+            f'<span class="sub">SKU {e["sid_lnk"]}</span></td>'
+            f'<td class="l promcell" style="max-width:210px">{e["prom_cell"]}</td>'
             f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
-            f'<td class="l eff">{eff_html}</td>'
-            f'<td class="n">{_an(e["click"])}{_qoq_html(qoq.get("click"), show_q)}</td>'
-            f'<td class="n">{_an(e["order"])}{_qoq_html(qoq.get("order"), show_q)}</td>'
-            f'<td class="n">{_amoney(e["gmv"])}{_qoq_html(qoq.get("gmv"), show_q)}</td>'
-            f'<td class="n">{_amoney(e["fee"])}{_qoq_html(qoq.get("fee"), show_q)}</td>'
-            f'<td class="n"><b>{_an(e["gmv"] / e["fee"], 2) if e["fee"] else "—"}</b>'
-            f'{_qoq_html(qoq.get("roi"), show_q)}</td></tr>')
+            f'<td class="l eff">{e["eff_html"]}</td>'
+            f'<td class="n">{clk_txt}</td>'
+            f'<td class="n">{_an(e["order_cnt"])}{ord_sub}</td>'
+            f'<td class="n">{_amoney(e["order_gmv"])}{gmv_sub}</td>'
+            f'<td class="n fee">{fee_txt}{fee_sub}</td>'
+            f'<td class="n">{roi_html}</td></tr>')
+    sku_srcs = {e["src"] for e in sku_items}
+    if not sku_items:
+        if is_today:
+            src_note = ("今日实时暂无团长招商计划出单商品" if rt_ready
+                        else "今日实时 SKU 级商品数据待刷新，请点右上角「刷新今日实时」")
+        else:
+            src_note = "当前区间暂无 SKU 级商品数据，可点右上角「增量同步」补齐"
+    elif is_today:
+        src_note = "今日实时 TOP 商品（数据看板·团长招商计划，SKU 级）；预估费用/ROI 需次日结算"
+    elif "db" in sku_srcs:
+        src_note = "SKU 级明细（京东数据看板·团长招商计划，不再按 SPU 合并）"
+        if "ord" in sku_srcs or "none" in sku_srcs:
+            src_note += " · 部分 SKU 看板日明细待「增量同步」补齐"
+    elif "ord" in sku_srcs:
+        src_note = "SKU 级明细（本地订单明细；点击量/完成数据待「增量同步」补齐）"
+    else:
+        src_note = "SKU 级明细（京东数据看板·团长招商计划，不再按 SPU 合并）"
     if sku_trs:
         sku_trs.append('<tr id="skuNoMatch" style="display:none"><td colspan="9" class="l hint" '
                        'style="padding:18px">没有匹配的商品</td></tr>')
         sku_body = "".join(sku_trs)
     else:
-        sku_body = '<tr><td colspan="9" class="l hint" style="padding:18px">当前区间暂无商品出单数据</td></tr>'
+        if is_today:
+            empty_txt = ("今日实时暂无团长招商计划出单商品" if rt_ready
+                         else "今日实时 SKU 级商品数据待刷新，点击右上角「刷新今日实时」获取")
+        else:
+            empty_txt = "当前区间暂无 SKU 级商品数据，可点「增量同步」补齐"
+        sku_body = f'<tr><td colspan="9" class="l hint" style="padding:18px">{empty_txt}</td></tr>'
+    sku_accs: list = []
+    for e in sku_items:
+        if e["accountLabel"] not in sku_accs:
+            sku_accs.append(e["accountLabel"])
+    if len(sku_accs) > 1:
+        sku_accs.sort()
     sku_acc_sel = (
         '<select id="skuAccFilter" class="act-sel" onchange="actSkuAccChange(this.value)">'
         '<option value="">全部账号</option>'
@@ -1564,21 +1655,27 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
                   for a in sku_accs)
         + '</select>'
     ) if len(sku_accs) > 1 else ""
+    db_link = (' <a class="actlnk" href="https://jzt.jd.com/jtk/#/data-board" '
+               'target="_blank" rel="noopener noreferrer">打开京东数据看板 ↗</a>')
     sku_card = (
         '<div class="act-card">'
         '<div class="act-card-h">'
-        f'<h3>商品效果 <span class="cntb" id="skuEffectCount">{len(sku_rows)}</span>'
-        '<span class="meta">已自动关联实际报名 SKU 与推广团长/活动</span>'
+        f'<h3>商品效果 <span class="cntb" id="skuEffectCount">{len(sku_items)}</span>'
+        f'<span class="meta">{_e(src_note)}{db_link}</span>'
         '<span class="meta" id="skuFilterSum" style="color:var(--primary);display:none"></span></h3>'
         f'<div style="display:flex;gap:8px;align-items:center">{sku_acc_sel}'
         '<input id="skuEffectQ" class="act-inp" style="width:240px" placeholder="搜商品 / SKU / 团长 / 活动…" '
         f'value="{_e(kq)}" oninput="actSkuQInput(this.value)"></div>'
         '</div>'
         '<div class="act-tblwrap"><table><thead><tr>'
-        '<th class="l">实际报名商品</th><th class="l">推广团长 / 活动</th><th class="l">账号</th>'
-        '<th class="l">生效时间</th><th class="n">点击量</th><th class="n">预估订单</th>'
-        '<th class="n">预估 GMV</th><th class="n">预估费用</th><th class="n">ROI</th>'
+        '<th class="l">商品（SKU）</th><th class="l">推广团长 / 活动</th><th class="l">账号</th>'
+        '<th class="l">生效时间</th><th class="n">点击量</th><th class="n">下单订单量</th>'
+        '<th class="n">下单订单金额</th><th class="n">预估费用</th><th class="n">ROI</th>'
         f'</tr></thead><tbody id="skuEffectBody">{sku_body}</tbody></table></div></div>')
+    if sku_items:
+        n_sku_ord = sum(1 for e in sku_items if e["order_cnt"] > 0)
+        kpis_html = kpis_html.replace(f'出单商品 {n_order_sku}',
+                                      f'出单商品 {n_sku_ord}')
 
     # 每日数据表（单日视图自动附带近 7 天含今日，点击任意天直接切到当天团长诊断）
     if single_day and not union_sel:
@@ -2117,7 +2214,7 @@ def render_page(params: dict, dash_css: str) -> str:
   <details class="act-foot-note">
     <summary>数据口径与智能缓存说明</summary>
     <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
-    <p><b>SPU → 实际报名 SKU 智能纠偏</b>：京东团长诊断接口按 SPU 主品汇总（一行即该 SPU 的汇总点击/订单/GMV/费用，例如报了同 SPU 下的皂角米，京东源数据仍返回主品黄芪）；系统结合 SPU 成员表、团长推广列表与报名明细，只关联所选时间区间内生效的报名，还原实际报名 SKU、活动与生效期；同 SPU 多个报名 SKU 显示「同SPU共 N 个报名SKU / 含：…」，不把 SPU 汇总指标拆成多行；悬停「源SPU」标签可查看京东原始主品。</p>
+    <p><b>商品效果（SKU 级）</b>：不再使用京东团长诊断按 SPU 汇总的 skuAnalysis，改为读取「京东数据看板 → 计划数据 → 团长招商计划（planType=7）」的 SKU 级明细（targetCompare 按天缓存，今日实时取 qualityGoodsTop）；不再把同 SPU 下的多个报名 SKU 合并成一行，点击量/下单订单量/下单订单金额/预估费用/ROI 均按实际 SKU 展示，完成数据（完成单量/完成金额/付款佣金）显示在对应单元格下方。看板日明细未同步时自动回退到本地订单明细（按活动 × SKU，与看板「下单」口径一致，点击量/完成数据为空）。今日实时接口暂不返回 SKU 级预估费用，需次日结算。</p>
     <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细每单的 <code>cpActId</code> 精确归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）。</p>
     <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号仅约 3~5 秒）。白天自动轮询默认关闭，推荐手动按需点击刷新，降低额外访问频次（如需定时自动刷新，可在「抓取账号」弹窗中开启，默认每 {rt_min} 分钟一次）。</p>
   </details>

@@ -16,6 +16,8 @@
   cpsdays/<YYYY-MM-DD>.json 当天「订单完成」的全部有效订单 → 按 SKU 的 CPS 费用
                           （完成日口径，与数据看板付款佣金一致；一次抓一天，
                           任意区间/子区间都能拼，ERP 广告利润直接读这份）
+  db_sku.json            数据看板·团长招商计划（planType=7）SKU 级日明细
+                          （targetCompare 按 SKU 拉 90 天）+ 今日实时 TOP 商品
   state.json              最近一次抓取信息
 """
 from __future__ import annotations
@@ -498,6 +500,165 @@ def fetch_perf_day(page, day: str) -> dict:
     if int(sku_body.get("total") or 0) > len(sku) and sku:
         sku.extend(_paged(page, "/union/cp/actReport/skuAnalysis", base, page_no=2))
     return {"date": day, "fetchedAt": settings.now_iso(), "summary": summ, "cp": cp, "sku": sku}
+
+
+# ---------------------------------------------------------------- 数据看板 · 团长招商计划（SKU 级）
+# 数据看板 → 计划数据 → 团长招商计划（planType=7）：
+#   POST /union/dataBoard/planList            计划（planId 即团长活动 ID）
+#   POST /union/dataBoard/orderData           区间汇总，可带 planId / skuId
+#   POST /union/dataBoard/targetCompare       按天明细，可带 planId / skuId（支持 90 天以上区间）
+#   POST /union/dataBoard/qualityGoodsTop     区间 TOP 商品（SKU 级），可带 planId；realTime=true 为今日实时
+# 这里落一份按账号的 SKU 日明细缓存，供 /activity「商品效果」按真实 SKU 展示（不再按 SPU 合并）。
+DB_PLAN_TYPE_CP = 7
+DB_SKU_SCHEMA = 1
+DB_SKU_WINDOW_DAYS = 90
+DB_DAY_FIELDS = ("clicks", "uv", "orderCnt", "orderClicksCvr", "orderGmv",
+                 "preCommAmount", "preCommRate", "fiOrderCnt", "fiOrderGmv",
+                 "payCommAmount", "payCommRate", "roi")
+
+
+def db_sku_path(key: str) -> Path:
+    return acct_dir(key) / "db_sku.json"
+
+
+def _db_trim_day(row: dict) -> dict:
+    return {k: row.get(k) for k in DB_DAY_FIELDS if k in row}
+
+
+def signup_skus_in_range(rows: list, start: str, end: str) -> list[str]:
+    """报名记录里在 [start, end] 有生效期的团长活动 SKU（去重）。"""
+    out: set = set()
+    for r in rows or []:
+        if r.get("official"):
+            continue
+        s0 = str(r.get("startDate") or "")
+        e0 = str(r.get("endDate") or "")
+        if not (s0 or e0):
+            continue
+        if s0 <= end and (e0 or "9999-99-99") >= start:
+            sid = str(r.get("skuId") or "").strip()
+            if sid:
+                out.add(sid)
+    return sorted(out)
+
+
+def fetch_db_sku_days(page, sku_ids: list, start: str, end: str,
+                      batch_size: int = 5, delay: float = 0.25,
+                      verbose=None) -> dict:
+    """并发分批拉取各 SKU 的团长招商计划日指标（targetCompare）。"""
+    clean = [str(x).strip() for x in dict.fromkeys(sku_ids or []) if str(x or "").strip()]
+    out: dict = {}
+    errors: list = []
+    url = "https://atoms-api.jd.com/union/dataBoard/targetCompare?requestFrom=0"
+    for i in range(0, len(clean), max(int(batch_size), 1)):
+        batch = clean[i:i + max(int(batch_size), 1)]
+        reqs = [{
+            "url": url,
+            "payload": {
+                "startDate": start, "endDate": end, "planType": DB_PLAN_TYPE_CP,
+                "planId": None, "skuId": int(sid) if sid.isdigit() else sid,
+                "realTime": False,
+            },
+        } for sid in batch]
+        try:
+            res_list = page.evaluate(_JS_POST_BATCH, reqs)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"batch {batch[0]}..{batch[-1]}: {exc}")
+            continue
+        if not isinstance(res_list, list):
+            errors.append(f"batch {batch[0]}..{batch[-1]}: 无效响应")
+            continue
+        for sid, res in zip(batch, res_list):
+            if not isinstance(res, dict) or res.get("status") != 200:
+                errors.append(f"{sid}: HTTP {res.get('status') if isinstance(res, dict) else res}")
+                continue
+            try:
+                d = json.loads(res.get("text") or "{}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{sid}: {exc}")
+                continue
+            if d.get("code") not in (1, 0):
+                errors.append(f"{sid}: {json.dumps(d, ensure_ascii=False)[:120]}")
+                continue
+            days: dict = {}
+            for row in d.get("data") or []:
+                day = str(row.get("date") or "").strip()
+                if day:
+                    days[day] = _db_trim_day(row)
+            if days:
+                out[sid] = days
+        if verbose and i + batch_size < len(clean):
+            verbose(f"    数据看板 SKU {min(i + batch_size, len(clean))}/{len(clean)}")
+        if delay and i + batch_size < len(clean):
+            time.sleep(delay)
+    return {"skus": out, "errors": errors[:10]}
+
+
+def sync_db_skus(page, key: str, sku_ids: list, start: str, end: str,
+                 names: dict | None = None, verbose=None) -> dict:
+    """拉取并合并数据看板 SKU 日指标到 acct_dir/db_sku.json。"""
+    got = fetch_db_sku_days(page, sku_ids, start, end, verbose=verbose)
+    skus_new = got.get("skus") or {}
+    path = db_sku_path(key)
+    with _write_lock:
+        doc = _read(path, {}) or {}
+        skus = dict(doc.get("skus") or {})
+        for sid, days in skus_new.items():
+            cur = dict((skus.get(sid) or {}).get("days") or {})
+            cur.update(days)
+            keep_days = sorted(cur.keys())[-DB_SKU_WINDOW_DAYS:]
+            nm = ((names or {}).get(sid) or (skus.get(sid) or {}).get("name") or "")
+            skus[sid] = {"days": {d: cur[d] for d in keep_days},
+                         "name": nm, "updatedAt": settings.now_iso()}
+        doc.update({
+            "schema": DB_SKU_SCHEMA,
+            "updatedAt": settings.now_iso(),
+            "daysStart": min(str(doc.get("daysStart") or start), start),
+            "daysEnd": end,
+            "skus": skus,
+        })
+        _write(path, doc)
+    return {"skus": len(skus_new),
+            "days": sum(len(v or {}) for v in skus_new.values()),
+            "errors": got.get("errors") or []}
+
+
+def fetch_db_realtime_top(page, day: str) -> dict:
+    """数据看板·团长招商计划今日实时 TOP 商品（真实 SKU 级）。"""
+    d = _post(page, "https://atoms-api.jd.com/union/dataBoard/qualityGoodsTop?requestFrom=0", {
+        "startDate": day, "endDate": day, "planType": DB_PLAN_TYPE_CP,
+        "planId": None, "realTime": True, "sort": 2,
+    })
+    keys = ("skuId", "skuName", "clicks", "orderCnt", "orderGmv",
+            "fiOrderCnt", "fiOrderGmv", "orderNewCustomerCnt", "finishNewCustomerCnt")
+    rows = [{k: r.get(k) for k in keys if k in r} for r in (d.get("data") or [])][:50]
+    return {"date": day, "fetchedAt": settings.now_iso(), "rows": rows}
+
+
+def save_db_realtime(key: str, data: dict) -> None:
+    path = db_sku_path(key)
+    with _write_lock:
+        doc = _read(path, {}) or {}
+        doc.update({"schema": DB_SKU_SCHEMA, "realtime": data})
+        _write(path, doc)
+
+
+def load_db_sku(keys: list, start: str, end: str) -> dict:
+    """读取数据看板 SKU 级缓存：区间内日明细 + 今日实时 TOP。"""
+    out: dict = {"days": {}, "realtime": {}}
+    for key in keys:
+        doc = _read(db_sku_path(key), {}) or {}
+        sk_out: dict = {}
+        for sid, info in (doc.get("skus") or {}).items():
+            days = {str(d): row for d, row in ((info or {}).get("days") or {}).items()
+                    if start <= str(d) <= end}
+            if days:
+                sk_out[str(sid)] = {"days": days, "name": (info or {}).get("name") or ""}
+        out["days"][key] = sk_out
+        rt = doc.get("realtime")
+        if isinstance(rt, dict):
+            out["realtime"][key] = rt
+    return out
 
 
 # ---------------------------------------------------------------- 订单明细（活动维度）
@@ -1466,6 +1627,33 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                 res = _merge_signups(key, fresh)
                 rec["signups"] = len(fresh)
                 rec["errors"].extend(errors[:3])
+                if jtk_ready:
+                    try:
+                        _RUNNING["progress"] = f"{head}数据看板团长招商计划 SKU 级指标…"
+                        yday = (today - dt.timedelta(days=1)).isoformat()
+                        db_start = (today - dt.timedelta(days=DB_SKU_WINDOW_DAYS - 1)).isoformat()
+                        db_skus = signup_skus_in_range(res["rows"], db_start, yday)
+                        if db_skus:
+                            names = {}
+                            for r in res["rows"]:
+                                sid = str(r.get("skuId") or "").strip()
+                                nm = str(r.get("skuName") or "").strip()
+                                if sid and nm:
+                                    names[sid] = nm
+                            dbres = sync_db_skus(page, key, db_skus, db_start, yday,
+                                                 names=names, verbose=log)
+                            rec["dbSkus"] = int(dbres.get("skus") or 0)
+                            if dbres.get("errors"):
+                                rec["errors"].extend(dbres["errors"][:2])
+                            log(f"[{label}] 数据看板 SKU 级日指标 {rec['dbSkus']} 个（{db_start}~{yday}）")
+                        try:
+                            rt = fetch_db_realtime_top(page, today.isoformat())
+                            save_db_realtime(key, rt)
+                            rec["dbRealtime"] = len(rt.get("rows") or [])
+                        except Exception as exc:  # noqa: BLE001
+                            rec["errors"].append(f"db_realtime: {exc}")
+                    except Exception as exc:  # noqa: BLE001
+                        rec["errors"].append(f"db_sku: {exc}")
                 _save_state(key, {"lastRun": settings.now_iso(), "start": log_start, "end": end,
                                   "perfStart": perf_start, "perfEnd": perf_end,
                                   "signupRows": len(res["rows"]), "added": res["added"],
@@ -1604,6 +1792,32 @@ def refresh_recent_perf(days: int = 2, accounts=None, log=lambda m: None,
                         log(f"[{label}] 补齐 SPU→SKU 映射 {n_spu} 个")
                 except Exception:  # noqa: BLE001
                     pass
+            # 数据看板·团长招商计划：今日实时 TOP + 昨日 SKU 日明细（缓存稳定后跳过）
+            try:
+                rt = fetch_db_realtime_top(page, today.isoformat())
+                save_db_realtime(key, rt)
+                rec["dbRealtime"] = len(rt.get("rows") or [])
+            except Exception as exc:  # noqa: BLE001
+                rec["errors"].append(f"db_realtime: {exc}")
+            try:
+                yday = (today - dt.timedelta(days=1)).isoformat()
+                db_doc = _read(db_sku_path(key), {}) or {}
+                db_stable = (str(db_doc.get("daysEnd") or "") >= yday
+                             and str(db_doc.get("updatedAt") or "") >= f"{today.isoformat()}T09:30:00")
+                has_hist_refresh = any(d != today.isoformat() for d in target_days)
+                if not db_stable or has_hist_refresh:
+                    sd = _read(acct_dir(key) / "signups.json", {"rows": []}) or {}
+                    srows = sd.get("rows") or []
+                    db_start = (today - dt.timedelta(days=DB_SKU_WINDOW_DAYS - 1)).isoformat()
+                    db_skus = signup_skus_in_range(srows, db_start, yday)
+                    if not db_skus:
+                        db_skus = sorted((db_doc.get("skus") or {}).keys())
+                    if db_skus:
+                        log(f"[{label}] 数据看板 SKU 级日指标 {len(db_skus)} 个…")
+                        sync_db_skus(page, key, db_skus, db_start, yday, verbose=log)
+                        rec["dbSkus"] = len(db_skus)
+            except Exception as exc:  # noqa: BLE001
+                rec["errors"].append(f"db_sku: {exc}")
             log(f"[{label}] 团长诊断刷新完成：写入 {rec['filled']} 天"
                 + (f"，跳过已缓存 {rec['skipped']} 天" if rec["skipped"] else "")
                 + (f"，暂无出单 {','.join(rec['empty'])}" if rec["empty"] else ""))
