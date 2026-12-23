@@ -134,6 +134,22 @@ def _sum_db_days(days: dict) -> dict:
     return out
 
 
+def _rec_covers_day(r: dict, day: str) -> bool:
+    s0 = str(r.get("startDate") or "")
+    e0 = str(r.get("endDate") or "")
+    if not (s0 or e0):
+        return False
+    return (not s0 or s0 <= day) and (not e0 or e0 >= day)
+
+
+def _rec_rank(r: dict) -> tuple:
+    """同一天同一 SKU 被多个团长活动覆盖时：佣金+服务费最高者生效（被切给该团长）；
+    费率相同按报名操作时间最新者优先。"""
+    comm = _db_num(r.get("commission"))
+    sf = _db_num(r.get("serviceFee"))
+    return (comm + sf, comm, sf, str(r.get("optTime") or ""), str(r.get("startDate") or ""))
+
+
 def _sku_link(sid: str, label: str | None = None, cls: str = "skulink",
               title: str = "在新标签打开京东商品页") -> str:
     s = str(sid or "").strip()
@@ -1436,16 +1452,39 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
         d0 = dt.date.fromisoformat(start)
         d1e = min(dt.date.fromisoformat(end), dt.date.fromisoformat(yday_iso))
         expected_days = (d1e - d0).days + 1 if d1e >= d0 else 0
+        d1_full = dt.date.fromisoformat(end)
+        range_days = [(d0 + dt.timedelta(days=i)).isoformat()
+                      for i in range(max((d1_full - d0).days + 1, 0))]
     except ValueError:
         expected_days = 0
+        range_days = []
 
     sku_items: list = []
     for (ak, sid), c in cand.items():
         acct_lab = labels.get(ak, ak)
-        recs = [r for r in (signup_by_as.get((ak, sid)) or []) if _in_range_rec(r)]
+        recs_all = signup_by_as.get((ak, sid)) or []
         if union_sel:
-            recs = [r for r in recs if str(r.get("cpUnionId") or "") == union_sel]
-        recs_sorted = sorted(recs, key=lambda r: str(r.get("optTime") or ""), reverse=True)
+            recs_all = [r for r in recs_all if str(r.get("cpUnionId") or "") == union_sel]
+        # 按所选区间逐天裁定生效报名：只认落在活动区间内的一条，
+        # 同一天多个团长/活动重叠时取「佣金+服务费」最高者（当天被切过去的团长）。
+        win_by_rec: dict = {}
+        win_order: list = []
+        for day in range_days:
+            day_recs = [r for r in recs_all if _rec_covers_day(r, day)]
+            if not day_recs:
+                continue
+            win = max(day_recs, key=_rec_rank)
+            rk = str(win.get("key") or "|".join(str(win.get(x) or "") for x in
+                     ("activityId", "cpUnionId", "skuId", "startDate", "endDate", "optTime")))
+            w = win_by_rec.get(rk)
+            if w is None:
+                w = {"rec": win, "days": []}
+                win_by_rec[rk] = w
+                win_order.append(rk)
+            w["days"].append(day)
+        if not win_order:
+            # 所选日期不在任何团长活动报名生效区间内 → 不展示该 SKU
+            continue
 
         ordm = ord_map.get((ak, sid))
         dbm = None
@@ -1490,8 +1529,6 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
                 order_gmv = float(ordm["gmv"])
                 fee = float(ordm["fee"])
             else:
-                if not recs:
-                    continue
                 src = "none"
                 order_cnt = 0
                 order_gmv = 0.0
@@ -1503,17 +1540,20 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
         act_meta: dict = {}
         s0s: list = []
         e0s: list = []
-        for r in recs_sorted:
+        for rk in win_order:
+            w = win_by_rec[rk]
+            r = w["rec"]
+            days = sorted(w.get("days") or [])
+            if not days:
+                continue
+            # 生效期只展示在所选区间内真正生效的日期段（活动区间交集）
+            rs0, re0 = days[0], days[-1]
+            s0s.append(rs0)
+            e0s.append(re0)
             uid = str(r.get("cpUnionId") or "").strip()
             if uid:
                 cap_dict.setdefault(uid, (r.get("cpUnionName")
                                           or (unions.get(uid) or {}).get("name") or uid))
-            rs0 = str(r.get("startDate") or "")
-            re0 = str(r.get("endDate") or "")
-            if rs0:
-                s0s.append(rs0)
-            if re0:
-                e0s.append(re0)
             aid = str(r.get("activityId") or "").strip()
             if not aid:
                 continue
@@ -1624,13 +1664,13 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
     elif is_today:
         src_note = "今日实时 TOP 商品（数据看板·团长招商计划，SKU 级）；预估费用/ROI 需次日结算"
     elif "db" in sku_srcs:
-        src_note = "SKU 级明细（京东数据看板·团长招商计划，不再按 SPU 合并）"
+        src_note = "SKU 级明细（京东数据看板·团长招商计划；同日多团长重叠取佣金+服务费最高）"
         if "ord" in sku_srcs or "none" in sku_srcs:
             src_note += " · 部分 SKU 看板日明细待「增量同步」补齐"
     elif "ord" in sku_srcs:
         src_note = "SKU 级明细（本地订单明细；点击量/完成数据待「增量同步」补齐）"
     else:
-        src_note = "SKU 级明细（京东数据看板·团长招商计划，不再按 SPU 合并）"
+        src_note = "SKU 级明细（京东数据看板·团长招商计划；同日多团长重叠取佣金+服务费最高）"
     if sku_trs:
         sku_trs.append('<tr id="skuNoMatch" style="display:none"><td colspan="9" class="l hint" '
                        'style="padding:18px">没有匹配的商品</td></tr>')
@@ -2214,7 +2254,7 @@ def render_page(params: dict, dash_css: str) -> str:
   <details class="act-foot-note">
     <summary>数据口径与智能缓存说明</summary>
     <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
-    <p><b>商品效果（SKU 级）</b>：不再使用京东团长诊断按 SPU 汇总的 skuAnalysis，改为读取「京东数据看板 → 计划数据 → 团长招商计划（planType=7）」的 SKU 级明细（targetCompare 按天缓存，今日实时取 qualityGoodsTop）；不再把同 SPU 下的多个报名 SKU 合并成一行，点击量/下单订单量/下单订单金额/预估费用/ROI 均按实际 SKU 展示，完成数据（完成单量/完成金额/付款佣金）显示在对应单元格下方。看板日明细未同步时自动回退到本地订单明细（按活动 × SKU，与看板「下单」口径一致，点击量/完成数据为空）。今日实时接口暂不返回 SKU 级预估费用，需次日结算。</p>
+    <p><b>商品效果（SKU 级）</b>：不再使用京东团长诊断按 SPU 汇总的 skuAnalysis，改为读取「京东数据看板 → 计划数据 → 团长招商计划（planType=7）」的 SKU 级明细（targetCompare 按天缓存，今日实时取 qualityGoodsTop）；不再把同 SPU 下的多个报名 SKU 合并成一行，点击量/下单订单量/下单订单金额/预估费用/ROI 均按实际 SKU 展示，完成数据（完成单量/完成金额/付款佣金）显示在对应单元格下方。生效团长/活动按天裁定：只展示所选日期落在报名生效区间内的记录；同一天同一 SKU 被多个团长活动覆盖时，取「商品佣金 + 团长服务费」最高的一条（费率相同取报名操作时间最新），生效时间按所选区间内实际生效的日期段展示。看板日明细未同步时自动回退到本地订单明细（按活动 × SKU，与看板「下单」口径一致，点击量/完成数据为空）。今日实时接口暂不返回 SKU 级预估费用，需次日结算。</p>
     <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细每单的 <code>cpActId</code> 精确归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）。</p>
     <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号仅约 3~5 秒）。白天自动轮询默认关闭，推荐手动按需点击刷新，降低额外访问频次（如需定时自动刷新，可在「抓取账号」弹窗中开启，默认每 {rt_min} 分钟一次）。</p>
   </details>
