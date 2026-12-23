@@ -1188,7 +1188,7 @@ class ProfitRunner:
                                            timeout=900, name="profit"):
                         pw = ctx = None
                         try:
-                            self._set(message=f"正在启动浏览器（{acc_label}）…")
+                            self._set(message=f"正在启动浏览器（{acc_label}，{idx}/{len(accounts)}）…")
                             pw, ctx = launch_persistent(headless=True, account=account)
                             page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
                             page.goto(BOARD_PAGE, wait_until="domcontentloaded", timeout=90000)

@@ -3457,7 +3457,11 @@ function mbActualCard(a, estimate){
 function maobao(){
   if(!ROWS.length){ msg('先查询出利润明细，再做毛保诊断','bad'); return; }
   var acc=$('pfAcc').value, s=$('pfStart').value, e=$('pfEnd').value;
-  $('mbMeta').textContent = ((INIT.labels||{})[acc]||acc) + ' · ' + s + ' ~ ' + e;
+  if(acc === 'all'){
+    var mr = (INIT.maobao || {}).rules || {};
+    acc = Object.keys(mr)[0] || '';
+  }
+  $('mbMeta').textContent = (((INIT.labels||{})[acc]||acc) || '自动选择配置毛保线的账号') + ' · ' + s + ' ~ ' + e;
   $('mbBody').innerHTML = '<div class="hint">正在按京东口径测算…</div>';
   $('mbModal').classList.add('open');
   fetch('/api/maobao/diagnose?account='+encodeURIComponent(acc)
@@ -3465,6 +3469,7 @@ function maobao(){
     .then(function(r){ return r.json(); })
     .then(function(d){
       if(!d.ok){ $('mbBody').innerHTML='<div class="warn">'+esc(d.error||'测算失败')+'</div>'; return; }
+      if(d.accountLabel){ $('mbMeta').textContent = d.accountLabel + ' · ' + s + ' ~ ' + e; }
       var groups=d.groups||[], tot=d.total||{};
       var estimate=0; groups.forEach(function(g){ estimate += (g.shortfall||0); });
       var hasRules = !!(d.rules && Object.keys(d.rules).length);
@@ -3525,9 +3530,9 @@ else boot();
 def profit_page(request: Request):
     q = request.query_params
     keys = [a["key"] for a in settings.ad_accounts()]
-    acc = q.get("account") or settings.MAIN_ACCOUNT
+    acc = q.get("account") or "all"
     if acc != "all" and acc not in keys:
-        acc = settings.MAIN_ACCOUNT
+        acc = "all"
     start, end = _last_month_range()
     if q.get("start") and q.get("end"):
         try:
@@ -4015,9 +4020,9 @@ def maobao_page(request: Request):
 def api_maobao_diagnose(account: str = "", start: str = "", end: str = ""):
     """利润页「毛保诊断」弹窗走同一套后端口径，避免 JS 再算一遍旧公式。"""
     keys = [a["key"] for a in settings.ad_accounts()]
-    acc = account or next((k for k in keys if maobao.rules_for(k)), settings.MAIN_ACCOUNT)
-    if acc not in keys:
-        acc = settings.MAIN_ACCOUNT
+    acc = str(account or "").strip()
+    if acc == "all" or acc not in keys:
+        acc = next((k for k in keys if maobao.rules_for(k)), settings.MAIN_ACCOUNT)
     d1, d2 = _last_month_range()
     try:
         s, e = profit.norm_range(start or d1, end or d2)
@@ -4026,6 +4031,8 @@ def api_maobao_diagnose(account: str = "", start: str = "", end: str = ""):
     diag = _maobao_diag(acc, s, e)
     if not diag:
         return JSONResponse({"ok": False, "error": "该区间没有利润缓存，请先到「月度利润」查询"}, status_code=404)
+    diag["account"] = acc
+    diag["accountLabel"] = settings.get_account(acc).get("label") or acc
     return JSONResponse(diag)
 
 
@@ -4080,7 +4087,8 @@ def api_profit_run(account: str | None = None, start: str = "", end: str = "", f
                    accounts: str = ""):
     """按 SKU 跨账号合并（花费跟着投放账号走）。
 
-    页面下拉选中的账号排第一：结果默认展示它，其余账号只为跨账号归集成交/花费。
+    默认「全部账号」：把全部账号都抓一遍并合成一张总览表；下拉选了某个账号时，
+    它排第一（结果默认展示它），其余账号仍一起抓，用于跨账号归集成交/花费。
     """
     try:
         wanted = [x for x in (accounts or "").split(",") if x.strip()]
@@ -4093,7 +4101,8 @@ def api_profit_run(account: str | None = None, start: str = "", end: str = "", f
             keys = all_keys
         if not keys:
             return {"ok": False, "error": "没有可用的账号"}
-        return _profit.run_background(keys[0], start, end, force=bool(force), accounts=keys)
+        first = keys[0] if len(keys) == 1 else "all"
+        return _profit.run_background(first, start, end, force=bool(force), accounts=keys)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
