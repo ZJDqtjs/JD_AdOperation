@@ -26,7 +26,7 @@
     meta: null,
     data: {},
     busy: false,
-    sort: { ads: 'cost', profit: 'net', price: 'amt' },
+    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'fiOrderCnt' },
     q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
   };
 
@@ -347,6 +347,12 @@
     'price:rise': { field: 'changeDodPct', dir: -1, label: '按涨幅' },
     'price:priceLatest': { field: 'priceLatest', dir: -1, label: '按价格' },
     'price:swingPct': { field: 'swingPct', dir: -1, label: '按波动' },
+    // 活动页 SKU 效果：下单口径与完成口径分开排，别混着看
+    'act:fiOrderCnt': { field: 'fiOrderCnt', dir: -1, label: '按成交件数' },
+    'act:orderCnt': { field: 'orderCnt', dir: -1, label: '按下单量' },
+    'act:fiGmv': { field: 'fiGmv', dir: -1, label: '按完成金额' },
+    'act:orderGmv': { field: 'orderGmv', dir: -1, label: '按下单金额' },
+    'act:clicks': { field: 'clicks', dir: -1, label: '按点击' },
   };
 
   function sortRows(rows, key) {
@@ -853,7 +859,10 @@
   function renderActivity(d) {
     let h = '';
     const rt = d.realtime || {};
-    const isRt = (d.range || {}).start === (d.range || {}).end;
+    // 只有**今天**才显示今日实时面板。
+    // 之前用「区间首尾相同」判断，切到「昨天」也是单日，于是今天的实时面板
+    // 还挂在那儿、显示的还是今天的数 —— 由后端明确告知是不是今天。
+    const isRt = d.isToday === true;
 
     // ── 总览
     // 今日实时要标清「数据是什么时候刷的」，并给一个刷新按钮
@@ -863,7 +872,7 @@
     h += '<div class="card"><div class="card-h"><h3>' +
       (isRt ? '今日实时' : '区间总览') + '</h3>' +
       (isRt && rtAt ? '<span class="sub">' + esc(rtAt) + ' 更新</span>' : '') +
-      '<button class="rtbtn" type="button" data-act="rt-refresh">刷新实时</button>' +
+      (isRt ? '<button class="rtbtn" type="button" data-act="rt-refresh">刷新实时</button>' : '') +
       '<span class="sub">' + rtSub + '</span></div><div class="card-b">';
     if (isRt && rt.available) {
       // 全部走 **下单预估口径**（perf），与桌面端今日实时一致。
@@ -902,11 +911,18 @@
     // ── SKU 列表（主角）
     const skus = d.skus || [];
     h += '<div class="sec-title">SKU 效果</div>';
+    h += '<div class="sortbar">' +
+      sortChip('act:fiOrderCnt', '按成交件数') +
+      sortChip('act:orderCnt', '按下单量') +
+      sortChip('act:fiGmv', '按完成金额') +
+      sortChip('act:orderGmv', '按下单金额') +
+      sortChip('act:clicks', '按点击') +
+      '</div>';
     if (!skus.length) {
       h += '<div class="card"><div class="empty"><div class="s">该区间没有 SKU 数据</div></div></div>';
     } else {
       h += '<div class="card"><div class="list" data-list="actskus">';
-      skus.forEach((s) => {
+      sortRows(skus, 'act:' + (S.sort.act || 'fiOrderCnt')).forEach((s) => {
         // 「推广团长 / 活动」与桌面端对齐：只显示**当期真正生效过**的团长，
         // 被切走、已过期的团长不再出现在这里（明细抽屉里仍能查到全部报名）。
         const leaders = s.leaders || [];
@@ -1367,6 +1383,7 @@
         if (v === 'ads') renderAds(S.data.ads);
         else if (v === 'profit') renderProfit(S.data.profit);
         else if (v === 'price') renderPrice(S.data.price);
+        else if (v === 'activity') renderActivity(S.data.activity);
         return;
       }
       const preset = e.target.closest('[data-preset]');

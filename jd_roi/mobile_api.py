@@ -725,6 +725,9 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
     return {
         "ok": True,
         "range": {"start": start, "end": end},
+        # 这一段到底是不是「今天」——只有今天才显示今日实时面板。
+        # 前端之前用 start===end 判断，于是切到「昨天」也把今天的实时面板挂着。
+        "isToday": (start == end == today_iso),
         "accounts": [{"key": k, "label": labels.get(k, k)} for k in keys],
         "realtime": rt,
         "daily": day_rows,
