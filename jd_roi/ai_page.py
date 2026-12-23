@@ -602,6 +602,7 @@ document.addEventListener('DOMContentLoaded', bootstrap);
 
 _QUICK_MAIN = ["今天先调哪几个计划？按 P0 顺序说",
                "把 P0 动作写成可直接执行的参数（预算/目标ROI/否定词）",
+               "哪些计划 CPA 已经超过单均毛利（每单净亏）？先怎么办",
                "为什么这几个计划先观察不动？"]
 _QUICK_MORE = ["定向人群（DMP 人群包）要不要做？先怎么做？",
                "哪些地域该屏蔽、哪些该加价？",
@@ -831,6 +832,12 @@ def _review_block(review: dict | None, ai: dict | None, tips: dict | None = None
         ("成交", f"¥{amt:,.0f}", ""),
         ("ROI", f"{k.get('roi')} / 保本 {k.get('breakeven')}",
          "good" if (gap is not None and float(gap) >= 0) else "bad"),
+    ]
+    k_cpa, k_gpo, k_net = k.get("cpa"), k.get("profitPerOrder"), k.get("netPerOrder")
+    if k_cpa is not None and k_gpo is not None:
+        kpi_items.append(("CPA / 单均毛利", f"¥{float(k_cpa):.2f} / ¥{float(k_gpo):.2f}",
+                          "good" if float(k_net or 0) >= 0 else "bad"))
+    kpi_items += [
         ("待确认", todo_txt, "bad" if n0 else ""),
         ("预计止损", f"¥{bleed:,.0f}/天", ""),
         ("已核对", f"先观察 {len(hold)} · 已止血 {len(stopped)}", ""),

@@ -278,6 +278,22 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
     if meta.get("costUnranged"):
         notes.append("成本口径异常：本轮成本表未按所选区间（用了整表历史均价），保本 ROI 可能有偏差——"
                      "先别按它下止损动作，等成本表按区间刷新后再看。")
+    # ERP 新接口口径（2026-12）：unitProfit 优先；_period 区分区间真实成交/全量兜底/入仓资料价；
+    # meta.sku_missing 是请求了但上游没找到的 SKU。把影响判断的口径异常先提示出来。
+    cov_cost = meta.get("costCoverage") or {}
+    pc = cov_cost.get("periodCounts") or {}
+    if pc.get("all") or pc.get("spec"):
+        notes.append(
+            f"成本口径：{pc.get('all', 0)} 个 SKU 所选区间无成交（_period=all，成本/毛利用全量历史兜底，"
+            f"_qty=0、periodProfit=0，不代表区间真实成交成本）；{pc.get('spec', 0)} 个为入仓品仅资料价"
+            f"（_period=spec）；对这类 SKU 的毛利判断要留余地。")
+    missing_cost = cov_cost.get("skuMissing") or []
+    if missing_cost:
+        notes.append(
+            "ERP 未找到这些 SKU 的成本（meta.sku_missing）："
+            + "、".join(str(x) for x in missing_cost[:8])
+            + ("…" if len(missing_cost) > 8 else "")
+            + "；请核对商品编码/店铺，改完可用 refresh=1 立即刷新。")
 
     # 成本口径异常：单件成本明显高于售价（gross 低于售价一半或毛利率 < -50%）。
     # 这类 SKU 的「保本线」是错的，不能据此让用户拉黑/暂停，只能先让他核对成本。
@@ -344,6 +360,10 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
             "status": status, "cost": round(cost, 1), "dailyCost": round(daily_cost, 1),
             "ord": ord_, "roi": round(roi, 2), "roiW1": round(roi1, 2),
             "roiW0": round(roi0, 2), "breakeven": be, "growLine": grow,
+            # 单件毛利（元/件）· 单均毛利（单件毛利 × 件/单）· CPA（花费÷订单）· 单均净利
+            "unitProfit": p.get("unitProfit"), "itemsPerOrder": p.get("itemsPerOrder"),
+            "profitPerOrder": p.get("profitPerOrder"), "breakevenCpa": p.get("breakevenCpa"),
+            "cpa": p.get("cpa"), "netPerOrder": p.get("netPerOrder"),
             "budget": budget, "budgetUtil": round(util, 1) if util else None,
             "costMapped": bool(p.get("costMapped")), "costSuspect": plan_suspect,
         })
@@ -388,8 +408,13 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
         base = {"account": acct, "accountLabel": acct_labels.get(acct, acct),
                 "campaignId": cid, "planName": name, "targetType": "计划",
                 "target": name}
+        cpa_v, gpo_v = _f(p.get("cpa")), _f(p.get("profitPerOrder"))
+        cpa_seg = (f"，CPA ¥{cpa_v:.2f} vs 单均毛利 ¥{gpo_v:.2f}"
+                   f"（单均净利 ¥{_f(p.get('netPerOrder')):+.2f}）"
+                   if (cpa_v > 0 and gpo_v > 0) else "")
         ev = (f"{days} 天花费 ¥{_money(cost)}（日均 ¥{_money(daily_cost)}），"
               f"ROI {roi:.2f} vs 保本 {be:.2f} / 放量线 {grow:.2f}，{ord_} 单"
+              + cpa_seg
               + (f"，预算利用率 {util:.0f}%" if util else "")
               + (f"，状态{status}" if status else ""))
 
@@ -574,16 +599,26 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
             continue
         plan_name = (next((x for x in rel_plans if x in active_names), "")
                      or (rel_plans[0] if rel_plans else ""))
+        est2 = (s.get("est") or {}).get("w2") or {}
         sku_rows.append({"skuId": sid, "name": name, "account": acct,
                          "accountLabel": acct_labels.get(acct, acct),
                          "cost": round(cost, 1), "ord": ord_, "roi": round(roi, 2),
                          "breakeven": be, "growLine": grow,
+                         "unitProfit": s.get("unitProfit"), "profitPerOrder": est2.get("grossPerOrder"),
+                         "cpa": est2.get("cpa"), "netPerOrder": est2.get("netPerOrder"),
+                         "costPeriod": s.get("costPeriod"),
                          "plan": plan_name, "costSource": s.get("costSource")})
         base = {"account": acct, "accountLabel": acct_labels.get(acct, acct),
                 "campaignId": "", "planName": plan_name or "（跨计划）",
                 "targetType": "商品", "target": name, "skuId": sid}
+        s_cpa, s_gpo = _f(est2.get("cpa")), _f(est2.get("grossPerOrder"))
+        s_seg = (f"，单件毛利 ¥{_f(s.get('unitProfit')):.2f} × {_f(est2.get('itemsPerOrder')):.2f} 件/单"
+                 f" = 单均毛利 ¥{s_gpo:.2f}，CPA ¥{s_cpa:.2f}（单均净利 ¥{s_gpo - s_cpa:+.2f}）"
+                 if (s_cpa > 0 and s_gpo > 0) else "")
+        s_per = {"all": "，成本为区间无成交的全量兜底", "spec": "，入仓品仅资料价"}.get(
+            str(s.get("costPeriod") or ""), "")
         ev = (f"SKU {sid} 本期花费 ¥{_money(cost)}，ROI {roi:.2f} vs 保本 {be:.2f}，"
-              f"{ord_} 单（成本来源 {s.get('costSource') or '全店口径'}）")
+              f"{ord_} 单（成本来源 {s.get('costSource') or '全店口径'}{s_per}）" + s_seg)
         if be <= 0 and cost >= min_sku:
             if sid in suspect_skus:
                 add({**base, "priority": "P1", "code": "fix_data",
@@ -722,6 +757,13 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
     amt_sum = sum(_f((p.get("wins") or {}).get("w2", {}).get("amt")) for p in (data.get("plans") or [])
                   if not keys or p.get("account") in keys)
     roi_sum = round(amt_sum / cost_sum, 2) if cost_sum else 0.0
+    # 整店平均订单成本 CPA（花费÷订单）对比单均毛利（按订单数加权的计划单均毛利）
+    ord_sum = sum(int(_f(r.get("ord"))) for r in plan_rows)
+    kpi_cpa = round(cost_sum / ord_sum, 2) if ord_sum else None
+    kpi_gpo = (round(sum(_f(r.get("profitPerOrder")) * int(_f(r.get("ord")))
+                         for r in plan_rows) / ord_sum, 2) if ord_sum else None)
+    kpi_net = (round(kpi_gpo - kpi_cpa, 2)
+               if (kpi_cpa is not None and kpi_gpo is not None) else None)
     bleed = sum(_f(a.get("_impact")) for a in actions
                 if a.get("priority") in ("P0", "P1") and a.get("code") in
                 ("pause_plan", "cut_budget", "blacklist_sku", "negate_words", "lower_bid"))
@@ -769,6 +811,10 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
             "p2": sum(1 for a in sorted_actions if a.get("priority") == "P2"),
             "bleedPerDay": round(bleed, 1),
             "costPerDay": round(cost_sum / days, 1) if days else 0,
+            "orders": ord_sum,
+            "cpa": kpi_cpa,
+            "profitPerOrder": kpi_gpo,
+            "netPerOrder": kpi_net,
             "hold": len(hold_list),
             "stopped": len(stopped_list),
         },
@@ -778,7 +824,9 @@ def build(data: dict, account: str | None = None, today: str | None = None) -> d
         "plans": sorted(plan_rows, key=lambda x: -x["cost"]),
         "skus": sorted(sku_rows, key=lambda x: -x["cost"])[:30],
         "notes": notes,
-        "caliber": ("保本 ROI=前台件单价÷单件贡献；ROI<保本=净失血。"
+        "caliber": ("保本 ROI=前台件单价÷单件毛利（优先 ERP unitProfit）；ROI<保本=净失血。"
+                    "单均毛利=单件毛利×件/单；CPA（平均订单成本）=花费÷订单，"
+                    "CPA>单均毛利 ⇔ 每成交一单净亏。"
                     "预算利用率取京准通计划行 costProgress，预算额取 budget。"
                     "只给建议，执行前必须人工确认。"),
     }
@@ -829,6 +877,9 @@ def compact(review: dict, max_actions: int = 10, max_plans: int = 12) -> dict:
             "cost": p.get("cost"), "dailyCost": p.get("dailyCost"), "roi": p.get("roi"),
             "breakeven": p.get("breakeven"), "budget": p.get("budget"),
             "budgetUtil": p.get("budgetUtil"), "ord": p.get("ord"),
+            "unitProfit": p.get("unitProfit"), "itemsPerOrder": p.get("itemsPerOrder"),
+            "profitPerOrder": p.get("profitPerOrder"), "cpa": p.get("cpa"),
+            "netPerOrder": p.get("netPerOrder"),
         })
     return {"range": review.get("range"), "kpis": review.get("kpis"),
             "actions": acts, "plan_flags": flags, "notes": review.get("notes") or [],
@@ -868,6 +919,9 @@ def ai_context(review: dict, data: dict | None = None, *, p0_cap: int = 12,
             "cost": p.get("cost"), "dailyCost": p.get("dailyCost"), "roi": p.get("roi"),
             "breakeven": p.get("breakeven"), "budget": p.get("budget"),
             "budgetUtil": p.get("budgetUtil"), "ord": p.get("ord"),
+            "unitProfit": p.get("unitProfit"), "itemsPerOrder": p.get("itemsPerOrder"),
+            "profitPerOrder": p.get("profitPerOrder"), "cpa": p.get("cpa"),
+            "netPerOrder": p.get("netPerOrder"),
             **({"hold": held[cid]} if cid in held else {}),
             **({"stopped": stopped[cid]} if cid in stopped else {}),
         })

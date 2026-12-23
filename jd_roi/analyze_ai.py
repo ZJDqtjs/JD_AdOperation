@@ -98,11 +98,12 @@ def _f(v, d=0.0) -> float:
 
 
 def _w(x: dict) -> dict:
-    return {"cost": round(x.get("cost", 0), 1), "roi": round(x.get("roi", 0), 2),
-            "ctr": round(x.get("ctr", 0), 2), "cvr": round(x.get("cvr", 0), 2),
-            "cpc": round(x.get("cpc", 0), 2), "aov": round(x.get("aov", 0), 2),
+    return {"cost": round(_f(x.get("cost")), 1), "roi": round(_f(x.get("roi")), 2),
+            "ctr": round(_f(x.get("ctr")), 2), "cvr": round(_f(x.get("cvr")), 2),
+            "cpc": round(_f(x.get("cpc")), 2), "aov": round(_f(x.get("aov")), 2),
+            "cpa": round(_f(x.get("cpa")), 2),
             "imp": x.get("imp", 0), "clk": x.get("clk", 0),
-            "ord": x.get("ord", 0), "amt": round(x.get("amt", 0), 1)}
+            "ord": x.get("ord", 0), "amt": round(_f(x.get("amt")), 1)}
 
 
 def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
@@ -124,6 +125,7 @@ def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
                          "want": (v.get(wk) or {}).get("want")}
                     for wk in ("w0", "w1", "w2")}
                 for k, v in cov.items() if not account or k in keys}
+    cov_cost = meta.get("costCoverage") or {}
 
     digest: dict = {
         "meta": {
@@ -135,8 +137,15 @@ def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
             "breakeven_blend": meta.get("breakevenBlend"),
             "margin_blend": meta.get("marginBlend"),
             "grow_factor": meta.get("growFactor"),
-            "cost_coverage_share": (meta.get("costCoverage") or {}).get("costShare"),
-            "cost_unit_warn": len((meta.get("costCoverage") or {}).get("unitWarn") or []),
+            "cost_coverage_share": cov_cost.get("costShare"),
+            "cost_unit_warn": len(cov_cost.get("unitWarn") or []),
+            # ERP 新接口（2026-12）口径：多少 SKU 用 ERP 直接返回的单件毛利 unitProfit；
+            # _period 分布（range=区间有成交 / all=区间无成交走全量兜底 / spec=入仓品仅资料价）；
+            # 请求了但上游没找到的 SKU（meta.sku_missing）
+            "cost_unit_profit_skus": cov_cost.get("unitProfitCount"),
+            "cost_periods": cov_cost.get("periodCounts"),
+            "cost_sku_missing": cov_cost.get("skuMissing") or [],
+            "cost_source": (meta.get("costSource") or {}).get("kind"),
             "caliber": meta.get("caliber"),
             "coverage_days": coverage,
         },
@@ -202,6 +211,15 @@ def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
             "breakeven": p.get("breakeven"), "grow_line": p.get("growLine"),
             "cost_mapped": p.get("costMapped"),
             "margin": round(margin, 4),
+            # 单件毛利（元/件，按计划内 SKU 成交额加权，优先 ERP unitProfit）
+            "unit_profit": p.get("unitProfit"),
+            "items_per_order": p.get("itemsPerOrder"),
+            # 单均毛利 = 单件毛利 × 件/单；CPA（平均订单成本）> 单均毛利 ⇔ 每成交一单净亏
+            "profit_per_order": p.get("profitPerOrder"),
+            "breakeven_cpa": p.get("breakevenCpa"),
+            "cpa": p.get("cpa"),
+            "net_per_order": p.get("netPerOrder"),
+            "orders": p.get("orders"),
             # 代码先算好保本 CPC 与提价空间，模型只解释、不重算（避免算数幻觉）
             "breakeven_cpc": be_cpc,
             "cpc_headroom_pct": (round((be_cpc - cpc) / be_cpc * 100, 1)
@@ -219,12 +237,24 @@ def build_digest(data: dict, account: str | None = None, *, max_skus: int = 30,
         c = w2.get("cost") or 0
         if c <= 0:
             continue
+        est2 = (s.get("est") or {}).get("w2") or {}
         digest["skus"].append({
             "skuId": s.get("skuId"), "name": (s.get("name") or "")[:28],
             "breakeven": s.get("breakeven"), "grow_line": s.get("growLine"),
-            "roi_w2": round(w2.get("roi", 0), 2), "cost_w2": round(c, 1),
-            "cvr_w2": round(w2.get("cvr", 0), 2), "ctr_w2": round(w2.get("ctr", 0), 2),
-            "gross_per_order": s.get("grossPerOrder"), "cost_source": s.get("costSource"),
+            "roi_w2": round(_f(w2.get("roi")), 2), "cost_w2": round(_f(c), 1),
+            "cvr_w2": round(_f(w2.get("cvr")), 2), "ctr_w2": round(_f(w2.get("ctr")), 2),
+            # 单件毛利（元/件；ERP unitProfit 优先）与单均毛利（× 件/单）分开给，避免混淆
+            "gross_per_order": s.get("grossPerOrder"),
+            "unit_profit": s.get("unitProfit"),
+            "period_profit": s.get("periodProfit"),
+            "cost_period": s.get("costPeriod"),
+            "price_date": s.get("priceDate"),
+            "items_per_order": est2.get("itemsPerOrder"),
+            "profit_per_order": est2.get("grossPerOrder"),
+            "breakeven_cpa": est2.get("breakevenCpa"),
+            "cpa_w2": est2.get("cpa") or round(_f(w2.get("cpa")), 2),
+            "net_per_order": est2.get("netPerOrder"),
+            "cost_source": s.get("costSource"),
         })
 
     words = data.get("words", {})
@@ -393,7 +423,7 @@ SCHEMA = {
     "health": {"verdict": "健康/亚健康/失血", "score": "0-100 的整数",
                "reason": "结合方法论的一段判断（引用关键数字）"},
     "diagnosis": [{
-        "aspect": "计划结构/拉新与收割/流量(曝光·CTR)/转化(CVR)/词效率/成本口径 之一",
+        "aspect": "计划结构/拉新与收割/流量(曝光·CTR)/转化(CVR)/词效率/成本口径/单均毛利与CPA 之一",
         "finding": "从输入数据里看到的客观事实，必须引用具体数字",
         "method": "据此对应的快车底层逻辑（讲清原理，不要只写名词）",
         "impact": "这个事实对投产比或长期流量的影响",
@@ -446,7 +476,7 @@ SCHEMA = {
         "campaignId": "必须来自输入的 plans（最多 8 条，按 w2 花费降序取最关键的）",
         "name": "计划名", "stage": "拉新/收割/收割+放大",
         "verdict": "放大/优化/收缩/停投/改结构",
-        "why": "用方法论解释（引用该计划的 ROI vs 保本/放量线、CTR、CVR、花费占比）",
+        "why": "用方法论解释（引用该计划的 ROI vs 保本/放量线、CPA vs 单均毛利、CTR、CVR、花费占比）",
         "actions": ["2-3 条可执行动作（含出价/预算/否定词/结构改造的具体做法）"],
     }],
     "keyword_plan": [{
@@ -498,6 +528,13 @@ SYSTEM = """你是资深京东快车（搜索广告）投放操盘手。你的�
 - 【拉新/收割一起看】判断计划结构是否失衡：只收割没拉新要预警；拉新计划短期 ROI 低是正常的，
   要区分「结构性正常亏损」与「真正的失血」。
 - 【区分流量问题与转化问题】CTR 低 = 图/词/人群；CVR 低 = 内功（商详/评价/客服/价格）。不要混淆。
+- 【CPA 必须对比单均毛利】输入里的 `cpa` 是平均订单成本（花费÷订单）；`unit_profit` 是单件毛利（元/件，
+  优先用 ERP 直接返回的 unitProfit）；`profit_per_order` / `breakeven_cpa` 是单均毛利（单件毛利 × 件/单，
+  件/单由代码算好）；`net_per_order` = 单均毛利 − CPA。**CPA > 单均毛利（net_per_order<0）⇔ 每成交一单净亏**，
+  优先降 CPA（压 CPC、关低效词/人群、调目标投产比）；CPA 明显低于单均毛利才是健康放量。
+  引用这些字段时直接使用输入数字，不要自己重算，也不要把「单件毛利」和「单均毛利」混用。
+  SKU 摘要里的 `cost_period`：range=所选区间真实有成交；all=区间无成交、成本/毛利用全量历史兜底
+  （`period_profit=0`，不代表区间真实成交成本）；spec=入仓品仅资料价。看到 all/spec 要留余地并提示。
 - 【词只从输入取】keyword_plan 里的词只能来自对应计划的 good/waste/low 列表；不在列表里的词一律不要写。
 - 【campaignId 必须存在】plan_judgements[].campaignId 必须来自输入 plans 里出现过的计划。
 - 【指出现成可用的功能缺口】结合输入里的 `targeting`（人群/地域客观行）与 `targeting_gaps`
@@ -942,6 +979,10 @@ CHAT_SYSTEM = """你是资深京东快车（搜索广告）投放操盘手，正
 - 【只依据输入】摘要里有的数字才能引用；摘要里没有的（如某个功能的具体后台开关、操作路径）如不确定
   就明说不确定，并说明还需要哪些数据才能判断。绝不编造数字。
 - 【套方法论】判断要讲清「用了哪条快车逻辑、为什么」，不要只贴名词。
+- 【CPA 对比单均毛利】摘要里的 `cpa`（平均订单成本 = 花费÷订单）要和 `profit_per_order` / `breakeven_cpa`
+  （单均毛利 = 单件毛利 unit_profit × 件/单）直接比较：CPA > 单均毛利（`net_per_order`<0）就是每成交一单净亏，
+  优先压 CPC/关低效流量/调目标投产比；引用数字直接用输入，不要重算，也别混淆单件毛利与单均毛利。
+  SKU 的 `cost_period=all/spec` 表示成本是历史兜底或入仓资料价，下结论时要留余地。
 - 【落到这家店】尽量引用摘要里出现过的具体计划名 / 词 / 地域 / 账号，而不是泛泛而谈。
 - 【每日调计划优先看 review】摘要里的 `review` 是规则层算好的每日调计划清单
   （`kpis` 总览、`actions` 待确认动作、`plan_flags` 计划状态、`notes` 数据异常）。
@@ -1180,7 +1221,7 @@ DAILY_SCHEMA = {
 DAILY_SYSTEM = """你是资深京东快车投放操盘手。输入是**规则层已经算好**的每日调计划清单：
   - `kpis`：区间花费/成交/ROI/保本线/P0P1P2 数量/预计止损；
   - `actions`：该不该动、动哪条、动多少（由规则层按保本 ROI、预算利用率、SKU/词分层算出）；
-  - `plan_flags`：计划当前状态（花费/ROI/保本/预算/利用率/状态）；
+  - `plan_flags`：计划当前状态（花费/ROI/保本/预算/利用率/状态，以及单件毛利 unitProfit、单均毛利 profitPerOrder、CPA、单均净利 netPerOrder）；
   - `hold`：规则层已核对「近 3 天刚人工调过、在观察期内」的计划，**不要**给动作；
   - `stopped`：已暂停 / 连续无花费 = 已止血的计划，**不要**给动作；
   - `recent_ops`：最近的人工操作（改预算/改价/暂停等）；
@@ -1196,9 +1237,12 @@ DAILY_SYSTEM = """你是资深京东快车投放操盘手。输入是**规则层
    放进 `stopped`。这两类计划**禁止**出现在 `plan_changes` 里；输出 `hold` 时直接沿用输入即可
    （可精简为 name + reason），不要自己新造对它们的动作。
 5. 【数据异常必须保留】`notes` 里的成本存疑 / SPU 未拆分等，要写进 `risks`，不能当作没看见。
-6. 【简短】每条 evidence/why 各 ≤60 字，params 用一句话写清具体数值；总输出 ≤2400 字。
+6. 【CPA 对比单均毛利】evidence/why 里若引用 `cpa` / `profitPerOrder` / `netPerOrder`，必须直接沿用输入数字：
+   CPA > 单均毛利（netPerOrder<0）= 每成交一单净亏，优先降 CPA（压 CPC/关低效词与人群/调目标投产比）；
+   CPA 低于单均毛利才有放量空间。不要把单件毛利当单均毛利用。
+7. 【简短】每条 evidence/why 各 ≤60 字，params 用一句话写清具体数值；总输出 ≤2400 字。
    汇总金额只能直接引用 `kpis.bleedPerDay` 或单个动作的 expected，**不要自己重新求和/估算**。
-7. 只输出一个 JSON 对象，符合 schema，不要任何额外文字。
+8. 只输出一个 JSON 对象，符合 schema，不要任何额外文字。
 """
 
 

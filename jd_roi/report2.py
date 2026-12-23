@@ -240,20 +240,34 @@ def _sku_advice(s) -> str:
     be = _n(s.get("breakeven"), 4.00)
     cur = _latest(s)
     roi, cost = _n(cur["roi"]), _n(cur["cost"])
+    est_cur = (s.get("est") or {}).get(_latest_key(s)) or {}
+    cpa_seg = _cpa_txt(est_cur.get("cpa") or cur.get("cpa"), est_cur.get("grossPerOrder"),
+                       est_cur.get("netPerOrder"))
     tier = s["verdict"]["tier"]
     if be <= 0:
         return (f"每件到手结算价扣完成本后为负（毛利/件 ¥{_n(s.get('grossPerOrder')):.1f}）："
                 f"卖一件亏一件，不存在保本 ROI；ROI {roi:.2f} 只是换算好看，实际投得越多亏得越多，"
-                f"优先停投或先谈下成本")
+                f"优先停投或先谈下成本" + cpa_seg)
     if tier == "放大":
-        return f"ROI {roi:.2f} 明显高于保本 {be:.2f}：日预算 +20~30%，核心词出价 +10~20%，当作增量池"
+        return f"ROI {roi:.2f} 明显高于保本 {be:.2f}：日预算 +20~30%，核心词出价 +10~20%，当作增量池" + cpa_seg
     if tier == "优化":
-        return f"ROI {roi:.2f} 刚过保本 {be:.2f}：先抠掉 0 单词与低效词，再谈加预算"
+        return f"ROI {roi:.2f} 刚过保本 {be:.2f}：先抠掉 0 单词与低效词，再谈加预算" + cpa_seg
     if tier == "止损":
-        return f"ROI {roi:.2f} < 保本 {be:.2f}：广告在亏（花 ¥{_money(cost)}），但自然成交兜住整体，降预算+否定废词，别直接关"
+        return (f"ROI {roi:.2f} < 保本 {be:.2f}：广告在亏（花 ¥{_money(cost)}），但自然成交兜住整体，"
+                f"降预算+否定废词，别直接关" + cpa_seg)
     if tier == "严重亏损":
-        return f"ROI {roi:.2f} < 保本 {be:.2f} 且扣掉广告费为负：优先降预算 50% 或暂停，预算让给高 ROI 商品"
+        return (f"ROI {roi:.2f} < 保本 {be:.2f} 且扣掉广告费为负：优先降预算 50% 或暂停，"
+                f"预算让给高 ROI 商品" + cpa_seg)
     return "本周无广告投放"
+
+
+def _cpa_txt(cpa, gpo, net=None) -> str:
+    """CPA（平均订单成本）vs 单均毛利：CPA 高于单均毛利 = 每成交一单净亏。"""
+    cpa, gpo = _n(cpa), _n(gpo)
+    if cpa <= 0 or gpo <= 0:
+        return ""
+    n = _n(net) if net is not None else gpo - cpa
+    return f"；CPA ¥{cpa:.2f} vs 单均毛利 ¥{gpo:.2f}（单均净利 ¥{n:+.2f}）"
 
 
 def _plan_advice(p) -> str:
@@ -261,17 +275,20 @@ def _plan_advice(p) -> str:
     w0, w1, w2 = p["wins"]["w0"], p["wins"]["w1"], p["wins"]["w2"]
     cur = w2 if _n(w2["cost"]) > 0 else w1
     roi, cost = _n(cur["roi"]), _n(cur["cost"])
+    cpa_seg = _cpa_txt(p.get("cpa") or cur.get("cpa"), p.get("profitPerOrder"),
+                       p.get("netPerOrder"))
     t = p["tier"]
     grow = _n(p.get("growLine")) or round(be * 1.25, 2)
     if be <= 0:
         return (f"计划内的商品扣完成本后为负（无保本 ROI）：ROI {roi:.2f} 再怎么提也补不回单件亏损，"
-                f"优先降预算 / 换高毛利商品")
+                f"优先降预算 / 换高毛利商品" + cpa_seg)
     if t == "放大":
-        return f"ROI {roi:.2f} ≥ 放量线 {grow:.2f}（保本 {be:.2f}）：加预算 20~30%，可复制到同款 SKU"
+        return f"ROI {roi:.2f} ≥ 放量线 {grow:.2f}（保本 {be:.2f}）：加预算 20~30%，可复制到同款 SKU" + cpa_seg
     if t == "优化":
-        return f"ROI {roi:.2f} 在保本 {be:.2f} 之上：抠废词、压 CPC，目标提到 {max(roi + 0.4, be + 0.3):.1f}"
+        return (f"ROI {roi:.2f} 在保本 {be:.2f} 之上：抠废词、压 CPC，"
+                f"目标提到 {max(roi + 0.4, be + 0.3):.1f}" + cpa_seg)
     if t == "止损":
-        d = f"ROI {roi:.2f} < 保本 {be:.2f}，花费 ¥{_money(cost)}：先降到保本以上再加量"
+        d = f"ROI {roi:.2f} < 保本 {be:.2f}，花费 ¥{_money(cost)}：先降到保本以上再加量" + cpa_seg
         if _n(w1["cost"]) > 0 and _n(w0["cost"]) > 0:
             d += "；花费 " + _money(w0["cost"]) + " → " + _money(w1["cost"]) + " → " + _money(w2["cost"])
         return d
@@ -555,7 +572,8 @@ def page_overview(d) -> str:
              (f'广告贡献 {_pct(c.get("adShare"))} ｜ 自然成交 ¥{_money(max(_n(c.get("szAmt")) - _n(c["amt"]), 0))}'
               if _n(c.get("szAmt")) else '<span class="down">商智数据缺失</span>')),
         _kpi("广告订单 / CPA", f'{int(_n(c["ord"])):,} 单',
-             f'单均获客成本 ¥{_n(c["cpa"]):.2f} ｜ 点击 {int(_n(c["clk"])):,} ｜ CPC ¥{_n(c["cpc"]):.2f}'),
+             f'单均获客成本 ¥{_n(c["cpa"]):.2f} ｜ 对比单均毛利见计划明细（CPA &gt; 单均毛利 = 每单净亏）'
+             f' ｜ 点击 {int(_n(c["clk"])):,} ｜ CPC ¥{_n(c["cpc"]):.2f}'),
         _kpi("人工调整 / 系统自动改预算",
              f'{len(manual)} / {len([o for o in d["ops"] if o["kind"] == "autoBudget"])} 条',
              f'可对比前后效果 {len(right) + len(wrong) + len([o for o in d["adjustments"] if o["verdict"] in ("效果不明显", "存疑", "已止损")])} 条：'
@@ -692,7 +710,11 @@ def _cost_tip(s) -> str:
     be_txt = ("、<b>每件亏本 ⇒ 不存在保本 ROI（投得越多亏得越多）</b>"
               if _n(s.get("breakeven")) <= 0
               else f" ⇒ 保本 {_n(s.get('breakeven')):.2f}、放量 {_n(s.get('growLine')):.2f}")
-    tip = (f"每件（ERP 真实口径）：到手结算价 ¥{_n(cp.get('supply'))}"
+    src_txt = ""
+    if cp.get("profitSource") == "erp-unitProfit":
+        src_txt = (f"单件毛利采用 ERP 直接返回的 unitProfit ¥{_n(cp.get('unitProfit'))}/件"
+                   f"（已扣货款/运费/包材/人工；下列构成明细里的运费/包材是区间均值，仅作参考）；")
+    tip = (f"{src_txt}每件（ERP 真实口径）：到手结算价 ¥{_n(cp.get('supply'))}"
            f" ＝ 前台件单价 ¥{_n(cp.get('aov'))} × 到手率 {_n(cp.get('settleRate')) * 100:.0f}%"
            f"（扣点与京东差价已扣）"
            f"；− 货款 ¥{_n(cp.get('productCost'))} − 运费 ¥{_n(cp.get('shipping'))}"
@@ -702,6 +724,17 @@ def _cost_tip(s) -> str:
            f"；占到手结算价 {_n(cp.get('marginSettle')) * 100:.1f}%（ERP 毛利率口径）"
            f" ⇒ 到手结算口径保本 {_n(cp.get('breakevenSettle')):.2f}"
            f"。判定用前者：京准通报的 ROI 分子是<b>前台成交额</b>（实测广告客单价≈商智客单价）")
+    per_txt = {
+        "range": "区间实际有成交",
+        "all": "所选区间无成交，成本按全量历史兜底（_qty=0、periodProfit=0，不代表区间真实成交成本）",
+        "spec": "入仓品仅资料价",
+    }.get(str(cp.get("costPeriod") or ""), "")
+    if per_txt:
+        tip += f"；成本区间口径：{per_txt}"
+    if cp.get("periodProfit") is not None:
+        tip += f"；区间毛利合计 ¥{_n(cp.get('periodProfit')):,.2f}"
+    if cp.get("priceDate"):
+        tip += f"；取价日 {cp.get('priceDate')}"
     if _n(cp.get("unitFactor"), 1.0) != 1.0:
         tip += f"；单位换算 ×{_n(cp.get('unitFactor'))}（{cp.get('unitFactorSource')}）"
     if cp.get("unitWarn"):
@@ -832,6 +865,18 @@ def _sku_row(i, s, labels) -> str:
                     '这笔钱在账号总额里，但不参与 SKU 级利润结论">SPU级·未拆分</span>')
     else:
         sid_html = _sku_link(s["skuId"], s.get("name") or "")
+    est2 = (s.get("est") or {}).get(wk) or {}
+    gpo = _n(est2.get("grossPerOrder"))
+    neto = _n(est2.get("netPerOrder"))
+    ipo = _n(est2.get("itemsPerOrder"), 1.0) or 1.0
+    cpa = _n(est2.get("cpa") or cur.get("cpa"))
+    cpa_tip = (f"平均订单成本 CPA = 花费 ÷ 促成订单 = ¥{cpa:.2f}；"
+               f"单均毛利 = 单件毛利 ¥{_n(s.get('grossPerOrder')):.2f} × {ipo:.2f} 件/单 = ¥{gpo:.2f}；"
+               + ("CPA 高于单均毛利 ⇒ 每成交一单净亏" if cpa > gpo > 0 else
+                  ("CPA 低于单均毛利 ⇒ 每单有正贡献" if gpo > 0 else "无订单/毛利数据")))
+    gpo_tip = (f"单均毛利 = 单件毛利 ¥{_n(s.get('grossPerOrder')):.2f} × 件/单 {ipo:.2f}"
+               f"（件/单 = 商智件数 ÷ 商智订单数）")
+    neto_tip = (f"单均净利 = 单均毛利 ¥{gpo:.2f} − CPA ¥{cpa:.2f}；为正说明每成交一单扣广告费后还赚钱")
     return (
         f'<tr data-tier="{_e(tier)}" data-acct="{_e(accts)}" data-full="{_e(s["name"])}" '
         f'data-sum-cost="{_n(cur["cost"]):.2f}" data-sum-amt="{_n(cur["amt"]):.2f}">'
@@ -846,7 +891,10 @@ def _sku_row(i, s, labels) -> str:
         f'<td class="mono" data-v="{be}" title="{_e(_cost_tip(s))}">'
         f'{_be_txt(be, starred=(s.get("costSource") != "erp"), warn=(s.get("costParams") or {}).get("costWarn") or "")}</td>'
         f'<td class="mono" data-v="{_n(cur["ord"])}">{int(_n(cur["ord"]))}</td>'
-        f'<td class="mono" data-v="{_n(cur["cpa"])}">{_num(cur["cpa"], 2)}</td>'
+        f'<td class="mono" data-v="{cpa}" title="{_e(cpa_tip)}">{_num(cpa, 2)}</td>'
+        f'<td class="mono" data-v="{gpo}" title="{_e(gpo_tip)}">{_num(gpo, 2)}</td>'
+        f'<td class="mono {"up" if neto > 0 else "down"}" data-v="{neto}" title="{_e(neto_tip)}">'
+        f'{_num(neto, 2)}</td>'
         f'<td class="mono" data-v="{_n(s.get("unitPrice"))}" '
         f'title="前台件单价＝商智成交额÷件数（消费者实付；扣点与京东差价已从里面扣掉才到我们手里）'
         f'{_price_fb_tip(s)}">'
@@ -906,7 +954,7 @@ def page_sku(d) -> str:
     sz_tip = ("商智全店全渠道成交额，下方为成交件数" +
               (f"｜数据不全：{sz_gap}（该列偏低）" if sz_gap else ""))
     sz_mark = '<span class="gapmark" title="该列有账号数据不全">*</span>' if sz_gap else ""
-    empty_row = ('<tr><td colspan="18" class="l">所选区间没有任何广告花费（可换日期或账号）</td></tr>'
+    empty_row = ('<tr><td colspan="20" class="l">所选区间没有任何广告花费（可换日期或账号）</td></tr>'
                  if not rows else "")
     n_spu = sum(1 for s in skus if str(s.get("skuId") or "").startswith("spu:"))
     spu_cost = sum(_n(s["wins"]["w2"]["cost"]) for s in skus
@@ -918,7 +966,8 @@ def page_sku(d) -> str:
 <div class="card">
   <h2>商品 ROI 交叉表 <span class="tagline">按 SKU 合并账号广告 · 商智成交分店展示</span></h2>
   <p class="hint">
-    共 <b>{len(skus)}</b> 个投放 SKU（ERP 真实成本覆盖 <b>{(d["meta"].get("costCoverage") or {}).get("skuErp", 0)}</b> 个 /
+    共 <b>{len(skus)}</b> 个投放 SKU（ERP 真实成本覆盖 <b>{(d["meta"].get("costCoverage") or {}).get("skuErp", 0)}</b> 个
+    {f'，其中 {int((d["meta"].get("costCoverage") or {}).get("unitProfitCount") or 0)} 个用 ERP 单件毛利 unitProfit' if (d["meta"].get("costCoverage") or {}).get("unitProfitCount") else ''} /
     本期花费 <b>{((d["meta"].get("costCoverage") or {}).get("costShare") or 0):.0f}%</b>）；
     {cost_label}合计 <b>¥{_money(tot_cost)}</b> · 广告成交 <b>¥{_money(tot_amt)}</b>
     （ROI <b>{_n(tot_amt) / max(tot_cost, 1):.2f}</b>）· 商智总成交 <b>¥{_money(tot_sz)}</b> ·
@@ -929,8 +978,15 @@ def page_sku(d) -> str:
     <summary>口径与公式说明（ROI / 保本线 / 商智滞后 / 关键词归因）</summary>
     <div class="caliber-body">
       「ROI」= 京准通平台报的广告 ROI（广告成交额 ÷ 花费，分子是消费者实付）；「保本ROI」= 该 SKU
-      自己的保本线，算法是（到手结算价 − 货款 − 运费 − 包材 − 人工）÷ <b>前台件单价</b>，
-      ROI 高于它才值得继续投（两者同一前台口径，可直接比大小）。标 <b>*</b> 表示 ERP 无此 SKU，按全店口径线判。<br>
+      自己的保本线，算法是<b>单件毛利 ÷ 前台件单价</b>。单件毛利优先采用 ERP 新接口直接返回的
+      <b>unitProfit</b>（元/件，已扣货款/运费/包材/人工），ERP 没返回时才回退旧公式
+      （到手结算价 − 货款 − 运费 − 包材 − 人工）；ROI 高于保本线才值得继续投（同一前台口径，可直接比大小）。
+      标 <b>*</b> 表示 ERP 无此 SKU，按全店口径线判。<br>
+      「CPA」= 平均订单成本（花费 ÷ 促成订单）；「单均毛利」= 单件毛利 × 件/单（件/单 = 商智件数 ÷ 商智订单数）；
+      「单均净利」= 单均毛利 − CPA。<b>CPA &gt; 单均毛利 ⇔ 每成交一单净亏</b>，此时优先压 CPC / 关低效词与人群，
+      而不是继续加预算。ERP 成本口径（`_period`）：range=所选区间真实有成交；all=区间无成交、成本/毛利用全量历史
+      兜底（_qty=0、periodProfit=0，不代表区间真实成交）；spec=入仓品仅资料价。上游有成本快照（区间 10 分钟 /
+      全量 1 小时，命中 &lt;1s），本地缓存同 TTL；改完商品编码/店铺可带 refresh=1 立即重算。<br>
       「商智总成交」下方为该商品<b>全店全渠道成交件数</b>，「自然成交」下方为
       <b>自然成交件数</b>（商智件数 − 广告订单数，近似）。
       <b>商智成交 &lt; 广告成交</b>时（商智 T+1 只结算约一半）两个口径对不上，
@@ -957,10 +1013,12 @@ def page_sku(d) -> str:
       <th data-num="1" title="京准通平台报的广告ROI＝广告成交额÷花费">ROI</th>
       <th data-num="1" title="该 SKU 自己的保本 ROI 线，ROI 高于它才值得继续投">保本ROI</th>
       <th data-num="1" title="广告带来的成交订单数（京准通，点击后15天归因）">促成订单</th>
-      <th data-num="1">CPA</th>
+      <th data-num="1" title="平均订单成本 CPA = 花费 ÷ 促成订单；与右侧「单均毛利」对比：CPA 更高 = 每成交一单净亏">CPA</th>
+      <th data-num="1" title="单均毛利 = 单件毛利 × 件/单（件/单 = 商智件数 ÷ 商智订单数）；它就是 CPA 的保本上限">单均毛利</th>
+      <th data-num="1" title="单均净利 = 单均毛利 − CPA；为正说明每成交一单扣广告费后还赚钱">单均净利</th>
       <th data-num="1" title="商智成交额 ÷ 商智成交件数，消费者实付">前台件单价</th>
       <th data-num="1">到手结算价(到手率)</th>
-      <th data-num="1" title="每卖一件真正赚到的钱（未扣广告费）">毛利/件</th>
+      <th data-num="1" title="每卖一件真正赚到的钱（未扣广告费；优先用 ERP 直接返回的 unitProfit）">毛利/件</th>
       <th data-num="1">广告占比</th>
       <th data-num="1" title="{_e(sz_tip)}">商智总成交{sz_mark}</th>
       <th data-num="1" title="商智总成交 − 广告成交；下方为自然成交件数（近似）">自然成交</th>
@@ -1139,8 +1197,18 @@ def page_plan(d) -> str:
             f'<td class="mono" data-v="{_n(m["amt"])}">{_money(m["amt"])}</td>'
             f'<td class="mono {_roi_cls(roi, be)}" data-v="{roi}">{roi:.2f}</td>'
             f'<td class="mono" data-v="{be}">{_be_txt(be, starred=not p.get("costMapped"))}</td>'
+            f'<td class="mono" data-v="{_n(p.get("unitProfit"))}" title="计划内 SKU 按成交额加权的单件毛利（优先 ERP unitProfit）">'
+            f'{_num(p.get("unitProfit"), 2)}</td>'
             f'<td class="mono" data-v="{_n(m["ord"])}">{int(_n(m["ord"]))}</td>'
-            f'<td class="mono" data-v="{_n(m["cpa"])}">{_num(m["cpa"], 2)}</td>'
+            f'<td class="mono" data-v="{_n(p.get("profitPerOrder"))}" '
+            f'title="单均毛利 = 单件毛利 ¥{_num(p.get("unitProfit"), 2)} × {_num(p.get("itemsPerOrder"), 2)} 件/单；CPA 的保本上限">'
+            f'{_num(p.get("profitPerOrder"), 2)}</td>'
+            f'<td class="mono" data-v="{_n(m["cpa"])}" '
+            f'title="CPA = 花费 ÷ 促成订单；对比单均毛利：CPA &gt; 单均毛利 = 每成交一单净亏">'
+            f'{_num(m["cpa"], 2)}</td>'
+            f'<td class="mono {"up" if _n(p.get("netPerOrder")) > 0 else "down"}" '
+            f'data-v="{_n(p.get("netPerOrder"))}" title="单均净利 = 单均毛利 − CPA">'
+            f'{_num(p.get("netPerOrder"), 2)}</td>'
             f'<td class="mono" data-v="{_n(m["clk"])}">{int(_n(m["clk"]))}</td>'
             f'<td class="mono" data-v="{_n(m["ctr"])}">{_num(m["ctr"], 2)}%</td>'
             f'<td class="mono" data-v="{_n(m["cpc"])}">{_num(m["cpc"], 2)}</td>' + tail)
@@ -1163,7 +1231,7 @@ def page_plan(d) -> str:
         [(t, f"{t} {tier_count.get(t, 0)}") for t in ["放大", "优化", "止损", "严重亏损"] if tier_count.get(t)])
     achips = "".join(f'<div class="chip{" on" if k == "all" else ""}" data-a="{k}" onclick="applyAcct(this)">{v}</div>'
                      for k, v in [("all", "全部账号")] + [(a["key"], a["label"]) for a in _data_accs(d)])
-    empty_row = ('<tr><td colspan="14" class="l">所选区间没有任何广告投放的计划（可换日期或账号）</td></tr>'
+    empty_row = ('<tr><td colspan="17" class="l">所选区间没有任何广告投放的计划（可换日期或账号）</td></tr>'
                  if not detail_rows else "")
     empty_trend = ('<tr><td colspan="13" class="l">所选区间没有任何广告投放的计划（可换日期或账号）</td></tr>'
                    if not trend_rows else "")
@@ -1177,7 +1245,8 @@ def page_plan(d) -> str:
   </h2>
   <p class="hint">
     共 <b>{len(plans)}</b> 个有投放计划（放大 {tier_count.get("放大", 0)} · 优化 {tier_count.get("优化", 0)} ·
-    止损 {tier_count.get("止损", 0)}）。全站营销（单品/新品推广）不并入本页，请到「⑤ 全站营销」查看。
+    止损 {tier_count.get("止损", 0)}）。<b>CPA ＞ 单均毛利 = 每成交一单净亏</b>，优先压 CPC / 关低效词与人群，
+    而不是加预算；CPA 明显低于单均毛利才适合放量。全站营销（单品/新品推广）不并入本页，请到「⑤ 全站营销」查看。
   </p>
   <div class="toolbar" id="planChips">{tchips}<span class="toolbar-sep"></span>{achips}
     <span class="toolbar-sep"></span>
@@ -1193,7 +1262,11 @@ def page_plan(d) -> str:
       <th data-num="1">{_e(cost_label)}</th><th data-num="1">成交额</th>
       <th data-num="1" title="京准通平台报的广告ROI＝广告成交额÷花费">ROI</th>
       <th data-num="1" title="计划内商品按成交额加权的保本 ROI">保本ROI</th>
-      <th data-num="1">促成订单</th><th data-num="1">CPA</th>
+      <th data-num="1" title="计划内 SKU 按成交额加权的单件毛利（元/件，优先 ERP unitProfit）">单件毛利</th>
+      <th data-num="1">促成订单</th>
+      <th data-num="1" title="单均毛利 = 单件毛利 × 件/单；CPA 超过它 = 每成交一单净亏">单均毛利</th>
+      <th data-num="1" title="平均订单成本 CPA = 花费 ÷ 促成订单">CPA</th>
+      <th data-num="1" title="单均净利 = 单均毛利 − CPA；为正才值得继续放量">单均净利</th>
       <th data-num="1">点击</th><th data-num="1">CTR</th><th data-num="1">CPC</th>
       <th class="l noSort">档位</th>
     </tr></thead><tbody>{''.join(detail_rows) or empty_row}</tbody></table>
@@ -1908,6 +1981,21 @@ def _cost_block(d) -> str:
              f'命中 ERP 成本，覆盖花费 ¥{_money(cov.get("costErp"))}／¥{_money(cov.get("costTotal"))}'
              f'（<b>{_n(cov.get("costShare")):.0f}%</b>）；'
              f'其余 {cov.get("skuStore")} 个仍按全店 {flat:.2f} 线并标 <b>*</b>。']
+    if _n(cov.get("unitProfitCount")) > 0:
+        pc = cov.get("periodCounts") or {}
+        parts.append(
+            f'其中 <b>{int(_n(cov.get("unitProfitCount")))}</b> 个 SKU 直接采用 ERP 新接口返回的 '
+            f'<b>unitProfit</b>（单件毛利，元/件，已扣货款/运费/包材/人工；旧公式的运费/包材区间均值波动大）；'
+            f'成本区间口径分布：range {int(_n(pc.get("range")))}（区间真实有成交）/ '
+            f'all {int(_n(pc.get("all")))}（区间无成交，走全量历史兜底，_qty=0、periodProfit=0）/ '
+            f'spec {int(_n(pc.get("spec")))}（入仓品仅资料价）。')
+    miss_sku = cov.get("skuMissing") or []
+    if miss_sku:
+        parts.append('<b>ERP 未找到的 SKU</b>（meta.sku_missing，建议核对商品编码/店铺）：'
+                     + '、'.join(_e(x) for x in miss_sku[:10])
+                     + ('…' if len(miss_sku) > 10 else '') + '。')
+    parts.append('成本快照：上游按日期区间缓存（区间 10 分钟、全量历史 1 小时，命中 <1s）；'
+                 '本地缓存同 TTL；改完商品编码/店铺需立即生效可带 refresh=1 重算。')
     if _n(cov.get("settleRate")) > 0:
         settle_line = ('')
         if blend:
