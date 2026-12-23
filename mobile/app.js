@@ -1,0 +1,1100 @@
+/* ============================================================================
+ * 京东广告运营 · 移动版
+ * 纯原生 JS（无框架、无构建）：首屏只拉一份精简 JSON，图表全部自绘 SVG，
+ * 不加载桌面端那 1MB 的 ECharts —— 手机弱网下这是最省的一笔。
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ 基础 */
+  // 页面在 /phone/ 下（可能还带反代前缀 /jdfenxi），接口在同前缀的 /api 下
+  const API = (() => {
+    const p = location.pathname.replace(/\/+$/, '');
+    const i = p.lastIndexOf('/phone');
+    return (i >= 0 ? p.slice(0, i) : '') + '/api';
+  })();
+
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+
+  const S = {
+    view: 'home',
+    account: localStorage.getItem('m.acct') || 'all',
+    rangeKey: localStorage.getItem('m.range') || 'd7',
+    ranges: {},
+    meta: null,
+    data: {},
+    busy: false,
+    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'gmv' },
+  };
+
+  const VIEWS = {
+    home: { title: '概览', api: '/mobile/overview' },
+    ads: { title: '广告效果', api: '/mobile/ads' },
+    profit: { title: '月度利润', api: '/mobile/profit' },
+    price: { title: 'SKU 前台价', api: '/mobile/price' },
+    activity: { title: '团长活动', api: '/mobile/activity' },
+  };
+
+  /* ------------------------------------------------------------------ 格式化 */
+  const num = (v) => (v == null || v === '' || isNaN(v) ? null : Number(v));
+
+  function money(v, dec) {
+    const n = num(v);
+    if (n == null) return '—';
+    const d = dec == null ? 0 : dec;
+    if (Math.abs(n) >= 10000) return (n / 10000).toFixed(d === 0 ? 2 : d) + '万';
+    return n.toLocaleString('zh-CN', { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+  const yuan = (v, dec) => '¥' + money(v, dec);
+  const kMoney = (v) => (num(v) == null ? '—' : num(v).toLocaleString('zh-CN',
+    { minimumFractionDigits: 0, maximumFractionDigits: 0 }));
+  const pct = (v, d) => {
+    const n = num(v);
+    if (n == null) return '—';
+    return (n > 0 ? '+' : '') + n.toFixed(d == null ? 1 : d) + '%';
+  };
+  const pctPlain = (v, d) => {
+    const n = num(v);
+    if (n == null) return '—';
+    return n.toFixed(d == null ? 2 : d) + '%';
+  };
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const short = (s, n) => {
+    const t = String(s == null ? '' : s).trim();
+    return t.length > n ? t.slice(0, n) + '…' : t;
+  };
+  const md = (d) => (d || '').replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2/$3');
+
+  /* 日期一律走「本地日历日」，不要用 toISOString().
+   * toISOString() 转的是 UTC，在东八区会把 00:00~08:00 的日期退成前一天 ——
+   * 表现就是凌晨看「今天」变成昨天，区间整体错一天。 */
+  const pad2 = (n) => (n < 10 ? '0' + n : '' + n);
+  function fmtDay(x) {
+    return x.getFullYear() + '-' + pad2(x.getMonth() + 1) + '-' + pad2(x.getDate());
+  }
+  function parseDay(s) {
+    const p = String(s || '').split('-');
+    return new Date(+p[0], (+p[1] || 1) - 1, +p[2] || 1);
+  }
+  function addDays(s, n) {
+    const x = parseDay(s);
+    x.setDate(x.getDate() + n);
+    return fmtDay(x);
+  }
+  function todayStr() {
+    return fmtDay(new Date());
+  }
+
+  function deltaHtml(v, invert) {
+    const n = num(v);
+    if (n == null) return '<div class="d flat">— 环比</div>';
+    const good = invert ? n < 0 : n > 0;
+    const cls = Math.abs(n) < 0.05 ? 'flat' : good ? 'up' : 'dn';
+    const arrow = Math.abs(n) < 0.05 ? '—' : n > 0 ? '▲' : '▼';
+    return '<div class="d ' + cls + '">' + arrow + ' ' + pct(n) + ' <em>环比</em></div>';
+  }
+
+  /* ------------------------------------------------------------------ SVG 图表 */
+  // X 轴刻度下标：均匀取 count 个，两端都保留。
+  // 之前是「每 step 个取一个 + 末尾必取」，末尾会和倒数第二个挤在一起
+  // （30 天时 12/21 和 12/22 叠成「12/2122」）。
+  function axisTicks(n, count) {
+    if (n <= 0) return [];
+    if (n <= count) {
+      const all = [];
+      for (let i = 0; i < n; i++) all.push(i);
+      return all;
+    }
+    const step = (n - 1) / (count - 1);
+    const out = [];
+    for (let i = 0; i < count; i++) out.push(Math.round(i * step));
+    return out;
+  }
+
+  // 迷你走势：跳过空值但保留横坐标位置（断点连成一条线，和股票图一致）
+  function sparkSVG(vals, w, h, cls) {
+    const arr = vals || [];
+    const idx = [], vs = [];
+    arr.forEach((v, i) => {
+      const n = num(v);
+      if (n != null) { idx.push(i); vs.push(n); }
+    });
+    if (vs.length < 2) return '';
+    const min = Math.min.apply(null, vs), max = Math.max.apply(null, vs);
+    const span = (max - min) || 1;
+    const step = w / Math.max(arr.length - 1, 1);
+    const pts = idx.map((i, k) => [i * step, h - 2 - ((vs[k] - min) / span) * (h - 4)]);
+    const line = pts.map((p, k) => (k ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+    const area = line + ' L' + pts[pts.length - 1][0].toFixed(1) + ' ' + h +
+                ' L' + pts[0][0].toFixed(1) + ' ' + h + ' Z';
+    const c = cls || 'flat';
+    return '<svg class="chart" viewBox="0 0 ' + w + ' ' + h + '" width="' + w + '" height="' + h +
+      '" preserveAspectRatio="none" aria-hidden="true">' +
+      '<path class="sparkfill" d="' + area + '"/>' +
+      '<path class="spark ' + c + '" d="' + line + '" vector-effect="non-scaling-stroke"/>' +
+      '</svg>';
+  }
+
+  // 每日花费（柱）+ 每日 ROI（线）：两套纵轴，柱在下、线在上
+  function trendChart(rows) {
+    if (!rows || !rows.length) return '<div class="empty"><div class="s">暂无逐日数据</div></div>';
+    const W = 340, H = 156, padL = 4, padR = 4, padT = 12, padB = 22;
+    const iw = W - padL - padR, ih = H - padT - padB;
+    const maxCost = Math.max.apply(null, rows.map((r) => num(r.cost) || 0)) || 1;
+    const rois = rows.map((r) => num(r.roi) || 0);
+    const rMin = Math.min.apply(null, rois), rMax = Math.max.apply(null, rois);
+    const rPad = (rMax - rMin) * 0.18 || 1;
+    const rLo = Math.max(0, rMin - rPad), rHi = rMax + rPad;
+    const rSpan = (rHi - rLo) || 1;
+    const slot = iw / rows.length;
+    const bw = Math.max(3, Math.min(slot * 0.56, 16));
+    let bars = '', dots = '', line = '', labels = '';
+    rows.forEach((r, i) => {
+      const cx = padL + slot * i + slot / 2;
+      const c = num(r.cost) || 0;
+      const bh = Math.max(c > 0 ? 1.5 : 0, (c / maxCost) * (ih - 14));
+      const y = padT + ih - bh;
+      bars += '<rect class="bar" x="' + (cx - bw / 2).toFixed(1) + '" y="' + y.toFixed(1) +
+        '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="2"><title>' +
+        esc(r.day) + ' 花费 ' + yuan(r.cost) + '</title></rect>';
+      const roi = num(r.roi) || 0;
+      const py = padT + 6 + (1 - (roi - rLo) / rSpan) * (ih - 16);
+      if (i === 0) line += 'M' + cx.toFixed(1) + ' ' + py.toFixed(1);
+      else line += ' L' + cx.toFixed(1) + ' ' + py.toFixed(1);
+      dots += '<circle class="dot" cx="' + cx.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="2.4"><title>' +
+        esc(r.day) + ' ROI ' + roi + '</title></circle>';
+    });
+    const step = Math.max(1, Math.floor(rows.length / 4));
+    axisTicks(rows.length, rows.length <= 4 ? rows.length : 4).forEach((i) => {
+      const r = rows[i];
+      const cx = padL + slot * i + slot / 2;
+      labels += '<text class="axis" x="' + cx.toFixed(1) + '" y="' + (H - 6) +
+        '" text-anchor="middle">' + md(r.day) + '</text>';
+    });
+    let grid = '';
+    for (let g = 0; g <= 2; g++) {
+      const y = padT + (ih / 2) * g;
+      grid += '<line class="grid" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' +
+        (W - padR) + '" y2="' + y.toFixed(1) + '"/>';
+    }
+    return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H +
+      '" role="img" aria-label="每日花费与投产比走势">' + grid + bars +
+      '<path class="line" d="' + line + '"/>' + dots + labels + '</svg>' +
+      '<div class="legend"><span><i style="background:var(--primary)"></i>每日花费</span>' +
+      '<span><i style="background:var(--teal)"></i>每日 ROI</span></div>';
+  }
+
+  // 大图（抽屉里用）：单条价格曲线
+  function lineChart(vals, days, w, h) {
+    const arr = vals || [];
+    const idx = [], vs = [];
+    arr.forEach((v, i) => { const n = num(v); if (n != null) { idx.push(i); vs.push(n); } });
+    if (vs.length < 2) return '<div class="empty"><div class="s">价格数据不足</div></div>';
+    const W = w || 340, H = h || 150, padL = 6, padR = 6, padT = 12, padB = 22;
+    const iw = W - padL - padR, ih = H - padT - padB;
+    const min = Math.min.apply(null, vs), max = Math.max.apply(null, vs);
+    const pad = (max - min) * 0.12 || 0.5;
+    const lo = min - pad, hi = max + pad, span = (hi - lo) || 1;
+    const step = iw / Math.max(arr.length - 1, 1);
+    const pts = idx.map((i, k) => [padL + i * step, padT + ih - ((vs[k] - lo) / span) * ih]);
+    const line = pts.map((p, k) => (k ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+    const area = line + ' L' + pts[pts.length - 1][0].toFixed(1) + ' ' + (padT + ih) +
+      ' L' + pts[0][0].toFixed(1) + ' ' + (padT + ih) + ' Z';
+    let grid = '', labels = '';
+    for (let g = 0; g <= 3; g++) {
+      const y = padT + (ih / 3) * g;
+      grid += '<line class="grid" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) +
+        '" y2="' + y.toFixed(1) + '"/><text class="axis" x="' + (W - padR) + '" y="' +
+        (y - 2).toFixed(1) + '" text-anchor="end">' + (hi - (span / 3) * g).toFixed(1) + '</text>';
+    }
+    const stepL = Math.max(1, Math.floor(arr.length / 4));
+    axisTicks(arr.length, arr.length <= 4 ? arr.length : 4).forEach((i) => {
+      const d = (days || [])[i] || '';
+      labels += '<text class="axis" x="' + (padL + i * step).toFixed(1) + '" y="' + (H - 5) +
+        '" text-anchor="middle">' + md(d) + '</text>';
+    });
+    return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H +
+      '" role="img" aria-label="价格走势">' + grid +
+      '<path class="area" d="' + area + '"/>' +
+      '<path class="line" d="' + line + '"/>' + labels + '</svg>';
+  }
+
+  /* ------------------------------------------------------------------ 请求 */
+  async function api(path, params) {
+    const u = new URL(API + path, location.origin);
+    Object.keys(params || {}).forEach((k) => {
+      const v = params[k];
+      if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
+    });
+    const res = await fetch(u.toString(), { headers: { accept: 'application/json' } });
+    let body = null;
+    try { body = await res.json(); } catch (e) { body = null; }
+    if (!res.ok || (body && body.ok === false)) {
+      const msg = (body && body.error) || ('请求失败（HTTP ' + res.status + '）');
+      const err = new Error(msg);
+      err.payload = body;
+      throw err;
+    }
+    return body;
+  }
+
+  /* ------------------------------------------------------------------ 区间 */
+  function buildRanges() {
+    const newest = (S.meta && S.meta.newest) || null;
+    const end = newest || todayStr();
+    const monthStart = end.slice(0, 8) + '01';
+    const today = todayStr();
+    const oneLabel = end === today ? '今日'
+      : (end === addDays(today, -1) ? '昨天' : md(end));
+    S.ranges = {
+      d1: { start: end, end: end, label: oneLabel },
+      d3: { start: addDays(end, -2), end: end, label: '近3天' },
+      d7: { start: addDays(end, -6), end: end, label: '近7天' },
+      d30: { start: addDays(end, -29), end: end, label: '近30天' },
+      mtd: { start: monthStart, end: end, label: '本月' },
+    };
+    if (!S.ranges[S.rangeKey]) S.rangeKey = 'd7';
+    renderChips();
+  }
+
+  function renderChips() {
+    const box = $('#rangeChips');
+    const keys = Object.keys(S.ranges);
+    box.innerHTML = keys.map((k) => {
+      const r = S.ranges[k];
+      const on = k === S.rangeKey ? ' on' : '';
+      return '<button class="chip' + on + '" type="button" data-range="' + k + '">' +
+        esc(r.label) + '</button>';
+    }).join('');
+  }
+
+  function curRange() {
+    return S.ranges[S.rangeKey] || S.ranges.d7;
+  }
+
+  /* ------------------------------------------------------------------ 顶栏 */
+  function renderAccountLabel() {
+    if (S.account === 'all') { $('#acctLabel').textContent = '全部账号'; return; }
+    const a = ((S.meta && S.meta.accounts) || []).filter((x) => x.key === S.account)[0];
+    $('#acctLabel').textContent = a ? a.label : S.account;
+  }
+
+  /* ------------------------------------------------------------------ 排序
+   * 每个列表要能按不同口径排，且方向要符合「先看该处理的」：
+   *   利润 —— 亏钱的排前面（净利降序把亏损 SKU 埋在最后一屏）
+   *   价格 —— 跌得最狠的排前面（降价是最该马上看的）
+   * 用 {field, dir} 描述方向，比用字段名硬编码排序方向省事。
+   */
+  const SORTERS = {
+    'ads:cost': { field: 'cost', dir: -1, label: '按花费' },
+    'ads:roi': { field: 'roi', dir: -1, label: '按 ROI' },
+    'ads:ord': { field: 'ord', dir: -1, label: '按订单' },
+    'profit:net': { field: 'net', dir: -1, label: '按净利' },
+    // 只看亏损时按亏得最狠的排前面（净利升序：-112 在 -1 前面）
+    'profit:loss': { field: 'net', dir: 1, label: '只看亏损' },
+    'profit:netRate': { field: 'netRate', dir: -1, label: '按净利率' },
+    'profit:qty': { field: 'qty', dir: -1, label: '按销量' },
+    'profit:jztCost': { field: 'jztCost', dir: -1, label: '按花费' },
+    'price:amt': { field: 'amt', dir: -1, label: '按成交额' },
+    'price:drop': { field: 'changeDodPct', dir: 1, label: '按跌幅' },
+    'price:rise': { field: 'changeDodPct', dir: -1, label: '按涨幅' },
+    'price:priceLatest': { field: 'priceLatest', dir: -1, label: '按价格' },
+    'price:swingPct': { field: 'swingPct', dir: -1, label: '按波动' },
+  };
+
+  function sortRows(rows, key) {
+    const sp = SORTERS[key] || SORTERS['ads:cost'];
+    const f = sp.field, d = sp.dir;
+    return rows.slice().sort((x, y) => {
+      const a = num(x[f]), b = num(y[f]);
+      if (a == null && b == null) return 0;
+      if (a == null) return 1;
+      if (b == null) return -1;
+      return (a - b) * d;
+    });
+  }
+
+  function sortChip(key, label) {
+    return '<button class="chip' + (S.sort[key.split(':')[0]] === key.split(':')[1] ? ' on' : '') +
+      '" data-sort="' + key + '">' + label + '</button>';
+  }
+
+  /* ------------------------------------------------------------------ 渲染 */
+  function kpi(label, value, delta, extra) {
+    return '<div class="kpi"><div class="k">' + esc(label) + '</div><div class="v">' +
+      value + '</div>' + (delta !== undefined ? delta : '') +
+      (extra ? '<div class="d flat">' + extra + '</div>' : '') + '</div>';
+  }
+
+  function skeleton(n) {
+    let h = '<div class="kpis">';
+    for (let i = 0; i < (n || 4); i++) h += '<div class="sk kpi"></div>';
+    return h + '</div>';
+  }
+
+  // 区间条：把「这页数据到底是哪一段」摆到最上面。
+  // 利润页会命中历史缓存，顶部 chips 选的区间和实际看到的数据经常不是一段。
+  function rangeBanner(actual, note) {
+    if (!actual || !actual.start || !actual.end) return '';
+    const want = curRange();
+    const same = want && actual.start === want.start && actual.end === want.end;
+    return '<div class="rangebar' + (same ? '' : ' warn') + '">' +
+      '<span class="rk">数据区间</span>' +
+      '<span class="rv">' + esc(md(actual.start)) + ' ~ ' + esc(md(actual.end)) + '</span>' +
+      (same ? '' : '<span class="rn">与顶部所选区间不同</span>') +
+      (note ? '<span class="rn">' + esc(note) + '</span>' : '') + '</div>';
+  }
+
+  function errBox(msg, retry) {    return '<div class="card"><div class="empty err"><div class="ic">⚠</div>' +
+      '<div class="t">加载失败</div><div class="s">' + esc(msg) + '</div>' +
+      (retry ? '<button class="btn" type="button" data-act="retry">重试</button>' : '') +
+      '</div></div>';
+  }
+
+  function emptyBox(title, desc, action) {
+    return '<div class="card"><div class="empty"><div class="ic">◔</div>' +
+      '<div class="t">' + esc(title) + '</div><div class="s">' + desc + '</div>' +
+      (action || '') + '</div></div>';
+  }
+
+  /* ------------------------------------------------------------------ 概览 */
+  function renderHome(d) {
+    const a = d.ads || {};
+    const dl = d.delta || {};
+    let h = installHint();
+
+    // 实时（活动页的今日实时；广告没有实时口径就不显示）
+    const act = d.activity || {};
+    if (act.available) {
+      h += '<div class="live"><i class="pulse"></i><div><div class="t">团长活动今日实时</div>' +
+        '<div class="s">' + (act.orders || 0) + ' 单 · ' + (act.leaders || 0) + ' 个团长</div></div>' +
+        '<div class="s">' + esc((act.fetchedAt || '').replace('T', ' ').slice(5, 16)) + ' 更新</div></div>';
+    }
+
+    // 主 KPI
+    h += '<div class="kpis k4">';
+    h += kpi('广告花费', yuan(a.cost), deltaHtml(dl.cost, true));
+    h += kpi('广告成交额', yuan(a.amt), deltaHtml(dl.amt));
+    h += kpi('投产比 ROI', (num(a.roi) || 0).toFixed(2), deltaHtml(dl.roi));
+    h += kpi('广告订单', kMoney(a.ord), deltaHtml(dl.ord));
+    h += '</div>';
+
+    // 趋势
+    h += '<div class="card"><div class="card-h"><h3>逐日走势</h3><span class="sub">' +
+      esc(md(d.range.start)) + ' ~ ' + esc(md(d.range.end)) + '</span></div>' +
+      '<div class="card-b">' + trendChart(d.daily) + '</div></div>';
+
+    // 预警
+    if ((d.alerts || []).length) {
+      h += '<div class="sec-title">待处理</div><div class="alerts">';
+      d.alerts.forEach((al) => {
+        h += '<div class="alert ' + al.level + '" data-tab="' + esc(al.tab) + '">' +
+          '<i class="dot"></i><div><div class="t">' + esc(al.title) + '</div>' +
+          '<div class="s">' + esc(al.desc) + '</div></div>' +
+          '<div class="go"><svg viewBox="0 0 24 24" width="16" height="16"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>' +
+          '</div>';
+      });
+      h += '</div>';
+    }
+
+    // 三个摘要
+    const pr = d.profit || {};
+    const pc = d.price || {};
+    h += '<div class="sec-title">本期速览</div><div class="kpis k3">';
+    h += '<div class="kpi" data-tab="profit"><div class="k">净利</div><div class="v">' +
+      (pr.available ? yuan(pr.net) : '—') + '</div><div class="d flat">' +
+      (pr.available ? '净利率 ' + pctPlain(pr.netRate, 1) : '暂无缓存') + '</div></div>';
+    h += '<div class="kpi" data-tab="price"><div class="k">前台价</div><div class="v">' +
+      (pc.available ? (num(pc.up) + '/' + num(pc.down)) : '—') + '</div><div class="d flat">' +
+      (pc.available ? '涨 / 跌 SKU 数' : '暂无数据') + '</div></div>';
+    h += '<div class="kpi" data-tab="activity"><div class="k">团长活动</div><div class="v">' +
+      (act.available ? (act.endingSoon || 0) : '—') + '</div><div class="d flat">' +
+      (act.available ? '3 天内到期' : '暂无数据') + '</div></div>';
+    h += '</div>';
+
+    // 账号明细
+    if ((a.accounts || []).length > 1) {
+      h += '<div class="card"><div class="card-h"><h3>账号对比</h3></div><div class="list">';
+      a.accounts.forEach((acc) => {
+        h += '<div class="row" style="cursor:default"><div class="grow"><div class="t">' +
+          esc(acc.label) + '</div><div class="s">花费 ' + kMoney(acc.cost) + ' · 订单 ' +
+          kMoney(acc.ord) + '</div></div><div class="m"><div class="mv">' +
+          (num(acc.roi) || 0).toFixed(2) + '</div><div class="ms">ROI · 成交 ' +
+          kMoney(acc.amt) + '</div></div></div>';
+      });
+      h += '</div></div>';
+    }
+
+    // 全站营销（独立口径，单独标注）
+    const swa = a.swa || {};
+    if (swa.available && num(swa.cost)) {
+      h += '<div class="card"><div class="card-h"><h3>全站营销</h3>' +
+        '<span class="sub">独立口径 · 不与上方相加</span></div><div class="card-b">' +
+        '<div class="kpis k3">' +
+        kpi('花费', yuan(swa.cost)) + kpi('成交额', yuan(swa.amt)) +
+        kpi('投产比', (num(swa.roi) || 0).toFixed(2)) + '</div></div></div>';
+    }
+
+    const note = '数据口径与桌面端报表一致（京准通概览-计划按天聚合）。' +
+      '区间 ' + d.range.start + ' ~ ' + d.range.end + '。';
+    h += '<p class="note">' + esc(note) + '</p>';
+    $('#homeWrap').innerHTML = h;
+  }
+
+  /* ------------------------------------------------------------------ 广告 */
+  function renderAds(d) {
+    const a = d.totals || {}, dl = d.delta || {};
+    let h = '';
+
+    h += '<div class="kpis">';
+    h += kpi('花费', yuan(a.cost), deltaHtml(dl.cost, true));
+    h += kpi('成交额', yuan(a.amt), deltaHtml(dl.amt));
+    h += kpi('ROI', (num(a.roi) || 0).toFixed(2), deltaHtml(dl.roi));
+    h += kpi('订单', kMoney(a.ord), deltaHtml(dl.ord));
+    h += kpi('点击', kMoney(a.clk), deltaHtml(dl.clk));
+    h += kpi('展现', kMoney(a.imp), deltaHtml(dl.imp));
+    h += kpi('点击率', pctPlain(a.ctr, 2), deltaHtml(dl.ctr));
+    h += kpi('转化率', pctPlain(a.cvr, 2), deltaHtml(dl.cvr));
+    h += kpi('平均点击单价', '¥' + (num(a.cpc) || 0).toFixed(2), deltaHtml(dl.cpc, true));
+    h += kpi('客单价', '¥' + (num(a.aov) || 0).toFixed(2), deltaHtml(dl.aov));
+    h += kpi('加购率', pctPlain(a.cartRate, 1));
+    h += kpi('单笔成本', '¥' + (num(a.cpa) || 0).toFixed(2));
+    h += '</div>';
+
+    h += '<div class="card"><div class="card-h"><h3>逐日走势</h3><span class="sub">' +
+      esc(md(d.range.start)) + ' ~ ' + esc(md(d.range.end)) + '</span></div>' +
+      '<div class="card-b">' + trendChart(d.daily) + '</div></div>';
+
+    if ((a.accounts || []).length > 1) {
+      h += '<div class="card"><div class="card-h"><h3>账号对比</h3></div><div class="list">';
+      a.accounts.forEach((acc) => {
+        h += '<div class="row" style="cursor:default"><div class="grow"><div class="t">' +
+          esc(acc.label) + '</div><div class="s">' + (acc.days || 0) + ' 天 · 花费 ' +
+          kMoney(acc.cost) + '</div></div><div class="m"><div class="mv">' +
+          (num(acc.roi) || 0).toFixed(2) + '</div><div class="ms">ROI · 成交 ' +
+          kMoney(acc.amt) + '</div></div></div>';
+      });
+      h += '</div></div>';
+    }
+
+    const swa = a.swa || {};
+    if (swa.available && num(swa.cost)) {
+      h += '<div class="card"><div class="card-h"><h3>全站营销</h3>' +
+        '<span class="sub">独立口径 · SPU 级</span></div><div class="card-b">' +
+        '<div class="kpis k3">' + kpi('花费', yuan(swa.cost)) +
+        kpi('成交额', yuan(swa.amt)) + kpi('投产比', (num(swa.roi) || 0).toFixed(2)) +
+        '</div></div></div>';
+    }
+
+    // 计划榜 / SKU 榜
+    h += '<div class="sec-title">计划效果</div>';
+    h += '<div class="sortbar">' +
+      sortChip('ads:cost', '按花费') + sortChip('ads:roi', '按 ROI') +
+      sortChip('ads:ord', '按订单') + '</div>';
+    const plans = sortRows(d.plans || [], 'ads:' + S.sort.ads);
+    if (!plans.length) {
+      h += '<div class="card"><div class="empty"><div class="s">该区间没有计划数据</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list">';
+      plans.forEach((p, i) => {
+        const roi = num(p.roi) || 0;
+        const cls = roi >= 5 ? 'green' : roi >= 2 ? 'amber' : 'red';
+        h += '<div class="row" style="cursor:default"><div class="idx' + (i < 3 ? ' top' : '') + '">' +
+          (i + 1) + '</div><div class="grow"><div class="t">' + esc(short(p.name, 22)) + '</div>' +
+          '<div class="s">花费 ' + kMoney(p.cost) + ' · 订单 ' + kMoney(p.ord) +
+          ' · 转化 ' + pctPlain(p.cvr, 1) + '</div></div>' +
+          '<div class="m"><div class="mv">' + roi.toFixed(2) + '</div>' +
+          '<div class="ms"><span class="tag ' + cls + '">ROI ' + kMoney(p.amt) + '</span></div></div></div>';
+      });
+      h += '</div></div>';
+    }
+
+    h += '<div class="sec-title">商品效果</div>';
+    const skus = sortRows(d.skus || [], 'ads:' + S.sort.ads);
+    if (!skus.length) {
+      h += '<div class="card"><div class="empty"><div class="s">该区间没有商品数据</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list">';
+      skus.forEach((s, i) => {
+        h += '<div class="row" style="cursor:default"><div class="idx' + (i < 3 ? ' top' : '') + '">' +
+          (i + 1) + '</div><div class="grow"><div class="t">' + esc(short(s.name, 22)) + '</div>' +
+          '<div class="s">花费 ' + kMoney(s.cost) + ' · 订单 ' + kMoney(s.ord) + '</div></div>' +
+          '<div class="m"><div class="mv">' + (num(s.roi) || 0).toFixed(2) + '</div>' +
+          '<div class="ms">ROI · 成交 ' + kMoney(s.amt) + '</div></div></div>';
+      });
+      h += '</div></div>';
+    }
+    $('#adsWrap').innerHTML = h;
+  }
+
+  /* ------------------------------------------------------------------ 利润 */
+  function renderProfit(d) {
+    let h = '';
+    if (d.needRun) {
+      const spans = ((S.meta && S.meta.profitSpans) || []).slice(-6).reverse();
+      let alt = '';
+      if (spans.length) {
+        alt = '<div class="divider"></div><div class="card-b"><div class="mini-table">' +
+          '<div style="font-size:11.5px;color:var(--muted2);margin-bottom:6px">已有缓存的区间（点一下直接看）</div>';
+        spans.forEach((sp) => {
+          alt += '<div class="r" data-profit-range="' + sp[0] + '_' + sp[1] + '">' +
+            '<span class="k">可查看</span><span class="v">' + md(sp[0]) + ' ~ ' + md(sp[1]) +
+            '</span><span style="color:var(--primary);margin-left:8px">›</span></div>';
+        });
+        alt += '</div></div>';
+      }
+      h += rangeBanner(d.range, '这一段还没有利润缓存');
+      h += '<div class="card"><div class="empty"><div class="ic">◷</div>' +
+        '<div class="t">这个区间还没有利润结果</div>' +
+        '<div class="s">月度利润需要抓商智成交并按 SKU 合并算成本，' +
+        '会启动浏览器跑一次（几分钟）。确定要现在算吗？</div>' +
+        '<button class="btn" type="button" data-act="run-profit">计算本期利润</button>' +
+        '</div>' + alt + '</div>';
+      $('#profitWrap').innerHTML = h;
+      return;
+    }
+
+    const t = d.totals || {};
+    h += rangeBanner(d.range, '命中本地缓存');
+    h += '<div class="kpis k3">';
+    h += kpi('净利', yuan(t.net));
+    h += kpi('净利率', pctPlain(t.netRate, 1));
+    h += kpi('毛利', yuan(t.gross));
+    h += kpi('广告花费', yuan(t.jztCost));
+    h += kpi('CPS 佣金', yuan(t.cpsCost));
+    h += kpi('成交件数', kMoney(t.qty));
+    h += '</div>';
+    h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+      '<div class="r"><span class="k">成交金额</span><span class="v">' + kMoney(t.arrival) + '</span></div>' +
+      '<div class="r"><span class="k">SKU 数</span><span class="v">' + kMoney(t.skuCount) + '</span></div>' +
+      (num(t.noSupply) ? '<div class="r"><span class="k">缺成本</span><span class="v" style="color:var(--amber)">' +
+        kMoney(t.noSupply) + ' 个</span></div>' : '') +
+      '<div class="r"><span class="k">缓存时间</span><span class="v">' + esc(d.savedAt || '—') + '</span></div>' +
+      '</div></div></div>';
+
+    h += '<div class="sec-title">SKU 净利</div><div class="sortbar">' +
+      sortChip('profit:net', '按净利') + sortChip('profit:netRate', '按净利率') +
+      sortChip('profit:qty', '按销量') + sortChip('profit:jztCost', '按花费') +
+      '<button class="chip' + (S.sort.profit === 'loss' ? ' on' : '') +
+      '" data-sort="profit:loss">只看亏损</button>' +
+      '</div>';
+
+    // 净利降序会把亏损 SKU 压在最后一屏（手机要划一万多像素），
+    // 「只看亏损」一按就把该处理的顶到最前面。
+    const all = d.rows || [];
+    const lossRows = all.filter((r) => (num(r.net) || 0) < 0);
+    const lossSum = lossRows.reduce((a, r) => a + (num(r.net) || 0), 0);
+    if (lossRows.length) {
+      h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+        '<div class="r"><span class="k">亏损 SKU</span><span class="v" style="color:var(--red)">' +
+        lossRows.length + ' 个</span></div>' +
+        '<div class="r"><span class="k">合计净利</span><span class="v" style="color:var(--red)">' +
+        kMoney(lossSum) + '</span></div>' +
+        '</div></div></div>';
+    }
+    const rows = S.sort.profit === 'loss'
+      ? sortRows(lossRows, 'profit:loss')
+      : sortRows(all, 'profit:' + S.sort.profit);
+    if (!rows.length) {
+      h += '<div class="card"><div class="empty"><div class="s">没有明细</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list">';
+      rows.forEach((r, i) => {
+        const net = num(r.net) || 0;
+        const rate = num(r.netRate);
+        const cls = net < 0 ? 'dn' : '';
+        h += '<div class="row" data-profit-row="' + esc(r.skuId) + '">' +
+          '<div class="idx' + (i < 3 ? ' top' : '') + '">' + (i + 1) + '</div>' +
+          '<div class="grow"><div class="t">' + esc(short(r.itemName, 20)) + '</div>' +
+          '<div class="s">' + esc(r.category || '未分类') + ' · ' + kMoney(r.qty) + ' 件 · 单均毛利 ' +
+          (num(r.grossPerOrder) == null ? '—' : '¥' + num(r.grossPerOrder).toFixed(2)) + '</div></div>' +
+          '<div class="m"><div class="mv ' + cls + '">' + kMoney(net) + '</div>' +
+          '<div class="ms">净利率 ' + (rate == null ? '—' : pctPlain(rate, 1)) + '</div></div></div>';
+      });
+      h += '</div></div>';
+      if (d.truncated) h += '<p class="note">仅显示前 ' + (d.rows || []).length +
+        ' 行，完整明细在桌面端「月度利润」页查看。</p>';
+    }
+    $('#profitWrap').innerHTML = h;
+  }
+
+  /* ------------------------------------------------------------------ 价格 */
+  function renderPrice(d) {
+    let h = '';
+    const s = d.summary || {};
+    h += '<div class="kpis k4">';
+    h += kpi('在售 SKU', kMoney(s.skuCount));
+    h += kpi('均价', '¥' + (num((d.totals || {}).avgPrice) == null ? '—' : num((d.totals || {}).avgPrice).toFixed(2)));
+    h += kpi('今日上涨', kMoney(s.up));
+    h += kpi('今日下跌', kMoney(s.down));
+    h += '</div>';
+
+    const u = d.union || {}, p = d.probe || {};
+    if (u.available || p.available) {
+      h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+        '<div class="r"><span class="k">商品页实测</span><span class="v">' +
+        (p.available ? p.count + ' 个 SKU' : '—') + '</span></div>' +
+        '<div class="r"><span class="k">联盟券后</span><span class="v">' +
+        (u.available ? u.count + ' 个 SKU' : '—') + '</span></div>' +
+        '<div class="r"><span class="k">更新于</span><span class="v">' +
+        esc(((p.updatedAt || u.updatedAt || '') + '').replace('T', ' ').slice(5, 16)) + '</span></div>' +
+        '</div></div></div>';
+    }
+
+    h += '<div class="sec-title">SKU 前台价</div>' +
+      '<div class="sortbar">' +
+      '<span class="rtag" style="align-self:center;margin-right:2px">' +
+      esc(md(d.start)) + ' ~ ' + esc(md(d.end)) + '</span>' +
+      sortChip('price:amt', '按成交额') +
+      sortChip('price:drop', '按跌幅') + sortChip('price:rise', '按涨幅') +
+      sortChip('price:priceLatest', '按价格') + sortChip('price:swingPct', '按波动') +
+      '</div>';
+
+    const rows = sortRows(d.rows || [], 'price:' + S.sort.price);
+    if (!rows.length) {
+      h += '<div class="card"><div class="empty"><div class="s">该区间没有价格数据</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list">';
+      rows.forEach((r) => {
+        const ch = num(r.changeDodPct);
+        const cls = ch == null ? 'flat' : ch > 0.5 ? 'up' : ch < -0.5 ? 'dn' : 'flat';
+        const sp = sparkSVG(r.spark, 58, 20, cls);
+        h += '<div class="row" data-price-row="' + esc(r.skuId) + '">' +
+          (r.img ? '<img class="thumb" loading="lazy" src="' + esc(r.img) + '" alt="">' : '') +
+          '<div class="grow"><div class="t">' + esc(short(r.name, 18)) + '</div>' +
+          '<div class="s">均价 ' + (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) +
+          ' · 成交 ' + kMoney(r.amt) + '</div></div>' +
+          (sp ? '<div style="flex:none;width:58px">' + sp + '</div>' : '') +
+          '<div class="m"><div class="mv ' + (cls === 'flat' ? '' : cls) + '">' +
+          (num(r.priceLatest) == null ? '—' : '¥' + num(r.priceLatest).toFixed(2)) + '</div>' +
+          '<div class="ms">' + (ch == null ? '—' : pct(ch)) + '</div></div></div>';
+      });
+      h += '</div></div>';
+      if (d.truncated) h += '<p class="note">仅显示前 ' + (d.rows || []).length +
+        ' 行，完整明细在桌面端「SKU前台价」页查看。</p>';
+    }
+    $('#priceWrap').innerHTML = h;
+  }
+
+  /* ------------------------------------------------------------------ 活动 */
+  function renderActivity(d) {
+    let h = '';
+    const rt = d.realtime || {};
+    if (rt.available) {
+      // 订单明细是 T+1 落的，GMV/费用可能是前一天的，标清楚日期
+      const oDay = rt.ordersDay && rt.ordersDay !== rt.day ? ' · ' + md(rt.ordersDay) : '';
+      h += '<div class="card"><div class="card-h"><h3>今日实时</h3>' +
+        '<span class="sub">' + esc(md(rt.day)) + '</span></div><div class="card-b">' +
+        '<div class="kpis k3">' +
+        kpi('订单', kMoney(rt.orders)) +
+        kpi('GMV' + oDay, yuan(rt.gmv)) +
+        kpi('费用' + oDay, yuan(rt.fee)) +
+        '</div><div class="kpis k3" style="margin-top:9px">' +
+        kpi('团长', kMoney(rt.leaders)) +
+        kpi('点击', kMoney(rt.clicks)) +
+        kpi('活动数', kMoney(rt.activities)) +
+        '</div></div></div>';
+    } else {
+      h += emptyBox('暂无今日实时数据', '团长活动的实时数据需要先在桌面端跑一次「今日实时」抓取。');
+    }
+
+    h += '<div class="sec-title">团长效果</div>' +
+      '<div class="rtag" style="margin:-4px 2px 8px">' +
+      esc(md((d.range || {}).start)) + ' ~ ' + esc(md((d.range || {}).end)) +
+      ' 区间累计</div>';
+    if (!(d.leaders || []).length) {
+      h += '<div class="card"><div class="empty"><div class="s">该区间没有团长数据</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list">';
+      d.leaders.forEach((l, i) => {
+        const roi = num(l.roi) || 0;
+        const cls = roi >= 8 ? 'green' : roi >= 4 ? 'amber' : 'red';
+        h += '<div class="row" style="cursor:default"><div class="idx' + (i < 3 ? ' top' : '') + '">' +
+          (i + 1) + '</div><div class="grow"><div class="t">' + esc(l.name) + '</div>' +
+          '<div class="s">GMV ' + kMoney(l.gmv) + ' · 费用 ' + kMoney(l.fee) +
+          ' · 订单 ' + kMoney(l.orders) + '</div></div>' +
+          '<div class="m"><div class="mv">' + roi.toFixed(2) + '</div>' +
+          '<div class="ms"><span class="tag ' + cls + '">ROI</span></div></div></div>';
+      });
+      h += '</div></div>';
+    }
+
+    h += '<div class="sec-title">报名记录</div>';
+    if (!(d.signups || []).length) {
+      h += '<div class="card"><div class="empty"><div class="s">该区间没有报名记录</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list">';
+      d.signups.forEach((r) => {
+        const fee = num(r.commission);
+        const sf = num(r.serviceFee);
+        h += '<div class="row" style="cursor:default"><div class="grow">' +
+          '<div class="t">' + esc(short(r.activityName, 18)) + '</div>' +
+          '<div class="s">' + esc(r.cpUnionName || '—') + ' · SKU ' + esc(r.skuId) +
+          ' · ' + esc(md(r.startDate)) + ' ~ ' + esc(md(r.endDate)) + '</div></div>' +
+          '<div class="m"><div class="mv">' + (fee == null ? '—' : fee + '%') + '</div>' +
+          '<div class="ms">佣金' + (sf == null ? '' : ' + 服务费 ' + sf + '%') + '</div></div></div>';
+      });
+      h += '</div></div>';
+      if (d.signupTotal > (d.signups || []).length) {
+        h += '<p class="note">共 ' + d.signupTotal + ' 条报名，显示前 ' +
+          (d.signups || []).length + ' 条。</p>';
+      }
+    }
+
+    if ((d.ending || []).length) {
+      h += '<div class="sec-title">活动排期</div><div class="card"><div class="list">';
+      d.ending.forEach((e) => {
+        const today = todayStr();
+        const soon = e.endTime >= today && e.endTime <= addDays(today, 3);
+        h += '<div class="row" style="cursor:default"><div class="grow">' +
+          '<div class="t">' + esc(short(e.title, 18)) + '</div>' +
+          '<div class="s">' + esc(e.cpUnionName || '—') + ' · 报名商品 ' + kMoney(e.goodsCnt) + '</div>' +
+          '</div><div class="m"><div class="mv" style="font-size:13px">' + esc(md(e.endTime)) + '</div>' +
+          '<div class="ms">' + (soon ? '<span class="tag red">3 天内到期</span>' : '<span class="tag grey">已排期</span>') +
+          '</div></div></div>';
+      });
+      h += '</div></div>';
+    }
+    $('#activityWrap').innerHTML = h;
+  }
+
+  /* ------------------------------------------------------------------ 抽屉 */
+  function openSheet(title, html) {
+    $('#sheetTitle').textContent = title;
+    $('#sheetBody').innerHTML = html;
+    $('#sheet').hidden = false;
+    $('#sheetBackdrop').hidden = false;
+    document.body.classList.add('sheet-open');
+    $('#sheetBody').scrollTop = 0;
+  }
+  function closeSheet() {
+    $('#sheet').hidden = true;
+    $('#sheetBackdrop').hidden = true;
+    document.body.classList.remove('sheet-open');
+  }
+
+  function priceSheet(r) {
+    const ch = num(r.changeDodPct);
+    const cost = num(r.supplyGross);
+    const price = num(r.priceLatest);
+    let h = '<div class="kpis k3" style="margin-bottom:12px">' +
+      kpi('最新价', price == null ? '—' : '¥' + price.toFixed(2)) +
+      kpi('均价', num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) +
+      kpi('涨跌', ch == null ? '—' : pct(ch)) + '</div>';
+    h += '<div class="card"><div class="card-h"><h3>价格走势</h3><span class="sub">' +
+      esc(r.latestDay || '') + '</span></div><div class="card-b">' +
+      lineChart(r.spark, (S.data.price && S.data.price.days) || []) + '</div></div>';
+    h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+      '<div class="r"><span class="k">最高价</span><span class="v">¥' +
+      (num(r.priceMax) == null ? '—' : num(r.priceMax).toFixed(2)) + '</span></div>' +
+      '<div class="r"><span class="k">最低价</span><span class="v">¥' +
+      (num(r.priceMin) == null ? '—' : num(r.priceMin).toFixed(2)) + '</span></div>' +
+      '<div class="r"><span class="k">波动</span><span class="v">' +
+      (num(r.swingPct) == null ? '—' : pctPlain(r.swingPct, 1)) + '</span></div>' +
+      (r.probePrice != null ? '<div class="r"><span class="k">商品页实测</span><span class="v">¥' +
+        num(r.probePrice).toFixed(2) + '</span></div>' : '') +
+      (r.unionPrice != null ? '<div class="r"><span class="k">联盟价</span><span class="v">¥' +
+        num(r.unionPrice).toFixed(2) + (r.unionCoupon ? ' · ' + esc(r.unionCoupon) : '') + '</span></div>' : '') +
+      (cost != null ? '<div class="r"><span class="k">供货价</span><span class="v">¥' +
+        cost.toFixed(2) + '</span></div>' : '') +
+      '<div class="r"><span class="k">成交额</span><span class="v">' + kMoney(r.amt) + '</span></div>' +
+      '<div class="r"><span class="k">成交件数</span><span class="v">' + kMoney(r.qty) + '</span></div>' +
+      '<div class="r"><span class="k">访客</span><span class="v">' + kMoney(r.uv) + '</span></div>' +
+      '</div></div></div>';
+    if (r.url) {
+      h += '<a class="btn ghost" style="display:flex;text-decoration:none;margin:0 auto 8px" ' +
+        'href="' + esc(r.url) + '" target="_blank" rel="noopener">在京东打开商品页</a>';
+    }
+    openSheet(short(r.name, 16) || '商品详情', h);
+  }
+
+  function profitSheet(r) {
+    const rows = [
+      ['成交金额', kMoney(r.szAmt)],
+      ['成交件数', kMoney(r.qty)],
+      ['前台价', num(r.frontPrice) == null ? '—' : '¥' + num(r.frontPrice).toFixed(2)],
+      ['供货价', num(r.supply) == null ? '—' : '¥' + num(r.supply).toFixed(2)],
+      ['单均毛利', num(r.grossPerOrder) == null ? '—' : '¥' + num(r.grossPerOrder).toFixed(2)],
+      ['毛利合计', kMoney(r.gross)],
+      ['广告花费', kMoney(r.jztCost)],
+      ['CPS 佣金', kMoney(r.cpsCost)],
+      ['净利', kMoney(r.net)],
+      ['净利率', pctPlain(r.netRate, 1)],
+      ['类目', r.category || '—'],
+      ['账号', (r.accts || []).join('、') || '—'],
+    ];
+    let h = '<div class="card"><div class="card-b tight"><div class="mini-table">';
+    rows.forEach((x) => {
+      const bad = (x[0] === '净利' && num(r.net) < 0);
+      h += '<div class="r"><span class="k">' + esc(x[0]) + '</span><span class="v"' +
+        (bad ? ' style="color:var(--red)"' : '') + '>' + esc(x[1]) + '</span></div>';
+    });
+    h += '</div></div></div>';
+    openSheet(short(r.itemName, 18) || 'SKU 利润', h);
+  }
+
+  /* ------------------------------------------------------------------ 提示 */
+  // iOS Safari 不会自动提示「可安装」，给一条一次性的引导
+  function installHint() {
+    if (localStorage.getItem('m.hideInstall') === '1') return '';
+    const ua = navigator.userAgent || '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone = window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    if (!isIOS || standalone) return '';
+    return '<div class="installbar" id="installBar"><div class="ib-txt">' +
+      '点底部「分享」→<b>添加到主屏幕</b>，就能像 App 一样全屏打开、秒开</div>' +
+      '<button class="ib-x" type="button" data-act="hide-install" aria-label="关闭">×</button></div>';
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+  }
+
+  /* ------------------------------------------------------------------ 加载 */
+  async function load(view, force) {
+    const v = VIEWS[view];
+    const wrap = $('#' + view + 'Wrap');
+    if (!wrap) return;
+    if (!force && S.data[view]) return;
+    wrap.innerHTML = skeleton(4);
+    // 利润页可能被用户点名了某个已有缓存的区间，那种情况下用它而不是顶栏区间
+    const r = (view === 'profit' && S.forceRange) ? S.forceRange : curRange();
+    try {
+      const params = { account: S.account, start: r.start, end: r.end, limit: 80 };
+      const d = await api(v.api, params);
+      S.data[view] = d;
+      S.data[view + 'Range'] = { start: r.start, end: r.end };
+      if (view === 'home') renderHome(d);
+      else if (view === 'ads') renderAds(d);
+      else if (view === 'profit') renderProfit(d);
+      else if (view === 'price') renderPrice(d);
+      else if (view === 'activity') renderActivity(d);
+    } catch (e) {
+      wrap.innerHTML = errBox(e.message || '未知错误', true);
+    }
+  }
+
+  function refreshAll() {
+    S.data = {};
+    ['home', 'ads', 'profit', 'price', 'activity'].forEach((v) => load(v, true));
+  }
+
+  /* ------------------------------------------------------------------ 视图切换 */
+  function setView(view) {
+    S.view = view;
+    $('#pageTitle').textContent = VIEWS[view].title;
+    $$('.tab').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
+    $$('.view').forEach((s) => { s.hidden = s.id !== 'view-' + view; });
+    window.scrollTo(0, 0);
+    load(view);
+  }
+
+  /* ------------------------------------------------------------------ 事件 */
+  function bind() {
+    // 底部标签
+    $$('.tab').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+
+    // 区间 chips
+    $('#rangeChips').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-range]');
+      if (!b) return;
+      S.rangeKey = b.dataset.range;
+      localStorage.setItem('m.range', S.rangeKey);
+      S.forceRange = null;
+      renderChips();
+      // 利润页按「区间」走缓存，命中不了就提示去算；其余页重新拉
+      S.data = {};
+      load(S.view, true);
+    });
+
+    // 账号选择
+    $('#acctBtn').addEventListener('click', () => {
+      const meta = (S.meta && S.meta.accounts) || [];
+      const rows = [{ key: 'all', label: '全部账号', days: 0, latest: '' }]
+        .concat(meta.map((a) => ({ key: a.key, label: a.label,
+          days: a.days || 0, latest: a.latest || '' })));
+      const h = '<div class="card"><div class="list">' + rows.map((a) => {
+        // 副标题：这个店有没有数据、数据到哪天 —— 光列店名没有参考价值
+        const sub = a.key === 'all'
+          ? '所有账号合并'
+          : (a.days ? a.days + ' 天 · 数据截至 ' + md(a.latest) : '暂无数据');
+        return '<button class="row" type="button" data-acct="' + esc(a.key) + '">' +
+          '<div class="grow"><div class="t">' + esc(a.label) + '</div>' +
+          '<div class="s">' + esc(sub) + '</div></div>' +
+          (a.key === S.account ? '<div class="m"><div class="mv" style="color:var(--primary)">✓</div></div>' : '') +
+          '</button>';
+      }).join('') + '</div></div>';
+      openSheet('切换账号', h);
+    });
+
+    // 刷新
+    $('#refreshBtn').addEventListener('click', () => {
+      const b = $('#refreshBtn');
+      b.classList.add('spin');
+      refreshAll();
+      setTimeout(() => b.classList.remove('spin'), 900);
+      toast('正在刷新…');
+    });
+
+    // 抽屉关闭
+    $('#sheetClose').addEventListener('click', closeSheet);
+    $('#sheetBackdrop').addEventListener('click', closeSheet);
+
+    // 抽屉内 / 页面内的点击分发
+    document.addEventListener('click', (e) => {
+      const acct = e.target.closest('[data-acct]');
+      if (acct) {
+        S.account = acct.dataset.acct;
+        localStorage.setItem('m.acct', S.account);
+        renderAccountLabel();
+        closeSheet();
+        S.data = {};
+        load(S.view, true);
+        return;
+      }
+      const pr = e.target.closest('[data-profit-range]');
+      if (pr) {
+        const p = pr.dataset.profitRange.split('_');
+        S.data.profit = null;
+        S.forceRange = { start: p[0], end: p[1] };
+        load('profit', true);
+        return;
+      }
+      const prow = e.target.closest('[data-profit-row]');
+      if (prow) {
+        const d = S.data.profit;
+        const r = ((d && d.rows) || []).filter((x) => String(x.skuId) === prow.dataset.profitRow)[0];
+        if (r) profitSheet(r);
+        return;
+      }
+      const srow = e.target.closest('[data-price-row]');
+      if (srow) {
+        const d = S.data.price;
+        const r = ((d && d.rows) || []).filter((x) => String(x.skuId) === srow.dataset.priceRow)[0];
+        if (r) priceSheet(r);
+        return;
+      }
+      const sort = e.target.closest('[data-sort]');
+      if (sort) {
+        const p = sort.dataset.sort.split(':');
+        S.sort[p[0]] = p[1];
+        const v = S.view;
+        if (v === 'ads') renderAds(S.data.ads);
+        else if (v === 'profit') renderProfit(S.data.profit);
+        else if (v === 'price') renderPrice(S.data.price);
+        return;
+      }
+      const tab = e.target.closest('[data-tab]');
+      if (tab && tab.dataset.tab) { setView(tab.dataset.tab); return; }
+      if (e.target.closest('[data-act="retry"]')) { load(S.view, true); return; }
+      if (e.target.closest('[data-act="run-profit"]')) { runProfit(); return; }
+      if (e.target.closest('[data-act="hide-install"]')) {
+        localStorage.setItem('m.hideInstall', '1');
+        const bar = $('#installBar');
+        if (bar) bar.remove();
+        return;
+      }
+    });
+
+    // 下拉刷新
+    let startY = 0, pulling = false;
+    const main = $('#main');
+    main.addEventListener('touchstart', (e) => {
+      if (window.scrollY <= 0 && !pulling) { startY = e.touches[0].clientY; pulling = true; }
+    }, { passive: true });
+    main.addEventListener('touchmove', (e) => {
+      if (!pulling) return;
+      if (window.scrollY > 0) { pulling = false; return; }
+      if (e.touches[0].clientY - startY > 78) {
+        pulling = false;
+        $('#refreshBtn').classList.add('spin');
+        refreshAll();
+        setTimeout(() => $('#refreshBtn').classList.remove('spin'), 900);
+        toast('正在刷新…');
+      }
+    }, { passive: true });
+
+    // 返回键 / ESC 关闭抽屉
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeSheet();
+    });
+  }
+
+  /* ------------------------------------------------------------------ 利润计算 */
+  async function runProfit() {
+    const r = S.forceRange || curRange();
+    const btn = $('[data-act="run-profit"]');
+    if (btn) { btn.disabled = true; btn.textContent = '已启动，后台计算中…'; }
+    toast('正在启动利润计算（会跑浏览器抓数）…');
+    try {
+      const res = await fetch(API + '/profit/run', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'account=all&accounts=' + encodeURIComponent(S.account === 'all' ? '' : S.account) +
+          '&start=' + r.start + '&end=' + r.end,
+      });
+      const j = await res.json();
+      if (!j.ok) { toast(j.error || '启动失败'); if (btn) btn.disabled = false; return; }
+      pollProfit(j.jobId, r);
+    } catch (e) {
+      toast('启动失败：' + e.message);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function pollProfit(jobId, r) {
+    const t0 = Date.now();
+    const tick = async () => {
+      try {
+        const s = await api('/profit/status', { job: jobId, rows: 1 });
+        if (s.active) {
+          if (Date.now() - t0 < 60000) { setTimeout(tick, 2500); return; }
+          toast('仍在后台计算，稍后回来刷新');
+          return;
+        }
+        S.data.profit = null;
+        await load('profit', true);
+        toast('利润计算完成');
+      } catch (e) {
+        toast('查询状态失败：' + e.message);
+      }
+    };
+    setTimeout(tick, 2500);
+  }
+
+  /* ------------------------------------------------------------------ 启动 */
+  async function boot() {
+    bind();
+    // 商品图走京东 CDN，公司网络/代理下可能拉不到；失败就藏掉，
+    // 留一个占位块，列表不会因为裂图变形
+    document.addEventListener('error', (e) => {
+      const el = e.target;
+      if (el && el.tagName === 'IMG') el.style.visibility = 'hidden';
+    }, true);
+    try {
+      S.meta = await api('/mobile/meta');
+      localStorage.setItem('m.acct', S.account);
+    } catch (e) {
+      toast('无法连接服务：' + e.message);
+    }
+    buildRanges();
+    renderAccountLabel();
+    setView('home');
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js', { scope: './' }).catch(() => {});
+    }
+  }
+
+  boot();
+})();

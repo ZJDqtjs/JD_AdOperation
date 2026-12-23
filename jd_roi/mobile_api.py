@@ -1,0 +1,854 @@
+# -*- coding: utf-8 -*-
+"""移动端（PWA）专用接口。
+
+桌面端的 ``/api/analysis`` 一次返回 1.4MB，手机端吃不消：首屏慢、流量贵、
+宽表在窄屏上没法看。这里另做一套**面向手机**的精简接口：
+
+- 只给手机要看的字段，不复刻桌面端所有页签；
+- 用 ``dailystore`` 的按天聚合直接算，不走 ``analyze2.build``（全量分析 1.7s /
+  1.4MB），口径与桌面端报表一致 —— 同一套 dailystore 聚合，两边数字对得上；
+- **只读**：任何接口都不会触发抓取/爬虫。要重算（例如月度利润）由前端显式调
+  桌面端已有的 ``/api/profit/run``，界面上会说明这一步会跑浏览器抓数。
+
+返回体统一 ``{"ok": true, ...}``；出错时 ``{"ok": false, "error": ...}`` +
+合适的 HTTP 状态码。手机端弱网，所以每份载荷都尽量小（列表都截断到 limit 行）。
+"""
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+from fastapi.responses import JSONResponse
+
+from . import (activity, analyze_ai, catalog, dailystore as ds, itemprobe, pricewatch,
+               profit, settings, unionprice)
+
+# 列表类接口默认返回多少行（手机一屏能看 10 行上下，翻页再说）
+DEFAULT_LIMIT = 60
+MAX_LIMIT = 300
+
+# 只读的利润缓存读取器：load_cached 只碰磁盘，不起线程、不碰 profile 锁，
+# 所以可以另开一个实例，避免和 webapp 里那个跑任务的实例抢状态。
+_profit_reader = profit.ProfitRunner()
+
+
+# ================================================================ 小工具
+def _f(v, d: float = 0.0) -> float:
+    try:
+        if v is None or v == "":
+            return d
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
+
+def _r2(v) -> float:
+    return round(_f(v), 2)
+
+
+def _pct(cur: float, prev: float) -> float | None:
+    """环比百分比：上期为 0 时没有意义，返回 None（前端显示「—」而不是 +∞）。"""
+    if not prev:
+        return None
+    return round((cur - prev) / abs(prev) * 100, 2)
+
+
+def _today() -> dt.date:
+    """走 settings 的目标时区，不能用裸 datetime.now()（容器时区可能被污染）。"""
+    return settings.today()
+
+
+def _keys_of(account: str | None) -> list[str]:
+    """把 account 参数解析成账号 key 列表。
+
+    ``all`` / 空 → 全部账号；单个 key → 就它；不认识的 key → 回主账号
+    （手机端 URL 传错了也别白屏）。
+    """
+    all_keys = [a["key"] for a in settings.ad_accounts()]
+    if not all_keys:
+        return []
+    acc = (account or "").strip()
+    if not acc or acc == "all":
+        return all_keys
+    if acc in all_keys:
+        return [acc]
+    main = settings.MAIN_ACCOUNT
+    return [main if main in all_keys else all_keys[0]]
+
+
+def _account_meta() -> list[dict]:
+    out = []
+    for a in settings.ad_accounts():
+        out.append({"key": a["key"], "label": a.get("label") or a["key"],
+                    "accountId": a.get("account_id")})
+    return out
+
+
+def _resolve_range(start: str | None, end: str | None, days: int | None,
+                   default_days: int = 7) -> tuple[str, str]:
+    """默认区间贴着本地已抓的数据（和桌面端 ui_range 一样），
+    否则手机端打开会看到一片「没有数据」的跨期区间。"""
+    if start and end:
+        try:
+            return ds.norm_day(start), ds.norm_day(end)
+        except Exception:  # noqa: BLE001
+            pass
+    n = int(days) if days else default_days
+    rng = analyze_ai.local_range(settings.ad_accounts(), max(n, 1))
+    if rng:
+        return rng
+    e = _today()
+    s = e - dt.timedelta(days=max(n, 1) - 1)
+    return s.isoformat(), e.isoformat()
+
+
+def _prev_range(start: str, end: str) -> tuple[str, str]:
+    """上一期同长区间（环比用）。"""
+    try:
+        d0 = dt.date.fromisoformat(start)
+        d1 = dt.date.fromisoformat(end)
+    except ValueError:
+        return "", ""
+    n = (d1 - d0).days + 1
+    return (d1 - dt.timedelta(days=n)).isoformat(), (d1 - dt.timedelta(days=1)).isoformat()
+
+
+# ================================================================ 广告口径
+def _derive(raw: dict) -> dict:
+    """派生指标。
+
+    入参用 dailystore 的**原始字段名**（cost / impressions / clicks /
+    totalOrderCnt / totalOrderSum / totalCartCnt），出参用对外的短名
+    （cost / imp / clk / ord / amt / cart）。
+
+    口径与桌面端报表一致（ROI = 成交额 ÷ 花费，CVR = 订单 ÷ 点击）。
+    之前按位置传参（cost, amt, ord, clk, imp）容易把 impressions 传到 cost
+    槽位上 —— 一次就够，位多了以后每次都要数，改成按名字取。
+    """
+    cost = _f(raw.get("cost"))
+    amt = _f(raw.get("totalOrderSum"))
+    ord_ = _f(raw.get("totalOrderCnt"))
+    clk = _f(raw.get("clicks"))
+    imp = _f(raw.get("impressions"))
+    cart = _f(raw.get("totalCartCnt"))
+    return {
+        "cost": _r2(cost),
+        "amt": _r2(amt),
+        "ord": int(ord_),
+        "clk": int(clk),
+        "imp": int(imp),
+        "cart": int(cart),
+        "roi": round(amt / cost, 2) if cost else 0.0,
+        "ctr": round(clk / imp * 100, 2) if imp else 0.0,
+        "cvr": round(ord_ / clk * 100, 2) if clk else 0.0,
+        "cpc": round(cost / clk, 2) if clk else 0.0,
+        "cpa": round(cost / ord_, 2) if ord_ else 0.0,
+        "aov": round(amt / ord_, 2) if ord_ else 0.0,
+        # 加购率 = 加购数 ÷ 点击数（和桌面端 analyze2._metrics 同口径，
+        # 别写成 加购÷订单 —— 那是另一个量级，数字会差好几倍）
+        "cartRate": round(cart / clk * 100, 2) if clk else 0.0,
+    }
+
+
+def _ad_window(keys: list[str], start: str, end: str) -> dict:
+    """区间内各账号的「京准通概览-计划」汇总（与桌面端 accounts[].totals 同源同数）。
+
+    全站营销（swa）是**独立口径**，平台只给到 SPU 汇总，不能和上面的花费/订单
+    相加 —— 这里单列一个 swa 块，界面上也单独标注。
+    """
+    tot = {"impressions": 0.0, "clicks": 0.0, "cost": 0.0,
+           "totalOrderCnt": 0.0, "totalOrderSum": 0.0, "totalCartCnt": 0.0}
+    per_account = []
+    for k in keys:
+        w = ds.load_window(k, "jzt_campaign", start, end)
+        ext = dict((w or {}).get("ext") or {})
+        rows = (w or {}).get("rows") or []
+        # dailystore 的 ext 只给 5 个字段（没有加购数），加购要从行里自己加
+        ext["totalCartCnt"] = sum(_f(r.get("totalCartCnt")) for r in rows)
+        days = (w or {}).get("days") or []
+        per_account.append({
+            "key": k,
+            "label": settings.get_account(k).get("label") or k,
+            "days": len(days),
+            "hasData": bool(days),
+            **_derive(ext),
+        })
+        for fld in tot:
+            tot[fld] += _f(ext.get(fld))
+
+    out = _derive(tot)
+    out["accounts"] = per_account
+    out["days"] = len(set().union(*[set(ds.days_for(k, "jzt_campaign")) for k in keys])
+                      & set(ds.day_span(start, end))) if keys else 0
+    out["swa"] = _swa_window(keys, start, end)
+    return out
+
+
+def _swa_window(keys: list[str], start: str, end: str) -> dict:
+    """全站营销（单品/新品推广）汇总 —— 独立口径，只作结构参考。"""
+    cost = amt = ord_ = 0.0
+    got = False
+    for k in keys:
+        w = ds.load_window(k, "swa_campaign", start, end)
+        for r in ((w or {}).get("rows") or []):
+            got = True
+            cost += _f(r.get("cost"))
+            amt += _f(r.get("totalOrderSum"))
+            ord_ += _f(r.get("totalOrderCnt"))
+    if not got:
+        return {"available": False}
+    return {"available": True, "cost": _r2(cost), "amt": _r2(amt),
+            "ord": int(ord_), "roi": round(amt / cost, 2) if cost else 0.0}
+
+
+def _ad_daily(keys: list[str], start: str, end: str) -> list[dict]:
+    """逐日花费/成交/订单/ROI —— 手机端折线图用。
+
+    一天一行（多账号取并集：某天只有 B 账号有数据也画出来，值取有数据的那边）。
+    """
+    out = []
+    for day in ds.day_span(start, end):
+        agg = {"impressions": 0.0, "clicks": 0.0, "cost": 0.0,
+               "totalOrderCnt": 0.0, "totalOrderSum": 0.0, "totalCartCnt": 0.0}
+        hit = False
+        for k in keys:
+            w = ds.load_window(k, "jzt_campaign", day, day)
+            if not w:
+                continue
+            ext = w.get("ext") or {}
+            if not (ext.get("days") or w.get("days")):
+                continue
+            hit = True
+            for fld in agg:
+                agg[fld] += _f(ext.get(fld))
+            # 同上：加购数不在 ext 里，从当天行里加
+            agg["totalCartCnt"] += sum(_f(r.get("totalCartCnt"))
+                                       for r in (w.get("rows") or []))
+        if not hit:
+            continue
+        d = _derive(agg)
+        out.append({"day": day, **d})
+    return out
+
+
+def _ad_plans(keys: list[str], start: str, end: str, limit: int) -> list[dict]:
+    """计划榜（京准通概览-计划，按 campaignId 聚合）。"""
+    rows: dict = {}
+    for k in keys:
+        w = ds.load_window(k, "jzt_campaign", start, end)
+        for r in ((w or {}).get("rows") or []):
+            cid = str(r.get("campaignId") or "")
+            if not cid:
+                continue
+            e = rows.setdefault(cid, {"campaignId": cid,
+                                      "name": r.get("campaignName") or cid,
+                                      "account": k,
+                                      "impressions": 0.0, "clicks": 0.0, "cost": 0.0,
+                                      "totalOrderCnt": 0.0, "totalOrderSum": 0.0,
+                                      "totalCartCnt": 0.0})
+            for fld in ("impressions", "clicks", "cost", "totalOrderCnt",
+                        "totalOrderSum", "totalCartCnt"):
+                e[fld] += _f(r.get(fld))
+    out = []
+    for e in rows.values():
+        out.append({"campaignId": e["campaignId"], "name": e["name"],
+                    "account": e["account"], **_derive(e)})
+    out.sort(key=lambda x: x["cost"], reverse=True)
+    return out[:limit]
+
+
+def _ad_skus(keys: list[str], start: str, end: str, limit: int) -> list[dict]:
+    """SKU 榜（智能投放-商品，按 skuId 合并同 SKU 的多个计划）。"""
+    rows: dict = {}
+    for k in keys:
+        w = ds.load_window(k, "jst_sku", start, end)
+        for r in ((w or {}).get("rows") or []):
+            sid = str(r.get("skuId") or "")
+            if not sid:
+                continue
+            e = rows.setdefault(sid, {"skuId": sid, "name": "", "account": k,
+                                      "impressions": 0.0, "clicks": 0.0, "cost": 0.0,
+                                      "totalOrderCnt": 0.0, "totalOrderSum": 0.0,
+                                      "totalCartCnt": 0.0})
+            if not e["name"] and r.get("campaignName"):
+                e["name"] = r.get("campaignName")
+            for fld in ("impressions", "clicks", "cost", "totalOrderCnt",
+                        "totalOrderSum", "totalCartCnt"):
+                e[fld] += _f(r.get(fld))
+    out = []
+    for e in rows.values():
+        out.append({"skuId": e["skuId"], "name": e["name"], "account": e["account"],
+                    **_derive(e)})
+    out.sort(key=lambda x: x["cost"], reverse=True)
+    return out[:limit]
+
+
+# ================================================================ 价格
+def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
+    """SKU 前台价（逐日价 + 涨跌 + 商品页实测价 / 联盟券后价）。
+
+    复用桌面端 /api/price 的同一套数据源，但只回手机要用的字段，
+    并把 spark 压成「天 → 价」的稀疏数组（缺价那天是 null，不是 0）。
+    """
+    keys = [a["key"] for a in settings.ad_accounts()]
+    acc = account or settings.MAIN_ACCOUNT
+    if acc != "all" and acc not in keys:
+        acc = settings.MAIN_ACCOUNT
+    span = ds.day_span(start, end)
+    if len(span) > 400:
+        return {"ok": False, "error": "区间最长 400 天，请缩小范围"}
+    data = pricewatch.build(acc, span[0], span[-1])
+    days = list(data.get("days") or [])
+    rows_all = data.get("rows") or []
+
+    today_iso = ds.today().isoformat()
+    anchor = max((str(r.get("latestDay") or "") for r in rows_all), default=today_iso)
+    stale_cutoff = ((dt.date.fromisoformat(anchor) - dt.timedelta(days=1)).isoformat()
+                    if anchor else "")
+
+    probe = {"available": False}
+    union = {"available": False}
+    try:
+        wl = unionprice.load_watchlist().get("skus") or []
+    except Exception:  # noqa: BLE001
+        wl = []
+
+    # 供货价（扣点前）：前台价旁边摆着成本，才看得出还有多少毛利空间
+    cost_skus: dict = {}
+    try:
+        cost_skus = (settings.load_costs(start, end) or {}).get("skus") or {}
+    except Exception:  # noqa: BLE001
+        cost_skus = {}
+
+    try:
+        probe = itemprobe.attach(rows_all, span[-1], active_cutoff=stale_cutoff,
+                                 keep_skus=wl)
+    except Exception as exc:  # noqa: BLE001
+        probe = {"available": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    try:
+        union = unionprice.attach(rows_all, span[-1], active_cutoff=stale_cutoff,
+                                  keep_skus=wl)
+    except Exception as exc:  # noqa: BLE001
+        union = {"available": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+    rows = []
+    for r in rows_all:
+        spark = r.get("spark") or []
+        rows.append({
+            "skuId": r.get("skuId"),
+            "name": r.get("itemName") or "",
+            "img": r.get("img") or "",
+            "url": ("https:" + r["url"]) if str(r.get("url") or "").startswith("//")
+                    else (r.get("url") or ""),
+            "priceLatest": r.get("priceLatest"),
+            "latestDay": r.get("latestDay"),
+            "pricePrev": r.get("pricePrev"),
+            "changeDod": r.get("changeDod"),
+            "changeDodPct": r.get("changeDodPct"),
+            "priceAvg": r.get("priceAvg"),
+            "priceMin": r.get("priceMin"),
+            "priceMax": r.get("priceMax"),
+            "swingPct": r.get("swingPct"),
+            "amt": r.get("amt"),
+            "qty": r.get("qty"),
+            "orders": r.get("orders"),
+            "uv": r.get("uv"),
+            "probePrice": r.get("probePrice"),
+            "probePriceText": r.get("probePriceText"),
+            "probeBadges": r.get("probeBadges") or [],
+            "probeReason": r.get("probeReason") or "",
+            "probeSeckill": (r.get("probeSeckill") or {}).get("on") or False,
+            "unionPrice": r.get("unionPrice"),
+            "unionCoupon": r.get("unionCoupon") or "",
+            "unionSeckill": (r.get("unionSeckill") or {}).get("on") or False,
+            "supplyGross": r.get("supplyGross")
+            or _f((cost_skus.get(str(r.get("skuId") or "")) or {}).get("supplyGross"))
+            or None,
+            "spark": spark[:400],
+            "sparkReal": (r.get("sparkReal") or [])[:400],
+        })
+    rows.sort(key=lambda x: _f(x.get("amt")), reverse=True)
+
+    up = sum(1 for r in rows if _f(r.get("changeDodPct")) > 0.5)
+    down = sum(1 for r in rows if _f(r.get("changeDodPct")) < -0.5)
+    return {
+        "ok": True,
+        "account": acc,
+        "label": (data.get("label") or acc),
+        "start": start, "end": end,
+        "days": days,
+        "staleCutoff": stale_cutoff,
+        "realtimeDay": data.get("realtimeDay"),
+        "totals": data.get("totals") or {},
+        "probe": probe,
+        "union": union,
+        "watchlist": wl,
+        "summary": {"skuCount": len(rows), "up": up, "down": down,
+                    "flat": max(len(rows) - up - down, 0)},
+        "rows": rows[:limit],
+        "truncated": len(rows) > limit,
+    }
+
+
+# ================================================================ 团长活动
+def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
+    """团长活动：团长榜 + 今日实时 + 报名清单 + 即将结束的活动。
+
+    数据源都是本地缓存（perf / orders / signups / activities），只读不抓。
+    """
+    keys = _keys_of(account)
+    labels = {a["key"]: (a.get("label") or a["key"]) for a in settings.ad_accounts()}
+    today_iso = _today().isoformat()
+
+    # ---- 团长榜：把每天的 cp 榜按团长累加
+    perf = activity.load_perf(keys, start, end)
+    leaders: dict = {}
+    day_rows = []
+    for d in (perf.get("days") or []):
+        day = str(d.get("date") or "")
+        summ = d.get("summary") or {}
+        day_rows.append({"day": day, "orders": int(_f(summ.get("inOrderCnt"))),
+                         "leaders": int(_f(summ.get("inOrderCpUnionCnt"))),
+                         "clicks": int(_f(summ.get("clickCnt"))),
+                         "skus": int(_f(summ.get("inOrderSkuCnt")))})
+        for cp in (d.get("cp") or []):
+            uid = str(cp.get("cpUnionId") or "")
+            if not uid:
+                continue
+            e = leaders.setdefault(uid, {"cpUnionId": uid,
+                                         "name": cp.get("cpUnionName") or uid,
+                                         "gmv": 0.0, "fee": 0.0, "orders": 0.0,
+                                         "clicks": 0.0, "skuCnt": 0.0, "days": 0})
+            e["gmv"] += _f(cp.get("estimateGMV"))
+            e["fee"] += _f(cp.get("estimateFee"))
+            e["orders"] += _f(cp.get("estimateOrderCnt"))
+            e["clicks"] += _f(cp.get("clickCnt"))
+            e["skuCnt"] += _f(cp.get("inOrderSkuCnt"))
+            e["days"] += 1
+            if cp.get("tags"):
+                e["tags"] = list(cp.get("tags") or [])
+    leader_rows = []
+    for e in leaders.values():
+        leader_rows.append({
+            "cpUnionId": e["cpUnionId"], "name": e["name"],
+            "gmv": _r2(e["gmv"]), "fee": _r2(e["fee"]),
+            "orders": int(e["orders"]), "clicks": int(e["clicks"]),
+            "skuCnt": int(e["skuCnt"]), "days": e["days"],
+            "roi": round(e["gmv"] / e["fee"], 2) if e["fee"] else 0.0,
+            "tags": e.get("tags") or [],
+        })
+    leader_rows.sort(key=lambda x: x["gmv"], reverse=True)
+
+    # ---- 今日实时：今天的 perf 汇总 + 订单明细里的 GMV/费用
+    rt = {"available": False, "day": today_iso}
+    perf_today = activity.load_perf(keys, today_iso, today_iso)
+    for d in (perf_today.get("days") or []):
+        summ = d.get("summary") or {}
+        rt = {"available": True, "day": today_iso,
+              "orders": int(_f(summ.get("inOrderCnt"))),
+              "leaders": int(_f(summ.get("inOrderCpUnionCnt"))),
+              "clicks": int(_f(summ.get("clickCnt"))),
+              "skus": int(_f(summ.get("inOrderSkuCnt"))),
+              "fetchedAt": d.get("fetchedAt") or ""}
+        break
+    # 订单明细是 T+1 落的：今天多半还没抓到，退到最近有明细的那天，
+    # 并把日期标出来（别让人以为这是今天的 GMV）。
+    orders_day = today_iso
+    ord_data = activity.load_orders(keys, today_iso, today_iso)
+    if not (ord_data.get("days") or []):
+        d0 = dt.date.fromisoformat(today_iso)
+        for back in range(1, 8):
+            day = (d0 - dt.timedelta(days=back)).isoformat()
+            got = activity.load_orders(keys, day, day)
+            if got.get("days"):
+                ord_data = got
+                orders_day = day
+                break
+    # 一个账号一天 = 一条记录，多账号要**累加**：
+    # 之前写成覆盖，b 账号当天没活动就把 main 的 GMV 抹成 0 了。
+    gmv = fee = 0.0
+    activities = 0
+    order_day = ""
+    fetched = ""
+    for d in (ord_data.get("days") or []):
+        acts = d.get("acts") or {}
+        activities += len(acts)
+        for a in acts.values():
+            gmv += _f((a or {}).get("gmv"))
+            fee += (_f((a or {}).get("cosFee")) + _f((a or {}).get("cpFee"))
+                    + _f((a or {}).get("platformFee")))
+        order_day = order_day or str(d.get("date") or "")
+        fetched = fetched or str(d.get("fetchedAt") or "")
+    if order_day:
+        rt["gmv"] = _r2(gmv)
+        rt["fee"] = _r2(fee)
+        rt["activities"] = activities
+        rt["ordersDay"] = order_day
+        rt["fetchedAt"] = fetched or rt.get("fetchedAt", "")
+        rt["available"] = True
+
+    # ---- 报名清单（区间内报名 / 区间内生效）
+    since = (dt.date.fromisoformat(start) - dt.timedelta(days=90)).isoformat()
+    signups = activity.load_signups(keys, since=since)
+    acts_doc = activity.load_activities(keys)
+    items = acts_doc.get("items") or {}
+    unions = acts_doc.get("unions") or {}
+
+    def _covers(r: dict, day: str) -> bool:
+        s = str(r.get("startDate") or "") or str(r.get("actStart") or "")
+        e = str(r.get("endDate") or "") or str(r.get("actEnd") or "")
+        if not s and not e:
+            return False
+        return (not s or day >= s) and (not e or day <= e)
+
+    signup_rows = []
+    for r in signups:
+        opt_day = str(r.get("optTime") or "")[:10]
+        in_range = (opt_day >= start and opt_day <= end)
+        effective = _covers(r, start) or (opt_day >= start and opt_day <= end)
+        if not (in_range or effective):
+            continue
+        aid = str(r.get("activityId") or "")
+        info = items.get(aid) or {}
+        signup_rows.append({
+            "key": r.get("key"),
+            "account": r.get("account"),
+            "accountLabel": r.get("accountLabel") or labels.get(r.get("account"), ""),
+            "optTime": r.get("optTime"),
+            "activityId": aid,
+            "activityName": r.get("activityName") or info.get("title") or "",
+            "skuId": r.get("skuId"),
+            "commission": r.get("commission"),
+            "serviceFee": r.get("serviceFee"),
+            "startDate": r.get("startDate") or r.get("actStart") or "",
+            "endDate": r.get("endDate") or r.get("actEnd") or "",
+            "cpUnionId": r.get("cpUnionId"),
+            "cpUnionName": r.get("cpUnionName")
+            or (unions.get(str(r.get("cpUnionId")) or "") or {}).get("name") or "",
+            "official": bool(r.get("official")),
+            "effective": effective,
+            "activityActive": bool(info.get("active")),
+            "activityEnd": info.get("endTime") or r.get("actEnd") or "",
+        })
+    signup_rows.sort(key=lambda x: str(x.get("optTime") or ""), reverse=True)
+
+    # ---- 即将结束 / 已结束的活动
+    ending = []
+    for aid, info in items.items():
+        et = str(info.get("endTime") or "")
+        if not et:
+            continue
+        if et < start:
+            continue
+        ending.append({"activityId": aid, "title": info.get("title") or "",
+                       "endTime": et, "startTime": info.get("startTime") or "",
+                       "active": bool(info.get("active")),
+                       "goodsCnt": info.get("appliedGoodsCnt") or 0,
+                       "commissionRateMax": info.get("commissionRateMax"),
+                       "cpUnionId": info.get("cpUnionId") or "",
+                       "cpUnionName": (unions.get(str(info.get("cpUnionId") or "")) or {})
+                       .get("name") or ""})
+    ending.sort(key=lambda x: x["endTime"])
+
+    return {
+        "ok": True,
+        "range": {"start": start, "end": end},
+        "accounts": [{"key": k, "label": labels.get(k, k)} for k in keys],
+        "realtime": rt,
+        "daily": day_rows,
+        "leaders": leader_rows[:limit],
+        "leaderTotal": len(leader_rows),
+        "signups": signup_rows[:limit],
+        "signupTotal": len(signup_rows),
+        "ending": ending[:limit],
+        "unionCount": len(unions),
+    }
+
+
+# ================================================================ 利润（只读缓存）
+def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
+    """月度利润：**只读本地缓存**，绝不触发抓取。
+
+    没有缓存时返回 needRun=True，前端显式点「计算」才调 /api/profit/run
+    （那一步会跑浏览器抓商智，必须让用户自己决定）。
+    """
+    acc = account or "all"
+    try:
+        cached = _profit_reader.load_cached(acc, start, end)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"读取利润缓存失败：{exc}"[:200]}
+    if not cached:
+        return {"ok": True, "needRun": True, "account": acc,
+                "range": {"start": start, "end": end},
+                "rows": [], "totals": {}, "accounts": []}
+    rows = cached.get("rows") or []
+    totals = cached.get("totals") or {}
+    out_rows = []
+    for r in rows:
+        sid = r.get("skuId")
+        # 有些 SKU 在利润表里没有商品名，直接显示空行很难看 —— 用 SKU 号兜底
+        name = r.get("itemName") or ""
+        if not name:
+            name = f"SKU {sid}"
+        out_rows.append({
+            "skuId": sid,
+            "itemName": name,
+            "itemNameMissing": not r.get("itemName"),
+            "category": r.get("category") or "",
+            "qty": r.get("qty"),
+            "szAmt": r.get("szAmt"),
+            "frontPrice": r.get("frontPrice"),
+            "supply": r.get("supply"),
+            "grossPerOrder": r.get("grossPerOrder"),
+            "gross": r.get("gross"),
+            "cpsCost": r.get("cpsCost"),
+            "jztCost": r.get("jztCost"),
+            "net": r.get("net"),
+            "netRate": r.get("netRate"),
+            "accts": r.get("accts") or [],
+        })
+    return {
+        "ok": True,
+        "needRun": False,
+        "cached": True,
+        "account": cached.get("account") or acc,
+        "accountLabel": cached.get("accountLabel") or "",
+        "accounts": cached.get("accounts") or [],
+        "range": {"start": cached.get("start") or start, "end": cached.get("end") or end},
+        "savedAt": cached.get("savedAt") or "",
+        "costSource": cached.get("costSource") or "",
+        "totals": {
+            "skuCount": totals.get("skuCount") or len(rows),
+            "qty": totals.get("qty"),
+            "arrival": totals.get("arrival"),
+            "gross": totals.get("gross"),
+            "cpsCost": totals.get("cpsCost"),
+            "jztCost": totals.get("jztCost"),
+            "net": totals.get("net"),
+            "netRate": totals.get("netRate"),
+            "noSupply": totals.get("noSupply"),
+        },
+        "rows": out_rows[:limit],
+        "truncated": len(out_rows) > limit,
+    }
+
+
+# ================================================================ 概览（首页）
+def _overview_payload(account: str, start: str, end: str, limit: int) -> dict:
+    """首页一屏：广告 KPI + 环比 + 逐日走势 + 利润 / 价格 / 活动摘要 + 待处理预警。"""
+    keys = _keys_of(account)
+    cur = _ad_window(keys, start, end)
+    ps, pe = _prev_range(start, end)
+    prev = _ad_window(keys, ps, pe) if ps and pe else {}
+    daily = _ad_daily(keys, start, end)
+
+    delta = {}
+    for fld in ("cost", "amt", "ord", "roi", "ctr", "cvr", "cpc", "aov"):
+        delta[fld] = _pct(cur.get(fld, 0), prev.get(fld, 0)) if prev else None
+
+    # 利润：同区间的本地缓存
+    profit_block = {"available": False}
+    try:
+        pc = _profit_reader.load_cached("all", start, end)
+    except Exception:  # noqa: BLE001
+        pc = None
+    if pc:
+        t = pc.get("totals") or {}
+        profit_block = {"available": True, "net": t.get("net"), "netRate": t.get("netRate"),
+                        "gross": t.get("gross"), "jztCost": t.get("jztCost"),
+                        "cpsCost": t.get("cpsCost"), "skuCount": t.get("skuCount"),
+                        "savedAt": pc.get("savedAt") or "",
+                        "lossSkuCount": sum(1 for r in (pc.get("rows") or [])
+                                           if _f(r.get("net")) < 0)}
+
+    # 价格：涨跌家数 + 最大的两个降价/涨价
+    price_block = {"available": False}
+    try:
+        pk = _keys_of(account)[0] if keys else settings.MAIN_ACCOUNT
+        pspan = ds.day_span(start, end)
+        if len(pspan) > 400:
+            pspan = pspan[-400:]
+        pdata = pricewatch.build(pk, pspan[0], pspan[-1])
+        prows = pdata.get("rows") or []
+        up = sum(1 for r in prows if _f(r.get("changeDodPct")) > 0.5)
+        down = sum(1 for r in prows if _f(r.get("changeDodPct")) < -0.5)
+        movers = sorted(prows, key=lambda r: _f(r.get("changeDodPct")))
+        price_block = {
+            "available": True,
+            "skuCount": len(prows),
+            "up": up, "down": down,
+            "avgPrice": (pdata.get("totals") or {}).get("avgPrice"),
+            "drops": [{"skuId": r.get("skuId"), "name": r.get("itemName") or "",
+                       "priceLatest": r.get("priceLatest"),
+                       "changeDodPct": r.get("changeDodPct")} for r in movers[:3]],
+            "rises": [{"skuId": r.get("skuId"), "name": r.get("itemName") or "",
+                       "priceLatest": r.get("priceLatest"),
+                       "changeDodPct": r.get("changeDodPct")}
+                      for r in reversed(movers[-3:])],
+        }
+    except Exception:  # noqa: BLE001
+        price_block = {"available": False}
+
+    # 活动：今日实时 + 即将结束
+    activity_block = {"available": False}
+    try:
+        today_iso = _today().isoformat()
+        pt = activity.load_perf(keys, today_iso, today_iso)
+        for d in (pt.get("days") or []):
+            s = d.get("summary") or {}
+            activity_block = {"available": True, "day": today_iso,
+                              "orders": int(_f(s.get("inOrderCnt"))),
+                              "leaders": int(_f(s.get("inOrderCpUnionCnt"))),
+                              "fetchedAt": d.get("fetchedAt") or ""}
+            break
+        acts_doc = activity.load_activities(keys)
+        soon = [i for i in (acts_doc.get("items") or {}).values()
+                if str(i.get("endTime") or "") and today_iso <= str(i.get("endTime")) <=
+                (dt.date.fromisoformat(today_iso) + dt.timedelta(days=3)).isoformat()]
+        activity_block["endingSoon"] = len(soon)
+        activity_block["leaderTotal"] = len(acts_doc.get("unions") or {})
+    except Exception:  # noqa: BLE001
+        activity_block = {"available": False}
+
+    # ---- 待处理预警（把「该看的地方」直接指出来，而不是让用户自己翻）
+    alerts = []
+    if profit_block.get("available"):
+        loss = profit_block.get("lossSkuCount") or 0
+        if loss:
+            alerts.append({"level": "bad", "type": "loss", "title": f"{loss} 个 SKU 本期净利为负",
+                          "desc": "去「利润」页按净利升序看，优先处理",
+                          "tab": "profit"})
+    if cur.get("cost"):
+        roi = cur.get("roi") or 0
+        if roi < 3:
+            alerts.append({"level": "warn", "type": "roi", "title": f"本期 ROI {roi}，偏低",
+                          "desc": "对照上一期看是量掉了还是转化掉了", "tab": "ads"})
+    if price_block.get("available"):
+        drops = [d for d in (price_block.get("drops") or [])
+                 if _f(d.get("changeDodPct")) <= -3]
+        if drops:
+            alerts.append({"level": "warn", "type": "price",
+                          "title": f"{len(drops)} 个 SKU 前台价跌超 3%",
+                          "desc": drops[0]["name"][:18] + "…", "tab": "price"})
+    if activity_block.get("available") and activity_block.get("endingSoon"):
+        alerts.append({"level": "info", "type": "activity",
+                      "title": f"{activity_block['endingSoon']} 个团长活动 3 天内到期",
+                      "desc": "到期后报名失效，注意排期", "tab": "activity"})
+
+    return {
+        "ok": True,
+        "range": {"start": start, "end": end, "days": len(ds.day_span(start, end))},
+        "prevRange": {"start": ps, "end": pe},
+        "account": account or "all",
+        "accounts": _account_meta(),
+        "ads": cur,
+        "delta": delta,
+        "daily": daily,
+        "profit": profit_block,
+        "price": price_block,
+        "activity": activity_block,
+        "alerts": alerts,
+    }
+
+
+# ================================================================ 路由
+def register(app) -> None:
+    """把移动端接口挂到 FastAPI app 上（由 webapp 调用，避免循环导入）。"""
+    from fastapi import Query
+
+    @app.get("/api/mobile/overview")
+    def mobile_overview(account: str = "", days: int = 7, start: str = "",
+                        end: str = "", limit: int = DEFAULT_LIMIT):
+        s, e = _resolve_range(start, end, days)
+        try:
+            data = _overview_payload(account or "all", s, e, _clamp(limit))
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]},
+                                status_code=500)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/ads")
+    def mobile_ads(account: str = "", days: int = 7, start: str = "", end: str = "",
+                   limit: int = DEFAULT_LIMIT):
+        s, e = _resolve_range(start, end, days)
+        keys = _keys_of(account)
+        if not keys:
+            return JSONResponse({"ok": False, "error": "没有可用的账号"}, status_code=404)
+        ps, pe = _prev_range(s, e)
+        cur = _ad_window(keys, s, e)
+        prev = _ad_window(keys, ps, pe) if ps and pe else {}
+        delta = {f: (_pct(cur.get(f, 0), prev.get(f, 0)) if prev else None)
+                 for f in ("cost", "amt", "ord", "roi", "ctr", "cvr", "cpc", "aov")}
+        return JSONResponse({
+            "ok": True,
+            "range": {"start": s, "end": e},
+            "prevRange": {"start": ps, "end": pe},
+            "account": account or "all",
+            "accounts": _account_meta(),
+            "totals": cur,
+            "delta": delta,
+            "daily": _ad_daily(keys, s, e),
+            "plans": _ad_plans(keys, s, e, _clamp(limit)),
+            "skus": _ad_skus(keys, s, e, _clamp(limit)),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/profit")
+    def mobile_profit(account: str = "all", start: str = "", end: str = "",
+                      days: int = 30, limit: int = DEFAULT_LIMIT):
+        s, e = _resolve_range(start, end, days, default_days=30)
+        return JSONResponse(_profit_payload(account or "all", s, e, _clamp(limit)),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/price")
+    def mobile_price(account: str = "", start: str = "", end: str = "",
+                     days: int = 30, limit: int = DEFAULT_LIMIT):
+        s, e = _resolve_range(start, end, days, default_days=30)
+        data = _price_payload(account, s, e, _clamp(limit))
+        if not data.get("ok"):
+            return JSONResponse(data, status_code=400)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/activity")
+    def mobile_activity(account: str = "", start: str = "", end: str = "",
+                        days: int = 7, limit: int = DEFAULT_LIMIT):
+        s, e = _resolve_range(start, end, days)
+        data = _activity_payload(account or "all", s, e, _clamp(limit))
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/meta")
+    def mobile_meta():
+        """账号列表 + 可选区间 + 数据新鲜度 + 已有的利润缓存区间（前端启动时拉一次）。"""
+        days = sorted({d for a in settings.ad_accounts()
+                       for d in ds.days_for(a["key"], "jzt_campaign")})
+        newest = days[-1] if days else ""
+        # 每个账号的入库情况：切换账号时告诉用户「这个店有没有数据、数据到哪天」，
+        # 光列店名没有参考价值
+        accounts = []
+        for a in settings.ad_accounts():
+            k = a["key"]
+            own = ds.days_for(k, "jzt_campaign")
+            accounts.append({"key": k, "label": a.get("label") or k,
+                             "accountId": a.get("account_id"),
+                             "days": len(own), "latest": own[-1] if own else ""})
+        # 本地已有的利润表区间：利润页命中不了缓存时，给用户几个能直接点的旧区间
+        spans = []
+        try:
+            spans = _profit_reader._spans()
+        except Exception:  # noqa: BLE001
+            spans = []
+        return JSONResponse({
+            "ok": True,
+            "accounts": accounts,
+            "newest": newest,
+            "days": days[-60:],
+            "profitSpans": [list(s) for s in spans[-24:]],
+            "serverTime": settings.now_iso(),
+        }, headers={"Cache-Control": "no-store"})
+
+
+def _clamp(limit: int) -> int:
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        n = DEFAULT_LIMIT
+    return max(1, min(n, MAX_LIMIT))

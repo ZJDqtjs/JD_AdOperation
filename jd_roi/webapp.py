@@ -64,7 +64,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
                                RedirectResponse, Response, StreamingResponse)
 
 from . import (activity, activity_ui, aijobs, ai_page, analyze2, analyze_ai, cashflow, compete, config,
-               dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, midmonth,
+               dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, midmonth, mobile_api,
                paycomm, plan_review, pop_orders, pricewatch, profile_lock, profit, report2, scrape_day, settings,
                unionprice, vs)
 
@@ -84,7 +84,7 @@ _ATTR_RE = re.compile(r'\b(href|src|action)=(["\'])/(?!/)')
 # 只给已知的首段路径补前缀，避免误伤 JS 里的 split('/') 之类的普通字符串
 _URL_STR_RE = re.compile(
     r'(["\'])/(?=(?:api|login|report|vs|ai|assets|healthz|favicon\.ico'
-    r'|cashflow|paycomm|profit|price|cache|pop)\b)')
+    r'|cashflow|paycomm|profit|price|cache|pop|phone)\b)')
 
 
 @app.middleware("http")
@@ -109,6 +109,65 @@ async def _prefix_urls(request: Request, call_next):
                if k.lower() not in ("content-length", "content-type")}
     return Response(content=text.encode("utf-8"), status_code=resp.status_code,
                     headers=headers, media_type="text/html; charset=utf-8")
+
+
+# ================================================================ 移动端（PWA）
+# 手机端单独一套精简界面：接口在 /api/mobile/*，静态资源挂在 /phone。
+# 资源目录在仓库根的 mobile/（不进 Python 包），容器里靠 bind mount 到 /app/mobile。
+MOBILE_DIR = None
+for _cand in (Path("/app/mobile"),
+               Path(__file__).resolve().parent.parent / "mobile",
+               Path(__file__).resolve().parent / "mobile"):
+    if _cand.is_dir():
+        MOBILE_DIR = _cand
+        break
+
+if MOBILE_DIR is not None:
+    from fastapi.staticfiles import StaticFiles
+
+    @app.get("/phone", include_in_schema=False)
+    def _phone_root(request: Request):
+        """``/phone`` → ``/phone/``（带末尾斜杠）。
+
+        必须带末尾斜杠：页面里用的是相对路径（``app.css`` / ``sw.js``），
+        只有在 ``/phone/`` 下才会解析成 ``/phone/app.css``，反代到子路径
+        （nginx ``X-Forwarded-Prefix: /jdfenxi``）时也才能自动带上前缀。
+
+        这里不能用 StaticFiles 自带的目录重定向：它生成的是**绝对地址**
+        （http://host/phone/），中间的补前缀逻辑只处理以 "/" 开头的 Location，
+        反代场景下前缀会被丢掉，浏览器就跳到主站根路径去了。
+        """
+        prefix = (request.headers.get("x-forwarded-prefix") or URL_PREFIX or "").rstrip("/")
+        scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+        host = request.headers.get("x-forwarded-host") or request.url.netloc
+        return RedirectResponse(f"{scheme}://{host}{prefix}/phone/", status_code=307)
+
+    @app.get("/phone/manifest.webmanifest", include_in_schema=False)
+    def _phone_manifest():
+        # 静态挂载也能返回 manifest，但显式声明 Content-Type 更稳
+        # （部分安卓浏览器对 application/octet-stream 的 manifest 直接忽略）
+        fp = MOBILE_DIR / "manifest.webmanifest"
+        if not fp.exists():
+            return JSONResponse({"ok": False}, status_code=404)
+        return Response(content=fp.read_bytes(),
+                        media_type="application/manifest+json")
+
+    @app.get("/phone/sw.js", include_in_schema=False)
+    def _phone_sw():
+        fp = MOBILE_DIR / "sw.js"
+        if not fp.exists():
+            return PlainTextResponse("", status_code=404)
+        # Service Worker 必须每次都拿最新的，否则改了版本号也刷不掉
+        return Response(content=fp.read_bytes(), media_type="text/javascript",
+                        headers={"Cache-Control": "no-store"})
+
+    app.mount("/phone", StaticFiles(directory=str(MOBILE_DIR), html=True),
+              name="mobile")
+    print(f"[webapp] 移动端已挂载：/phone （资源目录 {MOBILE_DIR}）", flush=True)
+else:
+    print("[webapp] 未找到 mobile/ 目录，移动端未挂载", flush=True)
+
+mobile_api.register(app)
 
 KINDS_UI = [("jzt_campaign", "概览计划"), ("jst_campaign", "投放计划"),
             ("jst_sku", "投放商品"), ("jst_searchword", "搜索词"),
