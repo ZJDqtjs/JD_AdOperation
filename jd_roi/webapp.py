@@ -1163,9 +1163,11 @@ PAYCOMM_CSS = """
   border-right:1px solid var(--hair);box-shadow:4px 0 8px -4px rgba(0,0,0,.09)}
 #pcTable thead th.st1,#pcTable thead th.st2,
 #pfTable thead th.st1,#pfTable thead th.st2{z-index:5;background:var(--canvas)}
-#pfTable tfoot td{position:sticky;bottom:0;z-index:4;background:var(--soft);font-weight:700;
+#pcTable tfoot td,#pfTable tfoot td{position:sticky;bottom:0;z-index:4;background:var(--soft);font-weight:700;
   color:var(--ink);border-top:2px solid var(--hair)}
+#pcTable tfoot td.st1,#pcTable tfoot td.st2,
 #pfTable tfoot td.st1,#pfTable tfoot td.st2{z-index:6;background:var(--soft)}
+#pcTable tfoot tr.filtered td,#pcTable tfoot tr.filtered td.st1,#pcTable tfoot tr.filtered td.st2,
 #pfTable tfoot tr.filtered td,#pfTable tfoot tr.filtered td.st1,#pfTable tfoot tr.filtered td.st2{background:#f7f1e6}
 #pcTable tbody tr:hover td,#pfTable tbody tr:hover td{background:#fbf8f3}
 td.nm{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1196,6 +1198,7 @@ MAOBAO_CSS = """
 #mbTable th .mb-arrow{display:inline-block;margin-left:4px;font-size:10px;color:var(--muted2)}
 #mbTable th.asc .mb-arrow::after{content:"▲";color:var(--primary)}
 #mbTable th.desc .mb-arrow::after{content:"▼";color:var(--primary)}
+#mbTable tfoot td{font-weight:700;background:var(--soft);border-top:2px solid var(--hair)}
 """
 
 MAOBAO_JS = r"""
@@ -1217,6 +1220,29 @@ window.MBWIRE = function(root){
   function hay(r){
     return ((r.getAttribute('data-sku')||'') + ' ' + (r.getAttribute('data-name')||'')).toLowerCase();
   }
+  /* 多词筛选：「：」同时命中（且），「；」任一命中（或），空格仍表示同一词内同时包含 */
+  function matchTokens(h, q){
+    if(!q) return true;
+    var andGroups = String(q).toLowerCase().split(/[：:]/);
+    for(var g=0; g<andGroups.length; g++){
+      var part = andGroups[g].trim();
+      if(!part) continue;
+      var ors = part.split(/[；;|]+/).map(function(x){ return x.trim(); }).filter(Boolean);
+      if(!ors.length) continue;
+      var anyHit = false;
+      for(var o=0; o<ors.length; o++){
+        var toks = ors[o].split(/\s+/).filter(Boolean);
+        if(!toks.length) continue;
+        var allHit = true;
+        for(var t=0; t<toks.length; t++){
+          if(h.indexOf(toks[t]) < 0){ allHit = false; break; }
+        }
+        if(allHit){ anyHit = true; break; }
+      }
+      if(!anyHit) return false;
+    }
+    return true;
+  }
   function match(r){
     if(state.tab === 'bill'){
       if(r.getAttribute('data-bill') !== '1') return false;
@@ -1225,21 +1251,50 @@ window.MBWIRE = function(root){
     }
     var q = state.q.trim().toLowerCase();
     if(!q) return true;
-    var groups = q.split(/[；;|]+/).map(function(g){ return g.trim(); }).filter(Boolean);
-    if(!groups.length) return true;
-    var h = hay(r);
-    return groups.some(function(g){
-      return g.split(/\s+/).every(function(t){ return h.indexOf(t) >= 0; });
-    });
+    return matchTokens(hay(r), q);
+  }
+  function fmtN(v, dec){
+    if(v === null || v === undefined || isNaN(v)) return '—';
+    return Number(v).toLocaleString('zh-CN', {minimumFractionDigits:dec, maximumFractionDigits:dec});
   }
   function apply(){
     var n = 0;
+    var sums = {qty:0, qtyEst:0, sale:0, revenue:0, cost:0, profit:0, shortfall:0};
     all.forEach(function(r){
       var ok = match(r);
       r.style.display = ok ? '' : 'none';
-      if(ok) n++;
+      if(ok){
+        n++;
+        Object.keys(sums).forEach(function(k){
+          var td = r.querySelector('td[data-k="'+k+'"]');
+          var v = td ? parseFloat(td.getAttribute('data-v')) : NaN;
+          if(!isNaN(v)) sums[k] += v;
+        });
+      }
     });
     if(count) count.textContent = '显示 ' + n + ' / ' + all.length + ' 个 SKU';
+    var tf = table.querySelector('tfoot');
+    if(!tf){ tf = document.createElement('tfoot'); table.appendChild(tf); }
+    if(!n){ tf.innerHTML = ''; return; }
+    var factor = sums.sale > 0 ? sums.revenue / sums.sale : null;
+    var unitCost = sums.qtyEst > 0 ? sums.cost / sums.qtyEst : null;
+    var margin = sums.revenue > 0 ? sums.profit / sums.revenue : null;
+    var lbl = (state.q.trim() || state.tab !== 'all') ? '筛选合计' : '合计';
+    tf.innerHTML = '<tr>'
+      + '<td class="l"><b>'+lbl+'</b></td>'
+      + '<td class="l"></td>'
+      + '<td class="l">匹配 '+n+' / '+all.length+' 个 SKU</td>'
+      + '<td class="n"><b>'+fmtN(sums.qty, 0)+'</b></td>'
+      + '<td class="n"><b>'+fmtN(sums.qtyEst, 0)+'</b></td>'
+      + '<td class="n"><b>¥'+fmtN(sums.sale, 2)+'</b></td>'
+      + '<td class="n"><b>'+fmtN(factor, 2)+'</b></td>'
+      + '<td class="n"><b>¥'+fmtN(sums.revenue, 2)+'</b></td>'
+      + '<td class="n"><b>¥'+fmtN(unitCost, 2)+'</b></td>'
+      + '<td class="n"><b>¥'+fmtN(sums.cost, 2)+'</b></td>'
+      + '<td class="n"><b>¥'+fmtN(sums.profit, 2)+'</b></td>'
+      + '<td class="n"><b>'+(margin === null ? '—' : (margin * 100).toFixed(2) + '%')+'</b></td>'
+      + '<td class="n"><b>'+fmtN(sums.shortfall, 2)+'</b></td>'
+      + '</tr>';
   }
   function val(r, k){
     var td = r.querySelector('td[data-k="'+k+'"]');
@@ -1430,15 +1485,61 @@ function rowsHtml(list){
       + '<td class="l nm st2" title="'+esc(r.itemName)+'">'+esc(r.itemName || '—')+'</td>'+tds+'</tr>';
   }).join('');
 }
-function kpisHtml(){
+function footHtml(list, filtered){
+  if(!list.length) return '';
+  var cat = (DIM === 'cat');
+  var cs = cols();
+  var sum = {}, sumN = 0;
+  cs.forEach(function(k){ sum[k] = 0; });
+  list.forEach(function(r){
+    if(cat) sumN += (num(r.__n) || 0);
+    cs.forEach(function(k){
+      if(RATIO.indexOf(k) < 0){
+        var v = num(r[k]);
+        if(v !== null) sum[k] += v;
+      }
+    });
+  });
+  var allSum = {};
+  FIELDS.forEach(function(f){
+    var k = f[0], s = 0, any = false;
+    list.forEach(function(r){ var v = num(r[k]); if(v !== null){ s += v; any = true; } });
+    if(any) allSum[k] = s;
+  });
+  function ratioVal(k){
+    if(k === 'payCommRate') return allSum.orderGmv ? allSum.payCommAmount / allSum.orderGmv * 100 : null;
+    if(k === 'preCommRate') return allSum.orderGmv ? allSum.preCommAmount / allSum.orderGmv * 100 : null;
+    if(k === 'orderCvr') return allSum.uv ? allSum.orderCnt / allSum.uv * 100 : null;
+    if(k === 'roi') return allSum.payCommAmount ? allSum.orderGmv / allSum.payCommAmount : null;
+    var s = 0, n = 0;
+    list.forEach(function(r){ var v = num(r[k]); if(v !== null){ s += v; n++; } });
+    return n ? s / n : null;
+  }
+  var tds = cs.map(function(k){
+    var hot = (k === 'payCommAmount' || k === 'jztCost') ? ' hot' : '';
+    if(RATIO.indexOf(k) >= 0) return '<td class="n'+hot+'">' + fmt(ratioVal(k), 'num') + '</td>';
+    return '<td class="n'+hot+'">' + fmt(sum[k], TYP[k]) + '</td>';
+  }).join('');
+  var cls = filtered ? ' class="filtered"' : '';
+  var lbl = filtered ? '筛选合计' : '合计';
+  if(cat){
+    return '<tr'+cls+'><td class="l st1 st-end"><b>'+lbl+'（'+list.length+' 个品类）</b></td>'
+      + '<td class="n"><b>'+fmt(sumN,'int')+'</b></td>'+tds+'</tr>';
+  }
+  return '<tr'+cls+'><td class="l st1"><b>'+lbl+'</b></td>'
+    + '<td class="l st2">'+(filtered ? ('匹配 '+list.length+' / '+ROWS.length+' 个 SKU') : ('共 '+list.length+' 个 SKU'))+'</td>'
+    + tds + '</tr>';
+}
+function kpisHtml(list){
+  var rows = list || ROWS;
   var out = '';
   KPIS.forEach(function(k){
     var val, sub = k.sub || '';
     if(!k.key){
-      val = ROWS.length.toLocaleString('zh-CN');
+      val = rows.length.toLocaleString('zh-CN');
     } else {
       var s = 0;
-      ROWS.forEach(function(r){ s += num(r[k.key]) || 0; });
+      rows.forEach(function(r){ s += num(r[k.key]) || 0; });
       val = (k.type === 'int' ? fmt(s,'int') : ('¥' + fmt(s,'money')));
     }
     if(k.subKind === 'spend'){
@@ -1490,7 +1591,9 @@ function render(){
   });
   $('pcHead').innerHTML = head();
   $('pcBody').innerHTML = rowsHtml(list);
-  $('pcKpis').innerHTML = kpisHtml();
+  if($('pcFoot')) $('pcFoot').innerHTML = footHtml(list, !!kw);
+  var kpiList = kw ? (cat ? ROWS.filter(function(r){ return _matchQ(r.category||'', kw); }) : list) : ROWS;
+  $('pcKpis').innerHTML = kpisHtml(kpiList);
   $('pcKpis').style.display = '';
   if($('pcWarn')){
     var ws = (SPEND && SPEND.warnings) || WARN || [];
@@ -1541,7 +1644,7 @@ function dim(k){
   DIM = (k === 'cat') ? 'cat' : 'sku';
   $('pcDimSku').className = 'tab' + (DIM === 'sku' ? ' active' : '');
   $('pcDimCat').className = 'tab' + (DIM === 'cat' ? ' active' : '');
-  $('pcFilter').placeholder = (DIM === 'cat') ? '筛选品类' : '筛选 SKU / 商品名 / 品类';
+  $('pcFilter').placeholder = (DIM === 'cat') ? '筛选品类…' : '筛选 SKU / 商品名 / 品类…';
   if($('pcTableTitle')) $('pcTableTitle').textContent = (DIM === 'cat') ? '品类汇总' : 'SKU 明细';
   if(ROWS.length) render();
 }
@@ -1820,7 +1923,7 @@ def _paycomm_page(kind: str, request: Request) -> HTMLResponse:
             style="margin-left:auto" title="按当前维度导出（SKU 或 品类）">导出当前视图 Excel</button>
   </div>
   <div class="tblwrap long">
-    <table id="pcTable"><thead id="pcHead"></thead><tbody id="pcBody"></tbody></table>
+    <table id="pcTable"><thead id="pcHead"></thead><tbody id="pcBody"></tbody><tfoot id="pcFoot"></tfoot></table>
   </div>
 </div>
 {unattr_html}
@@ -2098,6 +2201,7 @@ CACHE_CSS = """
   border:1px solid var(--line);color:var(--muted);white-space:nowrap}
 .cgBadge.warn{color:var(--red);border-color:var(--red)}
 .cgBadge.legacy{border-style:dashed}
+.cgTbl tfoot td{font-weight:700;background:var(--soft);border-top:2px solid var(--hair)}
 """
 
 CACHE_JS = r"""
@@ -2130,7 +2234,7 @@ function _matchQ(text, q){
 function match(en){
   if(KIND !== 'all' && en.kind !== KIND) return false;
   if(!Q) return true;
-  return _matchQ([en.kindLabel, en.account, en.accountLabel, en.start, en.end].join(' '), Q);
+  return _matchQ([en.kind, en.kindLabel, en.account, en.accountLabel, en.start, en.end].join(' '), Q);
 }
 function sumKB(list){ var t = 0; list.forEach(function(e){ t += Number(e.sizeKB||0); }); return t; }
 function badges(en){
@@ -2160,13 +2264,24 @@ function rowsHtml(list, withKind){
       + '<td class="n" style="white-space:nowrap">'+buttons(en)+'</td></tr>';
   }).join('');
 }
+function sumRows(list){ var t = 0; list.forEach(function(e){ t += Number(e.rows || 0); }); return t; }
+function sumTotal(list){ var t = 0; list.forEach(function(e){ t += Number(e.total || 0); }); return t; }
 function byTime(list, withKind){
-  return '<div class="card"><div class="tblwrap long"><table><thead><tr>'
+  var sameKind = list.length ? list.every(function(e){ return e.kind === list[0].kind; }) : true;
+  var amt = sameKind ? ('¥' + money(sumTotal(list))) : '—';
+  var amtTip = sameKind ? '' : ' title="不同类型口径不同（净利/佣金/花费/指数），不做混合求和；请切到具体类型查看"';
+  var foot = '<tfoot><tr>'
+    + (withKind ? '<td></td>' : '')
+    + '<td class="l"><b>合计（' + list.length + ' 份）</b></td><td></td>'
+    + '<td class="n"><b>' + sumRows(list).toLocaleString('zh-CN') + '</b></td>'
+    + '<td class="n"' + amtTip + '><b>' + amt + '</b></td>'
+    + '<td></td><td class="n"><b>' + fmtKB(sumKB(list)) + '</b></td><td></td></tr></tfoot>';
+  return '<div class="card"><div class="tblwrap long"><table class="cgTbl"><thead><tr>'
     + (withKind ? '<th class="l noSort">类型</th>' : '')
     + '<th class="l noSort">账号</th><th class="l noSort">区间</th><th class="n noSort">行数</th>'
     + '<th class="n noSort">合计(元)</th><th class="l noSort">抓取时间</th>'
     + '<th class="n noSort">大小</th><th class="n noSort">操作</th>'
-    + '</tr></thead><tbody>' + rowsHtml(list, withKind) + '</tbody></table></div></div>';
+    + '</tr></thead><tbody>' + rowsHtml(list, withKind) + '</tbody>' + foot + '</table></div></div>';
 }
 function byAcct(list){
   var groups = {}, order = [];
@@ -2180,18 +2295,40 @@ function byAcct(list){
   });
   return order.map(function(k){
     var g = groups[k];
+    var foot = '<tfoot><tr><td class="l"><b>小计</b></td>'
+      + '<td class="n"><b>' + sumRows(g.items).toLocaleString('zh-CN') + '</b></td>'
+      + '<td class="n"><b>¥' + money(sumTotal(g.items)) + '</b></td>'
+      + '<td></td><td class="n"><b>' + fmtKB(sumKB(g.items)) + '</b></td><td></td></tr></tfoot>';
     return '<div class="card cgGrp"><h3>' + esc(g.label)
       + '<span>' + esc(LABEL[g.kind] || g.kind) + ' · ' + g.items.length + ' 份 · '
-      + fmtKB(sumKB(g.items)) + '</span></h3>'
-      + '<div class="tblwrap short"><table><thead><tr>'
+      + fmtKB(sumKB(g.items)) + ' · 合计(元) ¥' + money(sumTotal(g.items)) + '</span></h3>'
+      + '<div class="tblwrap short"><table class="cgTbl"><thead><tr>'
       + '<th class="l noSort">区间</th><th class="n noSort">行数</th><th class="n noSort">合计(元)</th>'
       + '<th class="l noSort">抓取时间</th><th class="n noSort">大小</th><th class="n noSort">操作</th>'
-      + '</tr></thead><tbody>' + rowsHtml(g.items, false) + '</tbody></table></div></div>';
+      + '</tr></thead><tbody>' + rowsHtml(g.items, false) + '</tbody>' + foot + '</table></div></div>';
   }).join('');
+}
+function kindBreak(list){
+  var m = {}, order = [];
+  list.forEach(function(e){
+    var k = e.kindLabel || e.kind;
+    if(!m[k]){ m[k] = {label: k, n: 0, total: 0}; order.push(k); }
+    m[k].n++; m[k].total += Number(e.total || 0);
+  });
+  return order.map(function(k){ return m[k]; });
 }
 function render(){
   var list = ALL.filter(match);
   var stat = '共 ' + list.length + ' 份 · ' + fmtKB(sumKB(list));
+  if(list.length){
+    stat += ' · 行数 ' + sumRows(list).toLocaleString('zh-CN');
+    var kb = kindBreak(list);
+    if(kb.length === 1){
+      stat += ' · 合计(元) ¥' + money(kb[0].total);
+    } else if(kb.length > 1){
+      stat += ' · 合计(元)：' + kb.map(function(x){ return x.label + ' ¥' + money(x.total); }).join(' / ');
+    }
+  }
   if(list.length !== ALL.length) stat += '（全部 ' + ALL.length + ' 份）';
   $('cgStat').textContent = stat;
   if(!list.length){
@@ -2987,19 +3124,28 @@ function footHtml(list, filtered){
     + '<td class="l st2">'+(filtered ? ('匹配 '+list.length+' / '+ROWS.length+' 个 SKU') : ('共 '+list.length+' 个 SKU'))+'</td>'
     + tds + '</tr>';
 }
-function kpisHtml(){
+function kpisHtml(list, filtered){
+  var rows = list || ROWS;
   var out = '';
+  var sNet = 0, sArr = 0, sGross = 0;
+  rows.forEach(function(r){
+    sNet += num(r.net) || 0;
+    sArr += num(r.arrival) || 0;
+    sGross += num(r.gross) || 0;
+  });
   KPIS.forEach(function(k){
     var val, sub = k.sub || '';
     if(!k.key){
-      val = ROWS.length.toLocaleString('zh-CN');
+      val = rows.length.toLocaleString('zh-CN');
+      if(filtered) sub = '当前筛选 ' + rows.length + ' 个 SKU';
     } else {
       var s = 0;
-      ROWS.forEach(function(r){ s += num(r[k.key]) || 0; });
+      rows.forEach(function(r){ s += num(r[k.key]) || 0; });
       val = (k.type==='int') ? fmt(s,'int') : ('¥' + fmt(s,'money'));
     }
     if(k.subKind === 'netRate'){
-      sub = TOTALS.netRate ? ('净利率 ' + fmt(TOTALS.netRate,'num') + '%') : '净利 = 毛利 − 广告花费';
+      var nr = filtered ? (sArr ? sNet / sArr * 100 : (sGross ? sNet / sGross * 100 : null)) : TOTALS.netRate;
+      sub = nr !== null && nr !== undefined ? ('净利率 ' + fmt(nr,'num') + '%') : '净利 = 毛利 − 广告花费';
     }
     out += kpi(k.label, val, sub);
   });
@@ -3045,7 +3191,11 @@ function render(){
   $('pfBody').innerHTML = rowsHtml(list);
   var pfFoot = $('pfFoot');
   if(pfFoot) pfFoot.innerHTML = footHtml(list, !!kw);
-  $('pfKpis').innerHTML = kpisHtml();
+  var kpiRows = kw ? (cat
+    ? ROWS.filter(function(r){ return _matchQ(r.category||'', kw); })
+    : ROWS.filter(function(r){ return _matchQ(String(r.skuId||'') + ' ' + String(r.itemName||'') + ' ' + String(r.category||''), kw); }))
+    : ROWS;
+  $('pfKpis').innerHTML = kpisHtml(kpiRows, !!kw);
   $('pfKpis').style.display = '';
   $('pfCount').textContent = cat
     ? ('共 ' + list.length + ' 个品类 / ' + ROWS.length + ' 个 SKU')
@@ -3240,7 +3390,8 @@ function mbTable(groups){
     + (hasBill ? '<button type="button" data-bill="1">返利单</button>' : '');
   var h='<div class="mb-tools"><div class="mb-tabs" id="mbTabs">'+tabs+'</div>'
     + '<input class="mb-search" id="mbSearch" type="search" '
-    + 'placeholder="搜索 SKU / 商品名（；任一命中，空格同时命中）" aria-label="搜索 SKU 或商品名">'
+    + 'placeholder="搜索 SKU / 商品名…（「；」任一命中，「：」同时命中）" '
+    + 'title="多词筛选：「；」任一命中，「：」同时命中" aria-label="搜索 SKU 或商品名">'
     + '<span class="mb-count" id="mbCount">共 '+rows.length+' 个 SKU</span></div>'
     + '<div class="tblwrap long" style="margin-top:10px"><table id="mbTable"><thead><tr>'
     + '<th class="l" data-k="temp">温层<span class="mb-arrow"></span></th>'
@@ -3666,7 +3817,8 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         '<div class="mb-tools">'
         f'<div class="mb-tabs" id="mbTabs">{tabs}</div>'
         '<input class="mb-search" id="mbSearch" type="search" '
-        'placeholder="搜索 SKU / 商品名（；任一命中，空格同时命中）" '
+        'placeholder="搜索 SKU / 商品名…（「；」任一命中，「：」同时命中）" '
+        'title="多词筛选：「；」任一命中，「：」同时命中" '
         'aria-label="搜索 SKU 或商品名">'
         f'<span class="mb-count" id="mbCount">共 {len(rows)} 个 SKU</span>'
         '</div>')
@@ -4210,6 +4362,9 @@ PRICE_CSS = """
 #pwTable th,#pwTable td{padding:8px 6px;font-size:12.5px}
 #pwTable th{white-space:nowrap}
 #pwTable td{white-space:nowrap}
+#pwTable tfoot td{position:sticky;bottom:0;z-index:4;background:var(--soft);font-weight:700;
+  color:var(--ink);border-top:2px solid var(--hair)}
+#pwTable tfoot td.l{text-align:left}
 .qrow{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .tblwrap.long{max-height:74vh}
 /* 页头快捷链接：不让「→」被挤到下一行 */
@@ -4801,6 +4956,54 @@ function _matchQ(text, q){
   return true;
 }
 
+function wAvg(list, key, wkey){
+  var s = 0, w = 0, vsum = 0, n = 0;
+  list.forEach(function(r){
+    var v = num(r[key]); if(v === null) return;
+    vsum += v; n++;
+    var ww = wkey ? num(r[wkey]) : null;
+    if(ww !== null && ww > 0){ s += v * ww; w += ww; }
+  });
+  if(w > 0) return s / w;
+  return n ? vsum / n : null;
+}
+function pwFootHtml(list, filtered){
+  if(!list.length) return '';
+  var qtySum = 0, amtSum = 0, uvSum = 0;
+  var bandMin = null, bandMax = null;
+  list.forEach(function(r){
+    qtySum += num(r.qty) || 0;
+    amtSum += num(r.amt) || 0;
+    uvSum += num(r.uv) || 0;
+    var lo = num(r.priceMin), hi = num(r.priceMax);
+    if(lo !== null && (bandMin === null || lo < bandMin)) bandMin = lo;
+    if(hi !== null && (bandMax === null || hi > bandMax)) bandMax = hi;
+  });
+  var avgLatest = wAvg(list, 'priceLatest', 'qty');
+  var avgSup = wAvg(list, 'supplyGross', 'qty');
+  var avgDod = wAvg(list, 'changeDodPct', 'qty');
+  var avgChg = wAvg(list, 'changePct', 'qty');
+  var avgPrice = qtySum > 0 ? amtSum / qtySum : wAvg(list, 'priceAvg', 'qty');
+  function pctTxt(v){
+    if(v === null) return '—';
+    var c = v > 0.05 ? 'up' : (v < -0.05 ? 'down' : 'flat');
+    return '<span class="delta '+c+'">' + (v > 0 ? '+' : '') + fx(v, 2) + '%</span>';
+  }
+  var lbl = filtered ? '筛选合计' : '合计';
+  return '<tr class="'+(filtered ? 'filtered' : '')+'">'
+    + '<td class="l"><b>'+lbl+'</b>（'+list.length+(filtered ? ' / '+ROWS.length : '')+' 个 SKU）</td>'
+    + '<td>'+money(avgLatest)+'</td>'
+    + '<td>'+money(avgSup)+'</td>'
+    + '<td>'+pctTxt(avgDod)+'</td>'
+    + '<td>'+pctTxt(avgChg)+'</td>'
+    + '<td>'+money(avgPrice)+'</td>'
+    + '<td>'+((bandMin !== null && bandMax !== null) ? (money(bandMin)+'~'+money(bandMax)) : '—')+'</td>'
+    + '<td>'+cnt(qtySum)+'</td>'
+    + '<td>'+money(amtSum)+'</td>'
+    + '<td>'+cnt(uvSum)+'</td>'
+    + '<td></td></tr>';
+}
+
 function render(){
   var kw = ($('pwFilter') ? $('pwFilter').value : '').trim();
   var list = ROWS.filter(function(r){
@@ -4834,8 +5037,12 @@ function render(){
   $('pwBody').innerHTML = list.map(rowHtml).join('')
     || '<tr><td colspan="'+COLS.length+'" class="l pwempty">'
        + (WATCH_ONLY ? '观察池里暂无匹配商品（点商品行左侧 ☆ 可加入观察池）' : '没有匹配的商品') + '</td></tr>';
+  if($('pwFoot')) $('pwFoot').innerHTML = pwFootHtml(list, !!(kw || WATCH_ONLY));
+  var qtyS = 0, amtS = 0;
+  list.forEach(function(r){ qtyS += num(r.qty) || 0; amtS += num(r.amt) || 0; });
   $('pwCount').textContent = '共 ' + ROWS.length + ' 个有成交的 SKU'
-    + (list.length !== ROWS.length ? ('，当前显示 ' + list.length + ' 行') : '');
+    + (list.length !== ROWS.length ? ('，当前显示 ' + list.length + ' 行') : '')
+    + (list.length ? (' · 成交合计 ' + money(amtS) + '（' + cnt(qtyS) + ' 件）') : '');
 }
 
 function kpiBox(label, val, sub){
@@ -5316,7 +5523,16 @@ function renderForecast(){
 
   var cntEl = $('pwSkCount');
   if(cntEl){
+    var dSum = 0, dN = 0, spSum = 0, spN = 0;
+    list.forEach(function(x){
+      var dp = num(x.dropPct);
+      if(dp !== null){ dSum += dp; dN++; }
+      var rp = realP(x), sg = num(x.supplyGross);
+      if(rp !== null && sg !== null){ spSum += (rp - sg); spN++; }
+    });
     cntEl.textContent = '显示 ' + list.length + ' / ' + (SK.rows || []).length + ' 个'
+      + (dN ? (' · 平均较常规 ' + fx(dSum / dN, 1) + '%') : '')
+      + (spN ? (' · 平均价差 ' + money(spSum / spN)) : '')
       + (SK_DAY ? ('（已按 ' + SK_DAY.slice(5) + ' 筛选，再点一次取消）') : '');
   }
   if(!list.length){
@@ -5922,7 +6138,19 @@ function renderPromo(){
     return b.amt - a.amt;
   });
 
-  if(cntEl) cntEl.textContent = '共 ' + list.length + ' 个商品';
+  if(cntEl){
+    var sumAmt = 0, sumQty = 0, diffSum = 0, diffN = 0, invN = 0;
+    list.forEach(function(x){
+      sumAmt += x.amt || 0;
+      sumQty += x.qty || 0;
+      if(x.diff !== null){ diffSum += x.diff; diffN++; }
+      if(x.isInvert) invN++;
+    });
+    cntEl.textContent = '共 ' + list.length + ' 个商品'
+      + ' · 近30天成交 ' + money(sumAmt) + '（' + cnt(sumQty) + ' 件）'
+      + (diffN ? (' · 平均价差 ' + fx(diffSum / diffN, 2) + ' 元') : '')
+      + (invN ? (' · 倒挂 ' + invN + ' 个') : '');
+  }
   if(!list.length){
     box.innerHTML = '<div class="pwempty">当前筛选下暂无符合条件的活动商品（可切到「全部在售品」或点右上角「查价设置」查下一批商品页获取更多券信息）。</div>';
     return;
@@ -7319,8 +7547,8 @@ def price_page(request: Request):
       <button type="button" class="chip" data-pf="coupon" onclick="PW.promoFilter('coupon',this)">有满减券</button>
       <button type="button" class="chip" data-pf="seckill" onclick="PW.promoFilter('seckill',this)">秒杀中</button>
       <button type="button" class="chip" data-pf="all" onclick="PW.promoFilter('all',this)">全部在售品（含无券）</button>
-      <input id="pwPromoSearch" placeholder="筛选 SKU / 商品名 / 券…" oninput="PW.renderPromo()"
-             style="min-width:200px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);margin-left:auto">
+      <input id="pwPromoSearch" placeholder="筛选 SKU / 商品名 / 券…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.renderPromo()"
+             style="min-width:220px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);margin-left:auto">
       <span class="hint" id="pwPromoCount" style="margin:0"></span>
     </div>
     <div id="pwPromoBody" style="margin-top:10px"></div>
@@ -7364,8 +7592,8 @@ def price_page(request: Request):
       <button type="button" class="chip" data-f="d3" onclick="PW.skFilter('d3',this)">近 3 天</button>
       <button type="button" class="chip" data-f="high" onclick="PW.skFilter('high',this)">高置信度</button>
       <button type="button" class="chip" data-f="verified" onclick="PW.skFilter('verified',this)">商品页已验证</button>
-      <input id="pwSkSearch" placeholder="筛选 SKU / 商品名…" oninput="PW.renderForecast()"
-             style="min-width:200px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);margin-left:auto">
+      <input id="pwSkSearch" placeholder="筛选 SKU / 商品名…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.renderForecast()"
+             style="min-width:220px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);margin-left:auto">
       <span class="hint" id="pwSkCount" style="margin:0"></span>
     </div>
     <div id="pwSkBody"></div>
@@ -7391,7 +7619,7 @@ def price_page(request: Request):
               onclick="CMP.togglePanel()">竞品面板</button></h2>
     <div class="toolbar">
       <input id="pwFilter" placeholder="筛选 SKU / 商品名…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.render()"
-             style="min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line)">
+             style="min-width:220px;padding:7px 10px;border-radius:8px;border:1px solid var(--line)">
       <button type="button" class="chip on" id="pwSortDateChip" onclick="PW.sortByDate()"
               title="默认第一优先级按商智价格更新时间降序，第二优先级按成交金额降序">价格更新 ↓ · 成交额 ↓</button>
       <button type="button" class="chip" id="pwWatchFilterChip" onclick="PW.toggleWatchFilter()"
@@ -7399,7 +7627,7 @@ def price_page(request: Request):
       <span class="hint" id="pwCount" style="margin:0"></span>
     </div>
     <div class="tblwrap long">
-      <table id="pwTable"><thead id="pwHead"></thead><tbody id="pwBody"></tbody></table>
+      <table id="pwTable"><thead id="pwHead"></thead><tbody id="pwBody"></tbody><tfoot id="pwFoot"></tfoot></table>
     </div>
   </div>
 
@@ -8086,7 +8314,10 @@ POP_CSS = """
   padding:6px 10px;border-radius:8px;border:1px solid var(--hair);background:var(--surface-card);
   color:var(--ink);font-size:13px}
 .popbar input[type=time]{width:124px}
-.popbar input[type=text]{min-width:210px;flex:1 1 200px;max-width:300px}
+.popbar input[type=text]{min-width:220px;flex:1 1 200px;max-width:300px}
+.pop-prod-head input{min-width:220px;padding:6px 10px;border-radius:8px;border:1px solid var(--hair);
+  background:var(--surface-card);color:var(--ink);font-size:12.5px}
+.popprod tfoot td{font-weight:700;background:var(--soft);border-top:2px solid var(--hair)}
 .popbar .fld{display:inline-flex;align-items:center;gap:5px;margin:0;font-size:12.5px;color:var(--muted)}
 .pop-meta-strip{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
   margin-top:10px;padding-top:10px;border-top:1px dashed var(--hair);font-size:12.5px;color:var(--muted)}
@@ -8215,6 +8446,23 @@ function esc(s){
 function qarg(s){ return esc(JSON.stringify(String(s == null ? '' : s))); }
 function isPicked(sid){ return STATE.skus.indexOf(String(sid == null ? '' : sid)) >= 0; }
 function num(n){ return (n == null || isNaN(n)) ? '—' : Number(n).toLocaleString('zh-CN'); }
+/* 多词筛选：「；」任一命中（或），「：」同时命中（且），全角半角都认 */
+function _matchQ(text, q){
+  if(!q) return true;
+  var t = String(text || '').toLowerCase();
+  var groups = String(q).split(/[：:]/);
+  for(var g = 0; g < groups.length; g++){
+    var part = groups[g].trim();
+    if(!part) continue;
+    var words = part.split(/[；;]/).map(function(x){ return x.trim().toLowerCase(); })
+                  .filter(function(x){ return x; });
+    if(!words.length) continue;
+    var hit = false;
+    for(var w = 0; w < words.length; w++){ if(t.indexOf(words[w]) >= 0){ hit = true; break; } }
+    if(!hit) return false;
+  }
+  return true;
+}
 function money(n){
   if(n == null || isNaN(n)) return '—';
   return '¥' + Number(n).toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2});
@@ -8324,8 +8572,16 @@ function renderStatuses(j){
 }
 
 function renderProducts(j){
-  var list = j.byProduct || [];
-  $('popProdCount').textContent = '共 ' + list.length + ' 种货物'
+  j = j || STATE.lastData || {};
+  var all = j.byProduct || [];
+  var kw = ($('prodSearch') ? $('prodSearch').value : '').trim();
+  var list = kw ? all.filter(function(p){
+    return _matchQ(String(p.skuId || '') + ' ' + String(p.name || '') + ' ' + String(p.shortSpec || ''), kw);
+  }) : all;
+  var sumOrd = 0, sumItems = 0, sumAmt = 0;
+  list.forEach(function(p){ sumOrd += p.orders || 0; sumItems += p.items || 0; sumAmt += p.amount || 0; });
+  $('popProdCount').textContent = (kw ? ('匹配 ' + list.length + ' / ' + all.length + ' 种货物') : ('共 ' + all.length + ' 种货物'))
+    + ' · 合计 ' + num(sumOrd) + ' 单 · ' + num(sumItems) + ' 件 · ' + money(sumAmt)
     + (STATE.statuses.length ? '（' + STATE.statuses.join('+') + '）' : '')
     + (STATE.skus.length ? ' · 已选 ' + STATE.skus.length + ' 种' : '');
   var maxOrders = list.length ? Math.max.apply(null, list.map(function(x){ return x.orders || 0; })) : 1;
@@ -8351,6 +8607,13 @@ function renderProducts(j){
         + '<td class="n mono">' + money(p.amount) + '</td></tr>';
     }).join('');
     $('popProdBody').innerHTML = rows || '<tr><td colspan="6" class="l">没有匹配的货物</td></tr>';
+    if($('popProdFoot')) $('popProdFoot').innerHTML = list.length
+      ? '<tr><td class="l" colspan="2"><b>' + (kw ? '筛选合计' : '合计') + '</b></td>'
+        + '<td class="n"><b>' + num(sumOrd) + '</b></td>'
+        + '<td class="n"><b>' + num(sumItems) + '</b></td>'
+        + '<td class="l"></td>'
+        + '<td class="n"><b>' + money(sumAmt) + '</b></td></tr>'
+      : '';
     return;
   }
 
@@ -8849,6 +9112,7 @@ window.POP = {
   pickStatus: pickStatus, onStatusSelect: onStatusSelect,
   removeStatus: removeStatus, clearStatus: clearStatus, pickSku: pickSku,
   removeSku: removeSku, clearSku: clearSku, clearKw: clearKw,
+  renderProducts: renderProducts,
   toggleProdView: toggleProdView, pickDay: pickDay, copyOid: copyOid,
   exportExcel: exportExcel, openSmsModal: openSmsModal, closeSmsModal: closeSmsModal,
   startSmsExport: startSmsExport, finishSmsExport: finishSmsExport
@@ -8953,6 +9217,7 @@ def pop_orders_page(request: Request):
     <h2 style="margin:0">货物单量分布 <span class="tagline" id="popProdCount">—</span>
       <span class="tagline">点选卡片可筛选下方订单明细 · 按住 Ctrl/⌘ 多选</span></h2>
     <span class="qrow" style="margin:0">
+      <input id="prodSearch" placeholder="搜索商品 / 规格 / SKU…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="POP.renderProducts()" style="min-width:220px">
       <button type="button" class="chip active" id="btnViewCards" onclick="POP.toggleProdView('cards')">卡片视图</button>
       <button type="button" class="chip" id="btnViewTable" onclick="POP.toggleProdView('table')">表格视图</button>
     </span>
@@ -8963,7 +9228,7 @@ def pop_orders_page(request: Request):
       <th class="n noSort">#</th><th class="l noSort">货物 / 规格</th>
       <th class="n noSort">订单数</th><th class="n noSort">件数</th>
       <th class="l noSort">各状态单量</th><th class="n noSort">分摊实付</th>
-    </tr></thead><tbody id="popProdBody"></tbody></table>
+    </tr></thead><tbody id="popProdBody"></tbody><tfoot id="popProdFoot"></tfoot></table>
   </div>
 </div>
 

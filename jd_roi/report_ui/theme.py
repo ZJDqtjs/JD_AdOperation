@@ -327,7 +327,7 @@ input[type=date],input[type=text],select{background:var(--canvas);border:1px sol
   border-radius:var(--r-sm);padding:7px 10px;font-size:13px;color:var(--ink)}
 input[type=date]:focus,input[type=text]:focus,select:focus,textarea:focus{outline:none;
   border-color:var(--primary);box-shadow:0 0 0 3px rgba(204,120,92,.15)}
-.srch{flex:1 1 210px;min-width:190px}
+.srch{flex:1 1 220px;min-width:220px}
 .srchcount{color:var(--muted2);font-size:12px;white-space:nowrap}
 input[type=checkbox]{accent-color:var(--primary)}
 

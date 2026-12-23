@@ -665,16 +665,29 @@ ACT_JS = r"""
     var tb = document.getElementById('signupBody');
     if(!box || !tb) return;
     var q = (box.value || '').trim().toLowerCase();
-    var rs = tb.querySelectorAll('tr[data-act]'), n = 0;
+    var rs = tb.querySelectorAll('tr[data-act]'), n = 0, skuSum = 0;
     for(var i = 0; i < rs.length; i++){
       var tr = rs[i];
       var hay = (tr.getAttribute('data-search') || tr.innerText || '').toLowerCase();
       var ok = matchTokens(hay, q);
       tr.style.display = ok ? '' : 'none';
-      if(ok) n++;
+      if(ok){
+        n++;
+        skuSum += parseFloat(tr.getAttribute('data-skus') || '0') || 0;
+      }
     }
     var c = document.getElementById('signupCount');
-    if(c) c.textContent = n;
+    if(c) c.textContent = q ? (n + ' / ' + rs.length) : String(rs.length);
+    var sumEl = document.getElementById('signupFilterSum');
+    if(sumEl){
+      if(q && n > 0){
+        sumEl.textContent = '筛选合计：' + n + ' 个活动 · 报名商品 ' + skuSum + ' 个';
+        sumEl.style.display = '';
+      } else {
+        sumEl.textContent = '';
+        sumEl.style.display = 'none';
+      }
+    }
     var empty = document.getElementById('signupNoMatch');
     if(empty) empty.style.display = (rs.length > 0 && n === 0) ? '' : 'none';
   };
@@ -687,7 +700,7 @@ ACT_JS = r"""
     var q = box ? (box.value || '').trim().toLowerCase() : '';
     var acc = ab ? (ab.value || '').trim() : '';
     var rs = tb.querySelectorAll('tr[data-sku-row="1"]');
-    var vis = 0, total = rs.length, sOrd = 0, sGmv = 0, sFee = 0;
+    var vis = 0, total = rs.length, sOrd = 0, sGmv = 0, sFee = 0, sClk = 0;
     for(var i = 0; i < rs.length; i++){
       var tr = rs[i];
       var rAcc = tr.getAttribute('data-acc') || '';
@@ -696,6 +709,7 @@ ACT_JS = r"""
       tr.style.display = ok ? '' : 'none';
       if(ok){
         vis++;
+        sClk += parseFloat(tr.getAttribute('data-clicks') || '0') || 0;
         sOrd += parseFloat(tr.getAttribute('data-orders') || '0') || 0;
         sGmv += parseFloat(tr.getAttribute('data-gmv') || '0') || 0;
         sFee += parseFloat(tr.getAttribute('data-fee') || '0') || 0;
@@ -709,11 +723,13 @@ ACT_JS = r"""
     if(sumEl){
       if((q || acc) && vis > 0){
         var roi = sFee > 0 ? (sGmv / sFee).toFixed(2) : '—';
-        sumEl.textContent = '筛选合计：' + Math.round(sOrd).toLocaleString() + ' 单 · GMV '
+        var aov = sOrd > 0 ? (sGmv / sOrd).toFixed(2) : '—';
+        sumEl.textContent = '筛选合计：点击 ' + Math.round(sClk).toLocaleString()
+          + ' · ' + Math.round(sOrd).toLocaleString() + ' 单 · GMV '
           + sGmv.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})
           + ' · 费用 '
           + sFee.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})
-          + ' · ROI ' + roi;
+          + ' · ROI ' + roi + ' · 客单 ¥' + aov;
         sumEl.style.display = '';
       } else {
         sumEl.textContent = '';
@@ -1642,6 +1658,7 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
         sku_trs.append(
             f'<tr data-sku-row="1" data-acc="{_e(e["accountLabel"])}"'
             f' data-search="{_e(e["search"])}"'
+            f' data-clicks="{(e["clicks"] or 0):.0f}"'
             f' data-orders="{e["order_cnt"]:.0f}" data-gmv="{e["order_gmv"]:.2f}"'
             f' data-fee="{(fee or 0):.2f}">'
             f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{e["name_lnk"]}</span>'
@@ -1704,8 +1721,9 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
         f'<span class="meta">{_e(src_note)}{db_link}</span>'
         '<span class="meta" id="skuFilterSum" style="color:var(--primary);display:none"></span></h3>'
         f'<div style="display:flex;gap:8px;align-items:center">{sku_acc_sel}'
-        '<input id="skuEffectQ" class="act-inp" style="width:240px" placeholder="搜商品 / SKU / 团长 / 活动…" '
-        f'value="{_e(kq)}" oninput="actSkuQInput(this.value)"></div>'
+        '<input id="skuEffectQ" class="act-inp" style="min-width:220px" placeholder="搜商品 / SKU / 团长 / 活动…" '
+        f'title="多词筛选：「；」任一命中，「：」同时命中" value="{_e(kq)}" '
+        'oninput="actSkuQInput(this.value)"></div>'
         '</div>'
         '<div class="act-tblwrap"><table><thead><tr>'
         '<th class="l">商品（SKU）</th><th class="l">推广团长 / 活动</th><th class="l">账号</th>'
@@ -1988,6 +2006,7 @@ def _render_signup_rows(act_groups: list, act_sel: str) -> str:
         trs.append(
             f'<tr class="rowlink{" selrow" if aid == act_sel else ""}"'
             f' data-act="{_e(aid)}" data-search="{_e(search_txt)}"'
+            f' data-skus="{sku_cnt}"'
             f' onclick="actOpenActivity(\'{_e(aid)}\',\'{_e(min_s)}\',\'{_e(max_e)}\')">'
             f'<td class="l union">{union_cell}</td>'
             f'<td class="l act"><span class="nm" title="{_e(g["activityName"] or "—")}">'
@@ -2039,9 +2058,10 @@ def _render_signups_tab(acc_keys: list, labels: dict, items: dict, unions: dict,
     table_card = (
         '<div class="act-card">'
         '<div class="act-card-h">'
-        f'<h3>报名活动列表 <span class="cntb" id="signupCount">{len(act_groups)}</span></h3>'
+        f'<h3>报名活动列表 <span class="cntb" id="signupCount">{len(act_groups)}</span>'
+        '<span class="meta" id="signupFilterSum" style="color:var(--primary);display:none"></span></h3>'
         '<div style="display:flex;gap:8px;align-items:center">'
-        '<input id="signupQ" class="act-inp" style="width:240px" placeholder="搜团长 / 活动 / 商品 / SKU…" '
+        '<input id="signupQ" class="act-inp" style="min-width:220px" placeholder="搜团长 / 活动 / 商品 / SKU…" '
         f'title="多词筛选：「；」任一命中，「：」同时命中" value="{_e(sq)}" '
         'oninput="actSignupQInput(this.value)">'
         '<span class="meta">点击任意活动 → 在上方原地展开订单精确明细</span>'
