@@ -1361,12 +1361,14 @@
     if (btn) { btn.disabled = true; btn.textContent = '已启动，后台计算中…'; }
     toast('正在启动利润计算（会跑浏览器抓数）…');
     try {
-      const res = await fetch(API + '/profit/run', {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: 'account=all&accounts=' + encodeURIComponent(S.account === 'all' ? '' : S.account) +
-          '&start=' + r.start + '&end=' + r.end,
-      });
+      // 参数必须放 **query**：/api/profit/run 的 start/end 是普通查询参数，
+      // 放 body 里 FastAPI 收不到，会直接报「日期格式不对（要 YYYY-MM-DD）」。
+      const u = new URL(API + '/profit/run', location.origin);
+      u.searchParams.set('account', S.account === 'all' ? 'all' : S.account);
+      u.searchParams.set('accounts', S.account === 'all' ? '' : S.account);
+      u.searchParams.set('start', r.start);
+      u.searchParams.set('end', r.end);
+      const res = await fetch(u.toString(), { method: 'POST' });
       const j = await res.json();
       if (!j.ok) { toast(j.error || '启动失败'); if (btn) btn.disabled = false; return; }
       pollProfit(j.jobId, r);
