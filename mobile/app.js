@@ -1242,7 +1242,8 @@
 
   function refreshAll() {
     S.data = {};
-    ['home', 'ads', 'profit', 'price', 'activity'].forEach((v) => load(v, true));
+    return Promise.all(
+      ['home', 'ads', 'profit', 'price', 'activity'].map((v) => load(v, true)));
   }
 
   /* ------------------------------------------------------------------ 视图切换 */
@@ -1391,23 +1392,116 @@
       }
     });
 
-    // 下拉刷新
-    let startY = 0, pulling = false;
+    // ── 下拉刷新
+    // 之前只要往下划 78px 就触发，浏览时随手一划就刷新，很难用。
+    // 现在：手指实际位移经阻尼后要达到 100px 才算触发（手指得划约 200px），
+    // 并且全程有指示器反馈（箭头随进度转、过阈值变「松手刷新」、松手转圈）。
+    const PTR = {
+      max: 140,        // 阻尼后的最大位移
+      trigger: 100,    // 触发刷新的位移
+      show: 52,       // 指示器完全滑出需要的位移
+      damp: 0.5,      // 阻尼系数：手指位移 × 0.5
+      y: 0,           // 当前实际位移
+      armed: false,    // 是否已在页面顶部开始下拉
+      loading: false,
+    };
+    const ptrEl = $('#ptr');
+    const ptrText = $('#ptrText');
+
+    function ptrPaint() {
+      const y = PTR.y;
+      ptrEl.style.setProperty('--ptr-y', y + 'px');
+      ptrEl.style.setProperty('--ptr-rot', Math.min(1, y / PTR.trigger) * 180 + 'deg');
+      ptrEl.style.setProperty('--ptr-op', Math.min(1, y / 26).toFixed(3));
+      ptrEl.style.setProperty('--ptr-scale', (0.7 + 0.3 * Math.min(1, y / PTR.trigger)).toFixed(3));
+      // 正文下推量要挂在 body 上：main 是 body 的子元素，变量得从它上面继承
+      document.body.style.setProperty('--ptr-push', y + 'px');
+      const ready = y >= PTR.trigger;
+      ptrEl.classList.toggle('ready', ready && !PTR.loading);
+      ptrText.textContent = PTR.loading ? '正在刷新…'
+        : (ready ? '松手刷新' : '下拉刷新');
+    }
+    function ptrHide() {
+      PTR.y = 0;
+      ptrEl.classList.remove('on', 'ready', 'loading');
+      ptrEl.style.setProperty('--ptr-op', '0');
+      ptrEl.style.setProperty('--ptr-y', '0px');
+      ptrEl.style.setProperty('--ptr-rot', '0deg');
+      document.body.style.setProperty('--ptr-push', '0px');
+      document.body.classList.remove('ptr-pushing', 'ptr-dragging');
+      PTR.loading = false;
+      ptrText.textContent = '下拉刷新';
+    }
+    function ptrStartLoading() {
+      PTR.loading = true;
+      PTR.y = PTR.show;
+      ptrEl.classList.add('loading');
+      ptrEl.classList.remove('ready');
+      ptrEl.style.setProperty('--ptr-y', PTR.show + 'px');
+      ptrEl.style.setProperty('--ptr-op', '1');
+      ptrEl.style.setProperty('--ptr-scale', '1');
+      // 正文停在推下 52px 的位置，别弹回去（正在刷新）
+      document.body.classList.remove('ptr-dragging');
+      document.body.classList.add('ptr-pushing');
+      document.body.style.setProperty('--ptr-push', PTR.show + 'px');
+      ptrText.textContent = '正在刷新…';
+    }
+
     const main = $('#main');
+    let ptrStartY = 0;
     main.addEventListener('touchstart', (e) => {
-      if (window.scrollY <= 0 && !pulling) { startY = e.touches[0].clientY; pulling = true; }
+      if (PTR.loading) return;
+      if (document.body.classList.contains('sheet-open')) return;
+      if (window.scrollY > 0) return;
+      if (!e.touches || !e.touches.length) return;
+      PTR.armed = true;
+      ptrStartY = e.touches[0].clientY;
     }, { passive: true });
+
     main.addEventListener('touchmove', (e) => {
-      if (!pulling) return;
-      if (window.scrollY > 0) { pulling = false; return; }
-      if (e.touches[0].clientY - startY > 78) {
-        pulling = false;
-        $('#refreshBtn').classList.add('spin');
-        refreshAll();
-        setTimeout(() => $('#refreshBtn').classList.remove('spin'), 900);
-        toast('正在刷新…');
+      if (!PTR.armed || PTR.loading) return;
+      if (!e.touches || !e.touches.length) return;
+      const raw = e.touches[0].clientY - ptrStartY;
+      if (raw <= 0) {           // 往回划 → 取消
+        if (PTR.y > 0) {
+          PTR.y = 0;
+          ptrEl.classList.remove('on');
+          ptrPaint();
+        }
+        return;
       }
-    }, { passive: true });
+      if (window.scrollY > 0) { PTR.armed = false; return; }
+      // 阻尼：越往下拉越沉，不会一划到底
+      PTR.y = Math.min(PTR.max, raw * PTR.damp);
+      ptrEl.classList.add('on');
+      document.body.classList.add('ptr-dragging', 'ptr-pushing');
+      ptrPaint();
+      // 已经在下拉了，别让浏览器跟着滚
+      if (e.cancelable) e.preventDefault();
+    }, { passive: false });
+
+    const ptrEnd = (e) => {
+      if (!PTR.armed) return;
+      PTR.armed = false;
+      if (PTR.loading) return;
+      document.body.classList.remove('ptr-dragging');
+      if (PTR.y >= PTR.trigger) {
+        ptrStartLoading();
+        $('#refreshBtn').classList.add('spin');
+        refreshAll().then(() => {
+          $('#refreshBtn').classList.remove('spin');
+          ptrHide();
+        });
+      } else {
+        // 没到阈值：正文弹回去，指示器收起
+        ptrEl.classList.remove('on');
+        document.body.style.setProperty('--ptr-push', '0px');
+        document.body.classList.remove('ptr-pushing');
+        ptrHide();
+      }
+    };
+    main.addEventListener('touchend', ptrEnd, { passive: true });
+    main.addEventListener('touchcancel', ptrEnd, { passive: true });
 
     // 返回键 / ESC 关闭抽屉
     document.addEventListener('keydown', (e) => {
@@ -1530,6 +1624,14 @@
   /* ------------------------------------------------------------------ 启动 */
   async function boot() {
     bind();
+    // 下拉刷新指示器要贴在顶栏下沿，顶栏高度随区间 chips 变化，量一次更新
+    const hdr = $('#top');
+    const syncHdr = () => {
+      document.documentElement.style.setProperty('--hdr-h', (hdr.offsetHeight || 78) + 'px');
+    };
+    syncHdr();
+    if (window.ResizeObserver) new ResizeObserver(syncHdr).observe(hdr);
+    window.addEventListener('resize', syncHdr);
     // 商品图走京东 CDN，公司网络/代理下可能拉不到；失败就藏掉，
     // 留一个占位块，列表不会因为裂图变形
     document.addEventListener('error', (e) => {
