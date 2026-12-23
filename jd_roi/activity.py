@@ -115,14 +115,31 @@ def get_scrape_account_keys() -> list[str]:
     return all_keys
 
 
-def set_scrape_account_keys(keys: list[str]) -> list[str]:
-    """保存启用团长活动抓取的账号 key 列表（至少保留 1 个有效账号）。"""
+def get_auto_realtime() -> bool:
+    """是否启用白天定时自动刷新今日实时；未在 config.json 显式设置时跟随环境变量（默认关闭）。"""
+    cfg = _read(config_path(), None)
+    if isinstance(cfg, dict) and isinstance(cfg.get("autoRealtime"), bool):
+        return cfg["autoRealtime"]
+    return bool(settings.ACTIVITY_RT_ENABLED)
+
+
+def set_scrape_account_keys(keys: list[str], auto_realtime: bool | None = None) -> list[str]:
+    """保存启用团长活动抓取的账号 key 列表与自动实时开关（至少保留 1 个有效账号）。"""
     all_keys = [a["key"] for a in settings.ad_accounts()]
     valid = [k for k in dict.fromkeys(keys or []) if k in all_keys]
     if not valid:
         raise ValueError("至少需要选择 1 个抓取账号")
     with _write_lock:
-        _write(config_path(), {"accounts": valid, "updatedAt": settings.now_iso()})
+        old = _read(config_path(), {}) or {}
+        auto_rt = bool(auto_realtime) if auto_realtime is not None else (
+            old.get("autoRealtime") if isinstance(old.get("autoRealtime"), bool)
+            else bool(settings.ACTIVITY_RT_ENABLED)
+        )
+        _write(config_path(), {
+            "accounts": valid,
+            "autoRealtime": auto_rt,
+            "updatedAt": settings.now_iso(),
+        })
     return valid
 
 

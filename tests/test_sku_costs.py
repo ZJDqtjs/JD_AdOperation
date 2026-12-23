@@ -185,6 +185,61 @@ def main() -> int:
     check("规格不符且无同规格行 → 回落全店口径", c9c["costSource"], "store")
     check("回落时保留原因", "规格不符" in (c9c["costWarn"] or ""), True)
 
+    # [10] ERP 新接口：直接返回单件毛利 unitProfit / 区间毛利 periodProfit / _period / _priceDate
+    print("\n[10] ERP 新接口 unitProfit 优先（压过脏运费/包材的旧公式）")
+    costs_up = {"default": {"shipping": 5.0, "package": 0.0, "labor": 0.0, "returnRate": 0.05},
+                "skus": {
+                    "3001": {"supply": 18.47, "supplyGross": 19.0, "shipping": 90.82,
+                             "package": 0.6, "labor": 0.4, "_goodsCost": 10.0,
+                             "unitProfit": 6.6, "periodProfit": 1026.0, "_period": "range",
+                             "_qty": 300.0, "_priceDate": "2026-12-30",
+                             "_source": "sale", "_name": "样例UP"},
+                    "3002": {"supply": 20.0, "supplyGross": 21.0, "shipping": 1.0,
+                             "_goodsCost": 10.0, "unitProfit": 0.0, "_period": "spec",
+                             "_source": "warehouse", "_name": "样例ZERO"},
+                    "3003": {"supply": 20.0, "supplyGross": 21.0, "shipping": 1.0,
+                             "_goodsCost": 10.0, "unitProfit": 6.6, "unitsPerSale": 2.0,
+                             "_period": "range", "_source": "sale", "_name": "样例UNIT"},
+                }}
+    cu1 = a.sku_cost_of("3001", 25.0, M, costs_up, {})
+    check("单件毛利 = unitProfit 6.6（不被 shipping=90.8 带成负数）", cu1["grossPerOrder"], 6.6)
+    check("unitProfit 透传", cu1["unitProfit"], 6.6)
+    check("profitSource", cu1["profitSource"], "erp-unitProfit")
+    check("periodProfit 透传", cu1["periodProfit"], 1026.0)
+    check("costPeriod 透传", cu1["costPeriod"], "range")
+    check("priceDate 透传", cu1["priceDate"], "2026-12-30")
+    check("保本 = 25/6.6", cu1["breakeven"], round(25 / 6.6, 2))
+    cu0 = a.sku_cost_of("3002", 25.0, M, costs_up, {})
+    check("unitProfit=0 有效（不当作缺失回退旧公式）", cu0["grossPerOrder"], 0.0)
+    check("unitProfit=0 → 保本 0", cu0["breakeven"], 0.0)
+    check("spec 口径透传", cu0["costPeriod"], "spec")
+    cuz = a.sku_cost_of("3003", 50.0, M, costs_up, {})
+    check("unitProfit 随单位换算 ×2", cuz["grossPerOrder"], 13.2)
+
+    print("\n[11] 新接口口径统计（unitProfitCount / _period 分布 / sku_missing）与 settings 辅助")
+    s11 = [mk("1001", 100.0, "erp", 3.5), mk("1002", 50.0, "erp", 4.0)]
+    s11[0]["costParams"].update({"profitSource": "erp-unitProfit", "costPeriod": "range"})
+    s11[1]["costParams"].update({"profitSource": "erp-formula", "costPeriod": "all"})
+    cov11 = a._cost_coverage(
+        s11, {"skus": {"1001": {}, "1002": {}}, "meta": {"sku_missing": ["8888"]}})
+    check("unitProfit 计数", cov11["unitProfitCount"], 1)
+    check("_period range 计数", cov11["periodCounts"]["range"], 1)
+    check("_period all 计数", cov11["periodCounts"]["all"], 1)
+    check("skuMissing 透传", cov11["skuMissing"], ["8888"])
+    from jd_roi import settings as st
+    check("_norm_cost_skus 逗号/空格/中文逗号", st._norm_cost_skus("a, b，c  a"), ["a", "b", "c"])
+    check("costs_missing_skus 读 meta.sku_missing",
+          st.costs_missing_skus({"meta": {"sku_missing": ["9"]}}), ["9"])
+
+    print("\n[12] _verdict 证据带 CPA vs 单均毛利")
+    row_cpa = {"skuId": "1001", "costSource": "erp", "costParams": c8,
+               "breakeven": c8["breakeven"], "growLine": c8["growLine"],
+               "wins": {**{k: {"cost": 0.0, "roi": 0.0, "amt": 0.0} for k in a.WKEYS},
+                        "w2": {"cost": 100.0, "roi": 3.0, "amt": 300.0, "cpa": 12.5}},
+               "est": {**{k: {"netProfit": 0.0} for k in a.WKEYS},
+                       "w2": {"netProfit": -16.0, "grossPerOrder": 9.0}}}
+    check("reason 含 CPA 对比", "CPA ¥12.50 vs 单均毛利 ¥9.00" in a._verdict(row_cpa)["reason"], True)
+
     print("\n" + ("ALL GREEN" if not FAILS else "FAILURES: " + ", ".join(FAILS)))
     return 0 if not FAILS else 1
 

@@ -430,8 +430,13 @@ _WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日
 def _probe_seckill_history(today_iso: str = "") -> tuple[dict[str, list[str]], dict[str, dict]]:
     """扫描本地商品页探寻记录（data/price/probe_*.json）。
 
+    自动把「秒杀预告」与「秒杀进行中」区分开：
+    - 进行中（atPhase=live）：当天记入历史已验证秒杀日；
+    - 预告（atPhase=preview）：当天不记秒杀，若开场日 <= today 则把开场日记入已验证秒杀日。
     返回：(历史被验证过秒杀的 {skuId: [day...]}, 今日探寻详情 {skuId: info})。
     """
+    from . import itemprobe
+
     hist: dict[str, list[str]] = {}
     today_map: dict[str, dict] = {}
     root = settings.DATA_DIR / SNAP_SUBDIR
@@ -446,18 +451,27 @@ def _probe_seckill_history(today_iso: str = "") -> tuple[dict[str, list[str]], d
         rows = d.get("rows")
         if not isinstance(rows, dict):
             continue
-        for sid, info in rows.items():
-            if not isinstance(info, dict):
+        is_today = bool(today_iso and day == today_iso)
+        for sid, raw_info in rows.items():
+            if not isinstance(raw_info, dict):
                 continue
             key = str(sid)
-            if today_iso and day == today_iso:
+            info = itemprobe.normalize_rec(dict(raw_info), live_now=is_today)
+            if is_today:
                 today_map[key] = info
             sk = info.get("seckill") or {}
             badges = info.get("badges") or []
-            if sk.get("on") or any(isinstance(b, dict) and b.get("key") == "seckill" for b in badges):
+            if (sk.get("atPhase") == "live" or sk.get("on")
+                    or any(isinstance(b, dict) and b.get("key") == "seckill" for b in badges)):
                 lst = hist.setdefault(key, [])
                 if day not in lst:
                     lst.append(day)
+            elif sk.get("upcoming") or sk.get("atPhase") == "preview":
+                st_day = itemprobe.seckill_start_day(sk)
+                if st_day and (not today_iso or st_day <= today_iso):
+                    lst = hist.setdefault(key, [])
+                    if st_day not in lst:
+                        lst.append(st_day)
     return hist, today_map
 
 
@@ -470,16 +484,19 @@ def _median(vals: list[float]) -> float:
 
 
 def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7) -> dict:
-    """基于近 60 天逐日前台价与销量，用局部 V 型低谷 + 调价拦截 + 今日实测核验做秒杀周期预测。
+    """基于近 60 天逐日前台价与销量，用局部 V 型低谷 + 调价拦截 + 商品页实测/官方预告校准做秒杀预测。
 
-    相比全局分位数的改进：
+    核心逻辑：
     1. 局部邻域基准（±5 天 75 分位）+ V 型回弹校验：要求单次降价 ≥4% 且 ≥¥0.6，
-       连续低价 ≥3 天视为常态调价直接跳过（不再把永久降价误认成高频秒杀）；
-    2. 结合低谷价一致性（波动率）与销量放大倍数（秒杀日 vs 邻域中位件数）过滤优惠券噪声；
+       连续低价 ≥3 天视为常态调价直接跳过；
+    2. 结合低谷价一致性与销量放大倍数过滤随机波动，剔除连续 2 天以上无商智数据的失效旧链接；
     3. 近期 3 个结算日若整体低于原常规价且走平，自动归入「近期已改常规价（周期中断）」；
-    4. 结合今日实时价与今日商品页探寻结果（probe_<today>.json），诚实区分
-       「实测秒杀中 / 预计今日 / 今日暂常规价 / 今日实测未开」。
+    4. 严格区分京东商品页「秒杀进行中（live）」与「明日/未来秒杀预告（preview）」，
+       预告不再被误标为今日秒杀中，而是校准为官方确认的开场日期；
+    5. 严格按「最近一场秒杀的临近时间（eta 升序 → 进行中/官方预告优先 → 开场/结束时刻）」排序。
     """
+    from . import itemprobe, unionprice
+
     today = ds.today()
     today_iso = today.isoformat()
     start = (today - _timedelta(days=max(lookback - 1, 29))).isoformat()
@@ -488,6 +505,23 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
     rows = data.get("rows") or []
     probe_hist, probe_today = _probe_seckill_history(today_iso)
 
+    # 识别全店最新商智结算/实时日，剔除连续 >2 天无商智数据的转链旧品（观察池除外）
+    anchor_day = max((str(r.get("latestDay") or "") for r in rows if r.get("latestDay")), default="")
+    stale_cutoff = ""
+    if anchor_day:
+        try:
+            stale_cutoff = (_date.fromisoformat(anchor_day) - _timedelta(days=2)).isoformat()
+        except ValueError:
+            stale_cutoff = ""
+    try:
+        wl_set = {str(s) for s in ((unionprice.load_watchlist() or {}).get("skus") or [])}
+    except Exception:  # noqa: BLE001
+        wl_set = set()
+    try:
+        union_today = (unionprice.load_day(today_iso) or {}).get("rows") or {}
+    except Exception:  # noqa: BLE001
+        union_today = {}
+
     tail_n = min(35, len(days))
     chart_days = days[-tail_n:] if tail_n else []
 
@@ -495,12 +529,25 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
     paused_rows: list[dict] = []
 
     for r in rows:
+        sid = str(r.get("skuId") or "")
+        ld = str(r.get("latestDay") or "")
+        if stale_cutoff and ld and ld < stale_cutoff and sid not in wl_set:
+            continue
+
+        pr = probe_today.get(sid) or {}
+        pr_sk = pr.get("seckill") or {}
+        pr_sk_on = bool(pr_sk.get("on")) or any(
+            isinstance(b, dict) and b.get("key") == "seckill" for b in (pr.get("badges") or [])
+        )
+        pr_sk_upcoming = bool(pr_sk.get("upcoming")) and not pr_sk_on
+
         spark = r.get("spark") or []
         spark_qty = r.get("sparkQty") or []
         pts = [(d, float(p), int(q or 0))
                for d, p, q in zip(days, spark, spark_qty) if p is not None and p > 0]
         recent = pts[-45:]
-        if len(recent) < 10:
+        min_days = 6 if (pr_sk_on or pr_sk_upcoming or sid in probe_hist) else 10
+        if len(recent) < min_days:
             continue
 
         # 1) 局部 V 型低谷识别（每个点对比其 ±5 天邻域的 75 分位常规价）
@@ -557,12 +604,27 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             })
             i = run_end + 1
 
-        if len(dips) < 3:
+        dip_dates = [_date.fromisoformat(x["day"]) for x in dips]
+        gaps = [(dip_dates[k] - dip_dates[k - 1]).days for k in range(1, len(dip_dates))]
+
+        # 仅 2 次历史商智低谷时，仅当今日商品页实测秒杀/预告恰好验证同一周期才放行（如中间缺货跳空 1 轮的新品）
+        two_dip_verified = False
+        if len(dips) == 2 and (pr_sk_on or pr_sk_upcoming):
+            g0 = gaps[0]
+            st_day_chk = itemprobe.seckill_start_day(pr_sk) if pr_sk_upcoming else today_iso
+            try:
+                ev_dt_chk = _date.fromisoformat(st_day_chk) if st_day_chk else (today + _timedelta(days=1))
+            except ValueError:
+                ev_dt_chk = today
+            g1 = (ev_dt_chk - dip_dates[-1]).days
+            if 2 <= g0 <= 14 and g1 in (g0, g0 * 2):
+                gaps = [g0, g1]
+                two_dip_verified = True
+
+        if len(dips) < 3 and not two_dip_verified:
             continue
 
         # 2) 搜索主周期 P（2~14 天；2 天周期要求极高一致性以排除日常波动）
-        dip_dates = [_date.fromisoformat(x["day"]) for x in dips]
-        gaps = [(dip_dates[k] - dip_dates[k - 1]).days for k in range(1, len(dip_dates))]
         rec_gaps = gaps[-6:]
 
         best_p, best_score, best_exact, best_near, best_dbl = None, -1.0, 0, 0, 0
@@ -570,7 +632,11 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             exact = sum(1 for g in rec_gaps if g == cand)
             near = sum(1 for g in rec_gaps if abs(g - cand) <= 1)
             dbl = sum(1 for g in rec_gaps if g == cand * 2)
-            if exact < 2:
+            short_verified = (
+                (two_dip_verified or ((pr_sk_on or pr_sk_upcoming) and len(rec_gaps) == 2))
+                and exact >= 1 and (exact + dbl) >= 2
+            )
+            if exact < 2 and not short_verified:
                 continue
             if cand == 2 and (exact < 3 or exact / len(rec_gaps) < 0.7):
                 continue
@@ -595,9 +661,8 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
         dip_spread = (max(x["price"] for x in rec_dips) - min(x["price"] for x in rec_dips)) / max(avg_dip, 1.0)
         med_q_ratio = round(_median([x["qRatio"] for x in rec_dips]), 2)
 
-        sid = str(r.get("skuId") or "")
-        p_dates = probe_hist.get(sid) or []
-        verified = bool(p_dates)
+        p_dates = list(probe_hist.get(sid) or [])
+        verified = bool(p_dates) or pr_sk_on or pr_sk_upcoming
 
         # 低谷价格离散过大（>8%）或无验证且无放量且波动大 → 优惠券随机波动，剔除
         if dip_spread > 0.08:
@@ -621,49 +686,68 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
                 })
                 continue
 
-        # 5) 推算预测日期并结合今日实时价 + 商品页探寻核验
+        # 5) 推算最近一场秒杀日期，并用今日商品页「进行中 / 秒杀预告」权威校准
         on_today = (last_dip == today)
         next_after_today = last_dip + _timedelta(days=best_p)
         while next_after_today <= today:
             next_after_today += _timedelta(days=best_p)
 
         if on_today:
-            target_dt = today
-            eta = 0
+            model_dt = today
             status = "active"
         else:
             cand_dt = last_dip + _timedelta(days=best_p)
             while cand_dt < today:
                 cand_dt += _timedelta(days=best_p)
-            target_dt = cand_dt
-            eta = (target_dt - today).days
-            status = "today" if eta == 0 else ("tomorrow" if eta == 1 else "upcoming")
+            model_dt = cand_dt
+            m_eta = (model_dt - today).days
+            status = "today" if m_eta == 0 else ("tomorrow" if m_eta == 1 else "upcoming")
 
         today_pt = recent[-1] if recent[-1][0] == today_iso else None
         today_price = round(today_pt[1], 2) if today_pt else None
         today_qty = today_pt[2] if today_pt else 0
 
-        pr = probe_today.get(sid) or {}
         pr_price = pr.get("price")
-        pr_sk = pr.get("seckill") or {}
-        pr_sk_on = bool(pr_sk.get("on")) or any(
-            isinstance(b, dict) and b.get("key") == "seckill" for b in (pr.get("badges") or [])
-        )
         pr_at = pr.get("at") or ""
+        preview_start_str = ""
+        missed_today = False
 
         if pr_sk_on:
+            # 权威：京东商品页正在进行秒杀
             status = "active"
-            eta = 0
-            target_dt = today
+            session_dt = today
             verified = True
-        elif status == "today":
-            if pr_price is not None and float(pr_price) >= cycle_base * 0.975:
-                status = "missed"   # 商品页实测为常规价且无秒杀
-            elif today_price is not None and today_qty >= 3 and today_price >= cycle_base * 0.975:
-                status = "pending"  # 今日实时已有成交且为常规价（可能晚场开或本轮轮空）
+            if today_iso not in p_dates:
+                p_dates.append(today_iso)
+        elif pr_sk_upcoming:
+            # 权威：京东商品页已挂官方「秒杀预告」（尚未开始，切勿误标为今日秒杀中！）
+            st_day_iso = itemprobe.seckill_start_day(pr_sk)
+            preview_start_str = itemprobe.seckill_start_str(pr_sk)
+            try:
+                p_dt = _date.fromisoformat(st_day_iso) if st_day_iso else (today + _timedelta(days=1))
+            except ValueError:
+                p_dt = today + _timedelta(days=1)
+            if p_dt < today:
+                p_dt = today
+            session_dt = p_dt
+            status = "preview_today" if session_dt == today else "preview"
+            verified = True
+        else:
+            session_dt = model_dt
+            if status in ("today", "active") and not on_today:
+                if pr_price is not None and float(pr_price) >= cycle_base * 0.975:
+                    # 今日实测商品页为常规价且无秒杀/无预告 → 本轮轮空，最近可期待场次顺延到下一轮
+                    status = "missed"
+                    missed_today = True
+                    session_dt = next_after_today
+                elif today_price is not None and today_qty >= 3 and today_price >= cycle_base * 0.975:
+                    status = "pending"
+
+        eta = (session_dt - today).days
+        next_cycle_dt = session_dt + _timedelta(days=best_p)
 
         future_dates: list[str] = []
-        cur_dt = target_dt if status != "missed" else next_after_today
+        cur_dt = session_dt
         limit_dt = today + _timedelta(days=13)
         while cur_dt <= limit_dt:
             future_dates.append(cur_dt.isoformat())
@@ -675,8 +759,32 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             and (verified or med_q_ratio >= 1.35 or dip_spread <= 0.025)
         )
         conf = "高" if is_high else "中"
-        drop_yuan = round(cycle_base - avg_dip, 2)
-        drop_pct = round((avg_dip - cycle_base) / cycle_base * 100.0, 1)
+
+        # 汇总真实到手价（合并联盟券后价 + 商品页实测价 + 秒杀标价）：有券绝不隐藏真正到手价！
+        un = union_today.get(sid) or {}
+        un_p_raw = _f(un.get("finalPrice"))
+        un_price = round(un_p_raw, 2) if un_p_raw > 0 else None
+        pr_p_val = round(float(pr_price), 2) if (pr_price is not None and float(pr_price) > 0) else None
+        sk_final_raw = _f(pr_sk.get("finalPrice")) if pr_sk_on else 0.0
+        sk_final = round(sk_final_raw, 2) if sk_final_raw > 0 else None
+
+        cur_cands = [p for p in (un_price, pr_p_val, sk_final) if p is not None and p > 0]
+        cur_real_price = min(cur_cands) if cur_cands else None
+        cur_coupon = str(un.get("couponLabel") or pr.get("couponLabel") or "")
+
+        off_p = _f(pr_sk.get("price")) if (pr_sk_on or pr_sk_upcoming) else 0.0
+        official_price = round(off_p, 2) if off_p > 0 else None
+
+        if status == "active":
+            act_cands = [p for p in (cur_real_price, official_price) if p is not None and p > 0]
+            real_sk_price = min(act_cands) if act_cands else avg_dip
+        elif status in ("preview", "preview_today"):
+            real_sk_price = official_price if official_price is not None else avg_dip
+        else:
+            real_sk_price = avg_dip
+
+        drop_yuan = round(cycle_base - real_sk_price, 2)
+        drop_pct = round((real_sk_price - cycle_base) / cycle_base * 100.0, 1) if cycle_base > 0 else 0.0
 
         out_rows.append({
             "skuId": sid,
@@ -685,12 +793,18 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             "amt": r.get("amt") or 0,
             "qty": r.get("qty") or 0,
             "latestPrice": r.get("priceLatest"),
-            "latestDay": r.get("latestDay"),
+            "latestDay": ld,
             "todayPrice": today_price,
             "todayQty": today_qty,
-            "probePrice": round(float(pr_price), 2) if pr_price is not None else None,
-            "probeSeckill": pr_sk if pr_sk_on else None,
-            "probeAt": pr_at,
+            "probePrice": cur_real_price if cur_real_price is not None else pr_p_val,
+            "curRealPrice": cur_real_price,
+            "probeSeckill": pr_sk if (pr_sk_on or pr_sk_upcoming) else None,
+            "probeCoupon": cur_coupon,
+            "probeAt": pr_at or (un.get("at") or ""),
+            "officialPrice": official_price,
+            "realSeckillPrice": real_sk_price,
+            "previewStartStr": preview_start_str,
+            "missedToday": missed_today,
             "period": best_p,
             "confidence": conf,
             "exactHits": best_exact,
@@ -699,8 +813,8 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             "dipSpreadPct": round(dip_spread * 100.0, 1),
             "status": status,
             "eta": eta,
-            "targetDate": target_dt.isoformat(),
-            "nextDate": next_after_today.isoformat(),
+            "targetDate": session_dt.isoformat(),
+            "nextDate": next_cycle_dt.isoformat(),
             "futureDates": future_dates,
             "normalPrice": cycle_base,
             "estSeckillPrice": avg_dip,
@@ -714,15 +828,37 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             "sparkQty": spark_qty[-tail_n:] if tail_n else [],
         })
 
-    _status_order = {"active": 0, "today": 1, "pending": 2, "tomorrow": 3, "upcoming": 4, "missed": 5}
+    # 严格按临近时间排序：最近场次距今天数 eta 升序 → 已确认进行中/官方预告优先 → 结束/开场时刻升序 → 置信度 → 成交额
+    _status_order = {
+        "active": 0,
+        "preview_today": 1,
+        "preview": 1,
+        "today": 2,
+        "tomorrow": 2,
+        "pending": 3,
+        "upcoming": 3,
+        "missed": 4,
+    }
+
+    def _event_ts(row: dict) -> float:
+        sk = row.get("probeSeckill") or {}
+        if row["status"] == "active":
+            et = _f(sk.get("endTime"))
+            return et if et > 0 else 9e15
+        if row["status"] in ("preview", "preview_today"):
+            st = _f(sk.get("startTime"))
+            return st if st > 0 else 9e15
+        return 9e15
+
     out_rows.sort(key=lambda x: (
         x["eta"],
         _status_order.get(x["status"], 9),
+        _event_ts(x),
         0 if x["confidence"] == "高" else 1,
         -(x["amt"] or 0),
     ))
 
-    # 未来 7 天预测日历（剔除今日实测未开的 SKU）
+    # 未来 7 天预测日历
     calendar = []
     for offset in range(max(horizon, 7)):
         d_dt = today + _timedelta(days=offset)
@@ -730,6 +866,10 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
         lbl = "今天" if offset == 0 else ("明天" if offset == 1 else ("后天" if offset == 2 else _WEEKDAYS[d_dt.weekday()]))
         hit_cnt = sum(1 for x in out_rows if d_iso in x["futureDates"])
         active_cnt = sum(1 for x in out_rows if x["status"] == "active" and offset == 0)
+        preview_cnt = sum(
+            1 for x in out_rows
+            if x["status"] in ("preview", "preview_today") and x["targetDate"] == d_iso
+        )
         high_cnt = sum(1 for x in out_rows if d_iso in x["futureDates"] and x["confidence"] == "高")
         calendar.append({
             "day": d_iso,
@@ -738,6 +878,7 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             "weekday": _WEEKDAYS[d_dt.weekday()],
             "count": hit_cnt,
             "activeCount": active_cnt,
+            "previewCount": preview_cnt,
             "highCount": high_cnt,
         })
 
@@ -753,8 +894,10 @@ def seckill_forecast(account: str = "all", lookback: int = 60, horizon: int = 7)
             "total": len(out_rows),
             "high": sum(1 for x in out_rows if x["confidence"] == "高"),
             "active": sum(1 for x in out_rows if x["status"] == "active"),
-            "today": sum(1 for x in out_rows if x["eta"] == 0 and x["status"] != "missed"),
+            "today": sum(1 for x in out_rows if x["eta"] == 0),
             "tomorrow": sum(1 for x in out_rows if x["eta"] == 1),
+            "tomorrowPreview": sum(1 for x in out_rows if x["eta"] == 1 and x["status"] == "preview"),
+            "preview": sum(1 for x in out_rows if x["status"] in ("preview", "preview_today")),
             "verified": sum(1 for x in out_rows if x["probeVerified"]),
             "paused": len(paused_rows),
         },

@@ -98,6 +98,7 @@ Web 页面（FastAPI） + 自包含 HTML 报表 + Excel 回填
 | `JD_HEADLESS` | `1` | 容器内必须无头 |
 | `JD_SW_MAX_ROWS` | `2000` | 搜索词按花费降序截断行数，避免限流 |
 | `JD_COSTS_URL` / `JD_COSTS_TOKEN` | 空 | 供货方 ERP 成本接口；**Token 只写 `.env`** |
+| `JD_COSTS_TTL_RANGE` / `JD_COSTS_TTL_FULL` / `JD_COSTS_REFRESH_TIMEOUT` | `600` / `3600` / `90` | 区间/全量成本缓存秒数（对齐上游快照）、refresh=1 超时 |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 空 | OpenAI 兼容端点，用于 AI 解读；Key 只写 `.env` |
 | `JD_AI_ENABLED` / `JD_AI_RANGE_DAYS` | `1` / `7` | 夜间自动生成最近 N 天 AI 解读 |
 | `JD_INDUSTRY` / `JD_INDUSTRY_AUTO_FETCH` | `1` / `1` | 行业大盘页签与缺缓存自动补抓 |

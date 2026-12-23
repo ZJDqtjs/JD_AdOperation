@@ -155,7 +155,14 @@ def _badges(hay: str) -> list:
 
 
 def _seckill_from_biz(texts: list) -> dict:
-    """从 pc_detailpage_wareBusiness 响应里取秒杀标记与价格。"""
+    """从 pc_detailpage_wareBusiness 响应里取秒杀标记与价格。
+
+    关键：京东的 ``miaoshaInfo.miaosha`` 在「秒杀预告」阶段同样为 true，必须区分：
+      * 预告（title=秒杀预告 / msTrailer=距离开始还剩 / state=1 / startTime 在未来）
+        → ``on=False, upcoming=True, phase='preview'``，此时 miaoshaRemainTime 是**距开始**秒数；
+      * 进行中（title=京东秒杀 / msTrailer=距离结束 / state=2 / curOr=true）
+        → ``on=True, phase='live'``，此时 miaoshaRemainTime 是**距结束**秒数。
+    """
     info: dict = {"on": False}
     for raw in texts or []:
         try:
@@ -164,10 +171,24 @@ def _seckill_from_biz(texts: list) -> dict:
             continue
         ms = data.get("miaoshaInfo") or {}
         if ms.get("miaosha"):
-            info.update({"on": True, "price": _f(ms.get("promoPrice")),
-                         "originPrice": _f(ms.get("originPrice")),
-                         "endTime": ms.get("endTime"),
-                         "remainSeconds": ms.get("miaoshaRemainTime")})
+            now_ms = time.time() * 1000.0
+            trailer = str(ms.get("msTrailer") or "")
+            title = str(ms.get("title") or "")
+            start_ms = _f(ms.get("startTime"))
+            preview = ("开始" in trailer) or ("预告" in title) \
+                or bool(start_ms and start_ms > now_ms + 1000)
+            info.update({
+                "on": not preview,
+                "upcoming": preview,
+                "phase": "preview" if preview else "live",
+                "price": _f(ms.get("promoPrice")),
+                "originPrice": _f(ms.get("originPrice")),
+                "startTime": ms.get("startTime"),
+                "endTime": ms.get("endTime"),
+                "remainSeconds": ms.get("miaoshaRemainTime"),
+                "title": title,
+                "state": ms.get("state"),
+            })
         gather = data.get("warePriceGatherVO") or {}
         for p in gather.get("priceItemList") or []:
             pt = p.get("priceType")
@@ -177,9 +198,123 @@ def _seckill_from_biz(texts: list) -> dict:
                 info["seckillPrice"] = _f(p.get("price"))
             elif pt == "jdPrice":
                 info["jdPrice"] = _f(p.get("price"))
-        if info.get("on"):
+        if info.get("on") or info.get("upcoming"):
             break
     return info
+
+
+def _at_ts(at_iso: str):
+    """把探寻记录里的本地时间字符串转成 epoch 秒。"""
+    try:
+        dt0 = datetime.fromisoformat(str(at_iso or ""))
+    except (TypeError, ValueError):
+        return None
+    if dt0.tzinfo is None:
+        try:
+            dt0 = dt0.replace(tzinfo=settings.now().tzinfo)
+        except Exception:  # noqa: BLE001
+            pass
+    return dt0.timestamp()
+
+
+def normalize_seckill(sk, at_iso: str = "", live_now: bool = False) -> dict:
+    """统一秒杀阶段：live（进行中）/ preview（预告，未开始）/ ended（已结束）。
+
+    兼容历史落盘记录（旧版把「秒杀预告」也记成 on=True）：
+    用「探寻时刻 + 倒计时秒数」与 endTime 对比推断——
+      探寻时刻 + remain ≈ endTime  → 倒计时的是「距结束」→ 进行中；
+      否则 → 倒计时的是「距开始」→ 预告，开始时间 = 探寻时刻 + remain（按整分取整）。
+    当 ``live_now=True``（读取当日实时状态）时，进一步按当前时刻动态推算剩余秒数与开场/结束切换。
+    """
+    sk = dict(sk or {})
+    ph = sk.get("phase")
+    if ph not in ("live", "preview", "ended"):
+        if not sk.get("on") and not sk.get("upcoming"):
+            return sk
+        end_ms, remain = _f(sk.get("endTime")), _f(sk.get("remainSeconds"))
+        at_ts = _at_ts(at_iso)
+        if end_ms and remain is not None and at_ts is not None:
+            if abs(at_ts + remain - end_ms / 1000.0) <= 3600:
+                ph = "live"
+            else:
+                ph = "preview"
+                if not sk.get("startTime"):
+                    # 整分对齐，避免 02:22 + remain 落到 23:59:59 差 1 秒跨日误差
+                    sk["startTime"] = int(round((at_ts + remain) / 60.0) * 60 * 1000)
+        else:
+            ph = "live" if sk.get("on") else "preview"
+    sk.setdefault("atPhase", ph)
+
+    if live_now and ph in ("live", "preview"):
+        now_ms = time.time() * 1000.0
+        start_ms = _f(sk.get("startTime"))
+        end_ms = _f(sk.get("endTime"))
+        if end_ms and now_ms >= end_ms:
+            ph = "ended"
+            sk["remainSeconds"] = 0
+        elif start_ms and now_ms < start_ms:
+            ph = "preview"
+            sk["remainSeconds"] = max(0, int((start_ms - now_ms) / 1000.0))
+        elif ph == "live" or (start_ms and start_ms <= now_ms):
+            ph = "live"
+            if end_ms:
+                sk["remainSeconds"] = max(0, int((end_ms - now_ms) / 1000.0))
+            else:
+                at_ts = _at_ts(at_iso)
+                rem0 = _f(sk.get("remainSeconds"))
+                if at_ts is not None and rem0 is not None:
+                    sk["remainSeconds"] = max(0, int(at_ts + rem0 - now_ms / 1000.0))
+
+    sk["phase"] = ph
+    sk["on"] = (ph == "live")
+    sk["upcoming"] = (ph == "preview")
+    return sk
+
+
+def seckill_start_day(sk: dict | None) -> str:
+    """从秒杀 startTime（毫秒时间戳）提取本地开场日期 YYYY-MM-DD。"""
+    if not isinstance(sk, dict):
+        return ""
+    st = _f(sk.get("startTime"))
+    if not st or st <= 0:
+        return ""
+    try:
+        tz = settings.now().tzinfo
+        dt = datetime.fromtimestamp((st / 1000.0) + 30.0, tz=tz)
+        return dt.date().isoformat()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def seckill_start_str(sk: dict | None) -> str:
+    """从秒杀 startTime 提取本地开场时间 MM-DD HH:MM（整分对齐）。"""
+    if not isinstance(sk, dict):
+        return ""
+    st = _f(sk.get("startTime"))
+    if not st or st <= 0:
+        return ""
+    try:
+        tz = settings.now().tzinfo
+        ts_round = round((st / 1000.0) / 60.0) * 60.0
+        dt = datetime.fromtimestamp(ts_round, tz=tz)
+        return dt.strftime("%m-%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def normalize_rec(rec: dict, live_now: bool = False) -> dict:
+    """修正一条探寻记录里被误判的秒杀（预告/已结束不再算秒杀中，也不再带秒杀角标）。"""
+    if not isinstance(rec, dict):
+        return rec
+    sk = normalize_seckill(rec.get("seckill"), rec.get("at") or "", live_now=live_now)
+    if sk:
+        rec["seckill"] = sk
+    if not sk.get("on") and (sk.get("upcoming") or sk.get("phase") == "ended"):
+        rec["badges"] = [b for b in (rec.get("badges") or [])
+                         if not (isinstance(b, dict) and b.get("key") == "seckill")]
+        if sk.get("upcoming") and rec.get("reason") in ("秒杀", "", None):
+            rec["reason"] = "秒杀预告"
+    return rec
 
 
 def _probe_one(page, sku: str) -> dict:
@@ -233,12 +368,17 @@ def _probe_one(page, sku: str) -> dict:
 
     # 秒杀：以接口的 miaoshaInfo 为准；接口没回来时用「距离结束」倒计时兜底
     ms = _seckill_from_biz(biz)
-    if not ms.get("on") and any("距离结束" in x or "距结束" in x for x in rec["labels"]):
-        ms = {"on": True}
+    if (not ms.get("on") and not ms.get("upcoming")
+            and any("距离结束" in x or "距结束" in x for x in rec["labels"])):
+        ms = {"on": True, "phase": "live"}
     rec["seckill"] = ms
     if ms.get("on"):
         rec["badges"] = [{"key": "seckill", "label": "秒杀", "text": "京东秒杀"}]
         rec["reason"] = "秒杀"
+    elif ms.get("upcoming"):
+        # 秒杀预告（还没开始）：不打秒杀角标，只记录开始时间供预测校准
+        rec["badges"] = []
+        rec["reason"] = "秒杀预告"
     else:
         rec["badges"] = _badges(hay)
         rec["reason"] = "、".join(b["label"] for b in rec["badges"])
@@ -300,6 +440,9 @@ def load_day(day: str | None = None) -> dict:
         return {"day": day, "rows": {}}
     data.setdefault("day", day)
     data.setdefault("rows", {})
+    live_now = (day == ds.norm_day(ds.today()))
+    for _rec in (data.get("rows") or {}).values():
+        normalize_rec(_rec, live_now=live_now)
     return data
 
 
@@ -326,20 +469,29 @@ def _fresh(rec) -> bool:
 
 
 def attach(rows: list, day: str | None = None,
-           only_day_field: str | None = None) -> dict:
+           only_day_field: str | None = None,
+           active_cutoff: str | None = None,
+           keep_skus: set | list | None = None) -> dict:
     """把当天的探寻结果补进价格行（商品页价 / 活动标识 / 原因）。
 
-    only_day_field: 主价格表里只给「最新价就是探寻日」的行补，避免把今天的
-    商品页价贴到几天前的价格上。
+    only_day_field: 严格要求某日期字段等于探寻日；
+    active_cutoff: 允许近期活跃 SKU（如 latestDay >= anchor_day - 1d，或观察池内）挂载今日实测，
+                   同时拦截连续 2 天以上无商智数据的转链旧品。
     """
     day = ds.norm_day(day or ds.today())
     data = load_day(day)
     by = data.get("rows") or {}
+    keep_set = {str(s) for s in (keep_skus or [])}
     n = 0
     for r in rows or []:
+        sid = str(r.get("skuId") or "")
         if only_day_field and str(r.get(only_day_field) or "") != day:
             continue
-        rec = by.get(str(r.get("skuId") or ""))
+        if active_cutoff and sid not in keep_set:
+            ld = str(r.get("latestDay") or "")
+            if ld and ld < active_cutoff:
+                continue
+        rec = by.get(sid)
         if not rec:
             continue
         r["probeAt"] = rec.get("at") or ""

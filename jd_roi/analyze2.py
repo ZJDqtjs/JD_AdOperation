@@ -317,7 +317,19 @@ def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict |
         price = _f(row.get("price")) or _f(m.get("refPrice")) or 1.0
     supply = _f(row.get("supply"))
     goods = _f(row.get("_goodsCost"), _f(row.get("goodsCost"), _f(d.get("goodsCost"))))
-    if supply <= 0 or goods <= 0:                   # 没接入该 SKU（或被规格校验拒掉）→ 全店口径
+    # 上游新接口直接给「单件毛利」unitProfit（元/件，已含收入+客户代收−货款/包材/人工/快递），
+    # 比旧公式「supply − 货款 − 运费 − 包材 − 人工」可靠：运费的区间/历史均值波动极大
+    # （实测牛奶芋头 shipping=90.8，旧公式算出单件亏 78.9，而 ERP 单件毛利是 +6.60）。
+    up_raw = row.get("unitProfit")
+    unit_profit = None
+    if isinstance(up_raw, (int, float)) and not isinstance(up_raw, bool):
+        unit_profit = float(up_raw)
+    elif isinstance(up_raw, str) and up_raw.strip():
+        try:
+            unit_profit = float(up_raw)
+        except ValueError:
+            unit_profit = None
+    if unit_profit is None and (supply <= 0 or goods <= 0):   # 没接入该 SKU（或被规格校验拒掉）→ 全店口径
         out = sku_margin(_f(unit_price) or _f(m.get("refPrice")), m)
         out["priceBasis"] = "store"
         out["unitFactor"] = 1.0
@@ -325,6 +337,11 @@ def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict |
         out["costWarn"] = cost_warn
         out["costMatch"] = ""
         out["erpName"] = (row or {}).get("_name") or ""
+        out["unitProfit"] = None
+        out["profitSource"] = ""
+        out["periodProfit"] = None
+        out["costPeriod"] = ""
+        out["priceDate"] = ""
         return out
     k = _f(row.get("unitsPerSale"))
     kf = "erp"
@@ -338,7 +355,13 @@ def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict |
     labor = _f(row.get("labor"), _f(d.get("labor"))) * k
     supply, goods = supply * k, goods * k
     ret_rate = _f(row.get("returnRate"), _f(d.get("returnRate"), _f(m.get("returnRate"))))
-    contrib = supply - goods - shipping - package - labor
+    if unit_profit is not None:
+        # ERP 直接给的单件毛利，优先用它（入仓品的 package 已并入 fixed，不要重复加）
+        contrib = unit_profit * k
+        profit_src = "erp-unitProfit"
+    else:
+        contrib = supply - goods - shipping - package - labor
+        profit_src = "erp-formula"
     # 两个口径别混：price 是**前台件单价**（消费者实付），supply 是**到手结算价**。
     # 京准通 ROI 的分子是前台成交额（实测：广告客单价 ÷ 商智客单价 ≈ 1.0），
     # 所以保本线只能除以 price；除以 supply 会把线算低约 25%，把亏的判成赚。
@@ -359,6 +382,11 @@ def sku_cost_of(sid: str, unit_price: float, m: dict, costs: dict, units: dict |
         "platformRate": _f(row.get("platformRate"), _f(d.get("platformRate"))),
         "returnCost": round(ret_rate * (shipping + package), 2),      # 单独一行，不进毛利率
         "grossPerOrder": round(contrib, 2),
+        "unitProfit": round(contrib, 2),               # 单件毛利（元/件），优先取 ERP unitProfit
+        "periodProfit": row.get("periodProfit"),       # ERP 区间毛利合计（元）
+        "profitSource": profit_src,                    # erp-unitProfit / erp-formula
+        "costPeriod": row.get("_period") or "",        # range=区间有成交 / all=全量兜底 / spec=仅资料价
+        "priceDate": row.get("_priceDate") or "",      # 结算价/成本取价的最近有效日期
         "margin": margin,
         "breakeven": be,
         "frontPrice": round(price, 2),                 # = aov，前台件单价（消费者实付）
@@ -868,7 +896,7 @@ def sku_rows(accts, model, costs=None):
             spu_id = sid.split(":", 1)[1]
             name = f"{campaign or '全站智能'} · SPU {spu_id}（未取到在投SKU，按SPU记账）"
         aovRef = 0.0
-        for wk in WKEYS:
+        for wk in ("w2", "w1", "w0"):
             if per[wk]["szAmt"] and per[wk]["szOrders"]:
                 aovRef = per[wk]["szAmt"] / per[wk]["szOrders"]
                 break
@@ -877,9 +905,11 @@ def sku_rows(accts, model, costs=None):
                 if per[wk]["amt"] and per[wk]["ord"]:
                     aovRef = per[wk]["amt"] / per[wk]["ord"]
                     break
-        # 商智件数（qty）才是 ERP 成本项的分母；一件 multi-pack 的 2~3 倍很常见
+        # 商智件数（qty）才是 ERP 成本项的分母；一件 multi-pack 的 2~3 倍很常见。
+        # 取「所选区间」(w2) 的件单价——用 w1（上一期）会让保本线停在旧价上
+        # （实测黑紫土豆5斤 w2 件单价 28.35 vs w1 29.70，保本 4.04 vs 4.23）
         unit_price = 0.0
-        for e in (szMap["w1"].get(sid), szMap["w2"].get(sid), szMap["w0"].get(sid)):
+        for e in (szMap["w2"].get(sid), szMap["w1"].get(sid), szMap["w0"].get(sid)):
             if e and _f(e.get("qty")) > 0:
                 unit_price = round(_f(e["amt"]) / _f(e["qty"]), 2)
                 break
@@ -914,11 +944,24 @@ def sku_rows(accts, model, costs=None):
             m = per[wk]
             # 商智口径不可比时，至少用广告成交额兜底，避免把净利算成纯负数
             gmv = max(_f(m["szAmt"]), _f(m["amt"]))
+            # 单均毛利 = 单件毛利 × 件/单；件/单取商智件数÷商智订单数（缺件数时按 1 件/单）
+            qty = _f(m.get("szQty"))
+            if qty <= 0 and m.get("ord"):
+                qty = _f(m["ord"])
+            ipo = (qty / _f(m["ord"])) if _f(m["ord"]) > 0 else 1.0
+            ipo = ipo if ipo > 0 else 1.0
+            gpo = _f(cost.get("grossPerOrder")) * ipo
             est[wk] = {
                 "grossProfit": round(gmv * cost["margin"], 2),
                 "adCost": round(m["cost"], 2),
                 "gmv": round(gmv, 2),
                 "netProfit": round(gmv * cost["margin"] - m["cost"], 2),
+                # 平均订单成本（CPA）对比单均毛利：CPA > 单均毛利 = 每成交一单净亏
+                "itemsPerOrder": round(ipo, 2),
+                "grossPerOrder": round(gpo, 2),
+                "breakevenCpa": round(gpo, 2),
+                "cpa": m["cpa"],
+                "netPerOrder": round(gpo - _f(m["cpa"]), 2) if m["ord"] else 0.0,
             }
         byAcct = {}
         for ak, v in (aggAd["w1"].get(sid, {}).get("byAcct") or {}).items():
@@ -947,6 +990,11 @@ def sku_rows(accts, model, costs=None):
             "skuId": sid, "name": name, "img": szInfo.get("img"), "url": szInfo.get("url"),
             "aov": round(aovRef, 2), "margin": cost["margin"], "breakeven": cost["breakeven"],
             "grossPerOrder": cost["grossPerOrder"],
+            "unitProfit": cost.get("grossPerOrder"),          # 单件毛利（元/件，优先 ERP unitProfit）
+            "periodProfit": cost.get("periodProfit"),         # ERP 区间毛利合计
+            "costPeriod": cost.get("costPeriod") or "",       # range / all / spec
+            "priceDate": cost.get("priceDate") or "",
+            "profitSource": cost.get("profitSource") or "",
             "unitPrice": unit_price or round(aovRef, 2), "growLine": cost.get("growLine") or 0.0,
             "costSource": cost.get("costSource") or "store", "costParams": cost,
             "wins": per, "est": est, "byAccount": byAcct, "byAcctWins": byAcctWins,
@@ -1046,6 +1094,14 @@ def _cost_coverage(skus: list, costs: dict) -> dict:
         "unitWarn": warn, "missing": missing[:40],
         "missingCost": round(sum(x["cost"] for x in missing), 2),
         "skusInErp": len((costs or {}).get("skus") or {}),
+        # 新接口口径：多少 SKU 用的是 ERP 直接给的 unitProfit；_period 分布（range=区间有成交，
+        # all=区间无成交按全量兜底，spec=入仓品仅资料价）；以及请求了但上游找不到的 SKU
+        "unitProfitCount": sum(1 for s in erp
+                               if (s.get("costParams") or {}).get("profitSource") == "erp-unitProfit"),
+        "periodCounts": {p: sum(1 for s in erp
+                                if (s.get("costParams") or {}).get("costPeriod") == p)
+                         for p in ("range", "all", "spec")},
+        "skuMissing": settings.costs_missing_skus(costs),
     }
 
 
@@ -1056,33 +1112,43 @@ def _verdict(r):
     be = _f(r.get("breakeven"))
     if (r.get("costSource") == "erp") and be <= 0:
         cp = r.get("costParams") or {}
+        w_cur = w2 if w2["cost"] > 0 else w1
+        est_cur = (r.get("est") or {}).get("w2" if w2["cost"] > 0 else "w1") or {}
+        cpa_s, gpo_s = _f(w_cur.get("cpa")), _f(est_cur.get("grossPerOrder"))
+        cpa_seg = (f"；CPA ¥{cpa_s:.2f} vs 单均毛利 ¥{gpo_s:.2f}" if cpa_s > 0 and gpo_s > 0 else "")
         return {"tier": "严重亏损", "score": 4,
                 "reason": (f"ERP 到手结算价 ¥{_f(cp.get('supply'))} 低于单件成本"
                            f"（货款 {_f(cp.get('productCost'))}+运费 {_f(cp.get('shipping'))}"
                            f"+包材 {_f(cp.get('package'))}+人工 {_f(cp.get('labor'))}），"
-                           f"卖一件亏一件，ROI {r['wins']['w2']['roi'] if r['wins']['w2']['cost'] > 0 else r['wins']['w1']['roi']} 无意义")}
+                           f"卖一件亏一件，ROI {w_cur['roi']} 无意义{cpa_seg}")}
     be = be or BREAKEVEN_FLAT
     grow = _f(r.get("growLine")) or round(be * GROW_FACTOR, 2)
     latest = w2 if w2["cost"] > 0 else w1
     roi = latest["roi"]
     adCost = latest["cost"]
-    net = r["est"]["w2" if w2["cost"] > 0 else "w1"]["netProfit"]
+    est_latest = r["est"]["w2" if w2["cost"] > 0 else "w1"]
+    net = est_latest["netProfit"]
+    # 平均订单成本（CPA）对比单均毛利：CPA > 单均毛利 ⇔ 每成交一单净亏
+    cpa_txt = ""
+    _cpa, _gpo = _f(latest.get("cpa")), _f(est_latest.get("grossPerOrder"))
+    if _cpa > 0 and _gpo > 0:
+        cpa_txt = f"；CPA ¥{_cpa:.2f} vs 单均毛利 ¥{_gpo:.2f}"
     if adCost <= 0:
         return {"tier": "未投放", "score": 9, "reason": "本周无广告花费"}
     if roi >= grow:
         if net <= 0:
             return {"tier": "优化", "score": 1,
-                    "reason": f"ROI {roi} 已达放量线 {grow}，但按本 SKU 真实毛利扣广告费后仍为负，先压 CPC 再放量"}
+                    "reason": f"ROI {roi} 已达放量线 {grow}，但按本 SKU 真实毛利扣广告费后仍为负，先压 CPC 再放量{cpa_txt}"}
         return {"tier": "放大", "score": 0,
-                "reason": f"ROI {roi} 高于本 SKU 放量线 {grow}（保本 {be}），且扣广告费后为正"}
+                "reason": f"ROI {roi} 高于本 SKU 放量线 {grow}（保本 {be}），且扣广告费后为正{cpa_txt}"}
     if roi >= be:
         return {"tier": "优化", "score": 1,
-                "reason": f"ROI {roi} 在本 SKU 保本 {be} 之上、未到放量线 {grow}，仍有抠词/提效空间"}
+                "reason": f"ROI {roi} 在本 SKU 保本 {be} 之上、未到放量线 {grow}，仍有抠词/提效空间{cpa_txt}"}
     if net > 0:
         return {"tier": "止损", "score": 2,
-                "reason": f"ROI {roi} < 本 SKU 保本 {be}，广告在亏，但自然成交兜住了整体利润"}
+                "reason": f"ROI {roi} < 本 SKU 保本 {be}，广告在亏，但自然成交兜住了整体利润{cpa_txt}"}
     return {"tier": "严重亏损", "score": 3,
-            "reason": f"ROI {roi} < 本 SKU 保本 {be}，且扣掉广告费后整体估算为负"}
+            "reason": f"ROI {roi} < 本 SKU 保本 {be}，且扣掉广告费后整体估算为负{cpa_txt}"}
 
 
 # ---------------- 全站营销（独立口径） ----------------
@@ -1186,13 +1252,43 @@ def swa_rows(accts):
 
 
 # ---------------- 计划级 ----------------
-def plan_rows(accts, model, skus=None):
+def _latest_plan_names(accts, end=None) -> dict:
+    """{(账号, campaignId): 最新计划名}：从 end 往前找最近一天有数据的计划行。
+
+    窗口按天聚合时会把同一计划多天的行合成一条、名字取窗口第一天——
+    计划中途改过名（如 娃娃菜→娃娃菜+西兰苔→四合一+西兰苔）就会显示旧名，
+    所以这里用最后一天的行覆盖成最新名字。
+    """
+    from . import dailystore as dstore
+    out: dict = {}
+    if not end:
+        return out
+    day = str(end)
+    for _ in range(7):
+        hit = False
+        for a in accts:
+            payload = dstore.load_day(a["key"], day, "jzt_campaign")
+            for r in ((payload or {}).get("rows") or []):
+                cid = str(r.get("campaignId") or "")
+                if cid and r.get("campaignName"):
+                    out[(a["key"], cid)] = r.get("campaignName")
+                    hit = True
+        if hit:
+            break
+        day = (_dt.date.fromisoformat(day) - _dt.timedelta(days=1)).isoformat()
+    return out
+
+
+def plan_rows(accts, model, skus=None, end=None):
     """计划级分层。计划可能同时投多个 SKU，所以保本线用「该计划内各 SKU 按成交额加权的毛利率」，
     而不是全店一条线；SKU 里查不到的部分才落回全店毛利率。返回 (out, beOfPlan)。"""
     marginOf = {s["skuId"]: _f(s.get("margin")) for s in (skus or [])}
     srcOf = {s["skuId"]: (s.get("costSource") or "store") for s in (skus or [])}
+    upOf = {s["skuId"]: _f(s.get("unitProfit")) for s in (skus or [])}
+    priceOf = {s["skuId"]: _f(s.get("unitPrice")) for s in (skus or [])}
     spumap = spu_sku_maps(accts)
     planmap = plan_sku_maps(accts)
+    latestNames = _latest_plan_names(accts, end)
     skuAmt = defaultdict(dict)        # (account, campaignId) -> {skuId: 成交额}
     planBe = {}
     out = []
@@ -1226,7 +1322,12 @@ def plan_rows(accts, model, skus=None):
                 cid = str(r.get("campaignId"))
                 e = ids.setdefault(cid, {"campaignId": cid, "name": r.get("campaignName"),
                                          "type": _i(r.get("campaignType")), "wins": {}})
-                e["name"] = e["name"] or r.get("campaignName")
+                # 计划改过名（如 娃娃菜→娃娃菜+西兰苔→四合一+西兰苔）时取**最新**的名字：
+                # 窗口按 w0→w2 遍历，后面的覆盖前面的
+                if r.get("campaignName"):
+                    e["name"] = r.get("campaignName")
+                if r.get("campaignType") is not None:
+                    e["type"] = _i(r.get("campaignType"))
                 e["wins"][wk] = _metrics(r.get("impressions"), r.get("clicks"), r.get("cost"),
                                          r.get("totalOrderCnt"), r.get("totalOrderSum"),
                                          r.get("totalCartCnt"))
@@ -1234,6 +1335,8 @@ def plan_rows(accts, model, skus=None):
                 cid = str(r.get("campaignId"))
                 e = ids.setdefault(cid, {"campaignId": cid, "name": r.get("campaignName"),
                                          "type": None, "wins": {}})
+                if r.get("campaignName"):
+                    e["name"] = r.get("campaignName")
                 e["jstWins"] = e.get("jstWins") or {}
                 e["jstWins"][wk] = _metrics(r.get("impressions"), r.get("clicks"), r.get("cost"),
                                             r.get("totalOrderCnt"), r.get("totalOrderSum"),
@@ -1242,11 +1345,15 @@ def plan_rows(accts, model, skus=None):
                 cid = str(r.get("campaignId"))
                 e = ids.setdefault(cid, {"campaignId": cid, "name": r.get("campaignName"),
                                          "type": None, "wins": {}})
+                if r.get("campaignName"):
+                    e["name"] = r.get("campaignName")
                 # 快车关键词计划兜底认类型（targetingType=2=关键词），
                 # 免得概览(jzt) 缺 campaignType 时被归进「其他」
                 if e.get("type") is None and _i(r.get("targetingType")) == 2:
                     e["type"] = 2
         for cid, e in ids.items():
+            if latestNames.get((k, cid)):
+                e["name"] = latestNames[(k, cid)]
             for wk in WKEYS:
                 e["wins"].setdefault(wk, _empty())
                 if e.get("jstWins"):
@@ -1262,6 +1369,20 @@ def plan_rows(accts, model, skus=None):
             planBe[(k, cid)] = be
             grow = round(be * GROW_FACTOR, 2) if be else 0.0
             roi = latest["roi"]
+            # 计划级「单件毛利 / 平均订单成本 CPA」：单件毛利按计划内 SKU 成交额加权；
+            # 单均毛利 = 单件毛利 × 件/单（件/单 = 客单价 ÷ 加权件单价）；
+            # CPA > 单均毛利 ⇔ 每成交一单净亏（与 ROI < 保本同义，但更直观）。
+            unit_profit = (sum(a * _f(upOf.get(s)) for s, a in pairs.items()) / amt_tot
+                           if amt_tot > 0 else 0.0)
+            unit_profit = round(unit_profit, 2)
+            uprice = (sum(a * _f(priceOf.get(s)) for s, a in pairs.items()) / amt_tot
+                      if amt_tot > 0 else 0.0)
+            aov_cur = _f(latest.get("aov"))
+            ipo = (aov_cur / uprice) if (uprice > 0 and aov_cur > 0) else 1.0
+            ipo = ipo if ipo > 0 else 1.0
+            gpo = round(unit_profit * ipo, 2)
+            cpa = _f(latest.get("cpa"))
+            net_order = round(gpo - cpa, 2) if latest.get("ord") else 0.0
             if latest["cost"] <= 0:
                 tier = "未投放"
             elif be <= 0:
@@ -1274,6 +1395,10 @@ def plan_rows(accts, model, skus=None):
                 tier = "止损"
             e.update({"account": k, "accountLabel": label, "typeLabel": TYPE_LABEL.get(e["type"], "其他"),
                       "tier": tier, "breakeven": be, "growLine": grow, "planMargin": pmargin,
+                      # 单件毛利（元/件）· 平均订单成本 CPA（元/单）· 单均净利（单均毛利 − CPA）
+                      "unitProfit": unit_profit, "itemsPerOrder": round(ipo, 2),
+                      "profitPerOrder": gpo, "breakevenCpa": gpo,
+                      "cpa": cpa, "netPerOrder": net_order, "orders": int(latest.get("ord") or 0),
                       "costMapped": bool(pairs) and any(srcOf.get(s) == "erp" for s in pairs),
                       "deltaRoi": round(e["wins"]["w1"]["roi"] - e["wins"]["w0"]["roi"], 2),
                       "deltaCost": round(e["wins"]["w1"]["cost"] - e["wins"]["w0"]["cost"], 2)})
@@ -1408,6 +1533,8 @@ def _op_kind(content, detail):
         return "delete"
     if "创建计划" in c:
         return "create"
+    if "黑名单" in c or "黑名单" in d:
+        return "blacklist"
     if "暂停" in d or "状态修改" in c:
         return "status"
     if "否定词" in c or "否定" in d:
@@ -1478,6 +1605,15 @@ def adjustments(accts, ops, plans, windows=None, span_from=None, span_to=None):
     planIdx = {}
     for p in plans:
         planIdx[(p["account"], p["campaignId"])] = p
+    # 全站智能（153）的操作日志里 actionObjectId 是 **SPU id**，不是 campaignId；
+    # 用「计划→SPU」映射把它对回计划，否则调目标投产比/拉黑 SKU 会挂不到计划上
+    planBySpu = {}
+    for a in accts:
+        blob = _load("spu_plan_skus", a["key"]) or {}
+        for cid, v in (blob.get("map") or {}).items():
+            spu = str((v or {}).get("spu") or "")
+            if spu:
+                planBySpu.setdefault((a["key"], spu), str(cid))
 
     out = []
     for op in ops:
@@ -1494,9 +1630,13 @@ def adjustments(accts, ops, plans, windows=None, span_from=None, span_to=None):
         acct = next((a for a in accts if a["key"] == op["account"]), None)
         if not acct:
             continue
-        # 通过 campaignId 匹配；否则用名称匹配
+        # 通过 campaignId 匹配；153 计划先按 SPU 映射对回；否则用名称匹配
         cid, pname = op["targetId"], op["target"]
         p = planIdx.get((op["account"], cid))
+        if not p:
+            alt = planBySpu.get((op["account"], cid))
+            if alt:
+                p = planIdx.get((op["account"], alt))
         if not p:
             p = next((x for x in plans if x["account"] == op["account"] and
                       (x["name"] == pname or (pname and pname in (x["name"] or ""))
@@ -1508,9 +1648,9 @@ def adjustments(accts, ops, plans, windows=None, span_from=None, span_to=None):
             s_hi = (dd + _dt.timedelta(days=8)).isoformat()
         else:
             s_lo = s_hi = ""
-        series = _daily_series(op["account"], cid, s_lo, s_hi) if day else {}
-        if not series and p is not None and day:
-            series = _daily_series(op["account"], p["campaignId"], s_lo, s_hi)
+        series = {}
+        if day:
+            series = _daily_series(op["account"], (p or {}).get("campaignId") or cid, s_lo, s_hi)
         win = None
         if series and day:
             d0 = _dt.date.fromisoformat(day)
@@ -1579,6 +1719,12 @@ def _judge(op, before, after, plan):
                                 f"ROI {before['roi']} → {after['roi']}")
             return "存疑", f"重启后 ROI {before['roi']} → {after['roi']}，尚未达到保本 {be}"
         return "待观察", f"状态变更后 ROI {before['roi']} → {after['roi']}"
+    if kind == "blacklist":
+        if after["roi"] >= be:
+            return "正确", f"拉黑 SKU 后 ROI {before['roi']} → {after['roi']}，已达保本 {be}"
+        if dr > 0:
+            return "有效但不彻底", f"拉黑 SKU 后 ROI 提升 {dr:+.2f}（{before['roi']} → {after['roi']}），仍低于保本 {be}"
+        return "待观察", f"拉黑 SKU 后 ROI {before['roi']} → {after['roi']}（保本 {be}）"
     if kind == "negative":
         if before["roi"] < be and after["roi"] >= be:
             return "正确", f"否定后 ROI {before['roi']} → {after['roi']}，由亏转平"
@@ -1964,6 +2110,15 @@ def build_advice(accts, totals, skus, plans, ops, words, adj):
     _ev = {"正确", "有问题", "效果不明显", "存疑", "有效但不彻底", "已止损"}
     evaluable = [o for o in adj if o["verdict"] in _ev]
     unevaluable = len(adj) - len(evaluable)
+    # 平均订单成本（CPA）视角：CPA > 单均毛利 = 每成交一单净亏，比 ROI 更直观
+    over_cpa = [p for p in plans
+                if _f((p.get("wins") or {}).get("w2", {}).get("cost")) > 0
+                and _f(p.get("cpa")) > 0 and _f(p.get("profitPerOrder")) > 0
+                and _f(p.get("netPerOrder")) < 0]
+    over_cost = sum(_f((p.get("wins") or {}).get("w2", {}).get("cost")) for p in over_cpa)
+    over_names = "、".join((p.get("name") or str(p.get("campaignId") or ""))[:16]
+                          for p in sorted(over_cpa,
+                                          key=lambda x: -_f((x.get("wins") or {}).get("w2", {}).get("cost")))[:4])
     summary = [
         (f"{_acct_label(accts)}合计：花费 ¥{c0['cost']:,.0f} → ¥{c1['cost']:,.0f} → ¥{c2['cost']:,.0f}；"
          f"成交 ¥{c0['amt']:,.0f} → ¥{c1['amt']:,.0f} → ¥{c2['amt']:,.0f}；"
@@ -1977,6 +2132,9 @@ def build_advice(accts, totals, skus, plans, ops, words, adj):
          f"{len([o for o in adj if o['verdict'] == '效果不明显'])} 条效果不明显、"
          f"{len([o for o in adj if o['verdict'] == '存疑'])} 条存疑；"
          f"另有 {unevaluable} 条因新建/删除/无花费无法对比"),
+        (f"按平均订单成本看：{len(over_cpa)} 个计划 CPA 已高于单均毛利"
+         f"（每成交一单净亏），合计花费 ¥{over_cost:,.0f}：{over_names}"
+         + (" 等" if len(over_cpa) > 4 else "") if over_cpa else ""),
         (f"所选区间仍有 {len(stop)} 个 SKU 的广告 ROI 低于「各自」的保本线"
          f"（真实成本覆盖 {erpShare:.0f}% 的花费），合计花费 ¥{stopCost:,.0f}"
          f"（占 {stopCost / last['cost'] * 100:.0f}%），这部分是主要失血点" if last["cost"] else ""),
@@ -2030,7 +2188,7 @@ def build(start=None, end=None, windows=None, accounts=None):
         costs = settings.load_costs()
     totals = {a["key"]: account_totals(a) for a in active}
     skus, no_ad = sku_rows(active, model, costs)
-    plans, planBe = plan_rows(active, model, skus)
+    plans, planBe = plan_rows(active, model, skus, end=win2[2])
     beByName = {(p["account"], p["name"]): _f(p.get("breakeven")) for p in plans}
     ops = op_rows(active, wins[0][1], win2[2])
     words = word_rows(active, model, beByName)
@@ -2055,6 +2213,7 @@ def build(start=None, end=None, windows=None, accounts=None):
             "breakevenBlend": beBlend, "marginBlend": marginBlend,
             "growFactor": GROW_FACTOR,
             "costSource": dict(settings.COSTS_SOURCE or {}),
+            "costUnranged": bool(costs.get("_unranged")),
             "costCoverage": _cost_coverage(skus, costs),
             "kwSpend": kwSpend,
             "costUpdatedAt": costs.get("updatedAt") or "",

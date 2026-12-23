@@ -65,7 +65,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
 
 from . import (activity, activity_ui, aijobs, ai_page, analyze2, analyze_ai, cashflow, compete, config,
                dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, midmonth,
-               paycomm, pop_orders, pricewatch, profile_lock, profit, report2, scrape_day, settings,
+               paycomm, plan_review, pop_orders, pricewatch, profile_lock, profit, report2, scrape_day, settings,
                unionprice, vs)
 
 settings.ensure_dirs()
@@ -994,7 +994,9 @@ def ai_console(request: Request):
     title = f"AI 运营分析台 {start} ~ {end}"
     cached = analyze_ai.load_latest()
     ai = cached if analyze_ai.matches(cached, start, end, keys) else None
-    return HTMLResponse(ai_page.render(ai, data, ui=ui, title=title))
+    review = plan_review.build(data)
+    tips = analyze_ai.tips_for_range(analyze_ai.load_tips(), start, end)
+    return HTMLResponse(ai_page.render(ai, data, ui=ui, title=title, review=review, tips=tips))
 
 
 # ================================================================ 花费一览
@@ -1114,6 +1116,113 @@ td.hot{font-weight:700;color:var(--ink)}
 .grid.g6{grid-template-columns:repeat(6,minmax(0,1fr))}
 @media(max-width:1100px){.grid.g5,.grid.g6{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:760px){.grid.g5,.grid.g6{grid-template-columns:repeat(2,minmax(0,1fr))}}
+"""
+
+# ---------------------------------------------------------------- 毛保诊断表
+# 独立页 /maobao 与利润页弹窗共用：筛选条 + 可排序表头
+MAOBAO_CSS = """
+.mb-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0 8px}
+.mb-tabs{display:inline-flex;gap:4px;padding:4px;background:var(--soft);border:1px solid var(--hair);
+  border-radius:9999px}
+.mb-tabs button{background:none;border:1px solid transparent;padding:5px 14px;border-radius:9999px;
+  cursor:pointer;font-size:12.5px;color:var(--muted);font-family:inherit}
+.mb-tabs button:hover{color:var(--ink)}
+.mb-tabs button.active{background:var(--canvas);color:var(--ink);font-weight:600;border-color:var(--hair)}
+.mb-search{flex:1;min-width:220px;max-width:440px;padding:7px 11px;border-radius:8px;
+  border:1px solid var(--hair);font-size:12.5px;background:var(--canvas);color:var(--ink)}
+.mb-search:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(204,120,92,.15)}
+.mb-count{font-size:12px;color:var(--muted)}
+#mbTable th[data-k]{cursor:pointer;user-select:none;white-space:nowrap}
+#mbTable th[data-k]:hover{color:var(--ink)}
+#mbTable th .mb-arrow{display:inline-block;margin-left:4px;font-size:10px;color:var(--muted2)}
+#mbTable th.asc .mb-arrow::after{content:"▲";color:var(--primary)}
+#mbTable th.desc .mb-arrow::after{content:"▼";color:var(--primary)}
+"""
+
+MAOBAO_JS = r"""
+window.MBWIRE = function(root){
+  root = root || document;
+  var table = root.querySelector('#mbTable');
+  if(!table) return;
+  var tbody = table.tBodies[0];
+  if(!tbody) return;
+  var all = Array.prototype.slice.call(tbody.rows).filter(function(r){
+    return r.hasAttribute('data-kind');
+  });
+  if(!all.length) return;
+  var state = {tab:'all', q:'', key:'', dir:-1};
+  var tabs = root.querySelectorAll('.mb-tabs button');
+  var search = root.querySelector('#mbSearch');
+  var count = root.querySelector('#mbCount');
+  var ths = table.querySelectorAll('th[data-k]');
+  function hay(r){
+    return ((r.getAttribute('data-sku')||'') + ' ' + (r.getAttribute('data-name')||'')).toLowerCase();
+  }
+  function match(r){
+    if(state.tab === 'bill'){
+      if(r.getAttribute('data-bill') !== '1') return false;
+    } else if(state.tab !== 'all'){
+      if(r.getAttribute('data-kind') !== state.tab) return false;
+    }
+    var q = state.q.trim().toLowerCase();
+    if(!q) return true;
+    var groups = q.split(/[；;|]+/).map(function(g){ return g.trim(); }).filter(Boolean);
+    if(!groups.length) return true;
+    var h = hay(r);
+    return groups.some(function(g){
+      return g.split(/\s+/).every(function(t){ return h.indexOf(t) >= 0; });
+    });
+  }
+  function apply(){
+    var n = 0;
+    all.forEach(function(r){
+      var ok = match(r);
+      r.style.display = ok ? '' : 'none';
+      if(ok) n++;
+    });
+    if(count) count.textContent = '显示 ' + n + ' / ' + all.length + ' 个 SKU';
+  }
+  function val(r, k){
+    var td = r.querySelector('td[data-k="'+k+'"]');
+    return td ? (td.getAttribute('data-v') || '') : '';
+  }
+  function sort(key){
+    if(state.key === key){ state.dir = -state.dir; }
+    else { state.key = key; state.dir = (key==='temp'||key==='skuId'||key==='itemName') ? 1 : -1; }
+    var dir = state.dir;
+    all.sort(function(a,b){
+      var va = val(a,key), vb = val(b,key);
+      if(va === '' && vb !== '') return 1;
+      if(vb === '' && va !== '') return -1;
+      if(va === '' && vb === '') return 0;
+      var na = Number(va), nb = Number(vb);
+      var c = (!isNaN(na) && !isNaN(nb)) ? (na - nb)
+        : String(va).localeCompare(String(vb), 'zh-CN');
+      return c * dir;
+    });
+    all.forEach(function(r){ tbody.appendChild(r); });
+    ths.forEach(function(th){
+      th.classList.remove('asc','desc');
+      if(th.getAttribute('data-k') === key) th.classList.add(dir > 0 ? 'asc' : 'desc');
+    });
+    apply();
+  }
+  tabs.forEach(function(b){
+    b.addEventListener('click', function(){
+      state.tab = b.getAttribute('data-bill') === '1' ? 'bill'
+        : (b.getAttribute('data-kind') || 'all');
+      tabs.forEach(function(x){ x.classList.toggle('active', x === b); });
+      apply();
+    });
+  });
+  if(search){
+    search.addEventListener('input', function(){ state.q = search.value || ''; apply(); });
+  }
+  ths.forEach(function(th){
+    th.addEventListener('click', function(){ sort(th.getAttribute('data-k')); });
+  });
+  apply();
+};
 """
 
 # ---------------------------------------------------------------- 快捷区间
@@ -2239,6 +2348,21 @@ table.cftable tfoot td{font-weight:600;background:var(--soft);border-top:1px sol
 .cfscroll thead th{position:sticky;top:0;z-index:2}
 .cfwarn{color:var(--amberink);background:var(--amberbg);border-radius:8px;padding:8px 12px;
   font-size:12.5px;margin:10px 0}
+table.cftable tr.cfgrp td{background:#f7f4ee;font-weight:600;border-top:1px solid var(--hair)}
+table.cftable tr.cfgrp:hover td{background:#f2eee6}
+table.cftable tr.cfsub td{color:var(--body);font-size:12px}
+table.cftable tr.cfsub td:first-child{padding-left:24px}
+.cftree{color:var(--muted2);margin-right:4px;font-weight:400}
+.cftag{display:inline-block;font-size:10.5px;font-weight:500;line-height:1.2;
+  padding:1px 6px;border-radius:999px;margin-left:6px;vertical-align:1px;white-space:nowrap}
+.cftag.g{background:#e5effa;color:#1f4e79}
+.cftag.s{background:#f1ece4;color:#6e6559}
+.cftag.m{background:#eaf4ee;color:#2e7d4b}
+.cfsubtxt{display:block;font-size:11px;font-weight:400;color:var(--muted2);line-height:1.35;margin-top:1px}
+.cfbad{color:var(--redink);font-weight:700}
+.cfgap{display:inline-block;font-size:11px;font-weight:500;color:var(--amberink);
+  background:var(--amberbg);border-radius:6px;padding:1px 6px;margin-left:4px;white-space:nowrap}
+.cfgap-inline{color:var(--amberink);font-weight:600}
 """
 
 CASHFLOW_JS = r"""
@@ -2352,8 +2476,12 @@ def cashflow_page(request: Request):
         accs = snap["accounts"]
         begin, end = snap["begin"], snap["end"]
         totals = snap["totals"]
-        day_avg = round(sum(a["day_avg"] for a in accs), 2)
-        cover = round(totals["cash"] / day_avg, 1) if day_avg else None
+        groups = snap.get("groups") or []
+        day_avg = totals.get("day_avg") or 0.0
+        cover = totals.get("cover_days")
+        rec_gap = totals.get("reconcile_gap") or 0.0
+        gap_kpi = (f' · <span class="cfgap-inline" title="末笔结余 − (期初 + 充值 − 消费)，非 0 通常表示缺未结算日缓存">'
+                   f'对账差额 {rec_gap:+,.2f}</span>' if rec_gap else "")
         meta = (f"<span>{begin} ~ {end}</span><span class='dot'></span>"
                 f"<span>抓取于 {snap['fetched_at'][:16].replace('T', ' ')}</span>"
                 f"<span class='dot'></span><span>来源：京准通 → 账户中心 → 财务记录</span>"
@@ -2363,76 +2491,156 @@ def cashflow_page(request: Request):
             '<div class="grid g4 cfkpi">'
             f'<div class="kpi"><div class="lbl">可用余额合计</div>'
             f'<div class="val">¥ {_cf_money(totals["cash"])}</div>'
-            f'<div class="sub">期初 {_cf_money(totals["begin"])}</div></div>'
-            f'<div class="kpi"><div class="lbl">区间充值</div>'
+            f'<div class="sub">资金户昨结总余 {_cf_money(totals.get("settled"))} · 期初 {_cf_money(totals["begin"])}</div></div>'
+            f'<div class="kpi"><div class="lbl">区间充值（去重）</div>'
             f'<div class="val">¥ {_cf_money(totals["recharge"])}</div>'
-            f'<div class="sub">{len([a for a in accs if a["recharge_sum"]])} 个账号有充值</div></div>'
-            f'<div class="kpi"><div class="lbl">区间消费</div>'
+            f'<div class="sub">{totals.get("recharge_groups", 0)} 个资金户有外部充值</div></div>'
+            f'<div class="kpi"><div class="lbl">区间消费（去重）</div>'
             f'<div class="val">¥ {_cf_money(totals["consume"])}</div>'
-            f'<div class="sub">日均 {_cf_money(day_avg)}</div></div>'
+            f'<div class="sub">日均 {_cf_money(day_avg)}{gap_kpi}</div></div>'
             f'<div class="kpi"><div class="lbl">余额可撑</div>'
             f'<div class="val">{cover if cover is not None else "—"} 天</div>'
-            f'<div class="sub">按近 {len(accs)} 个账号合计日均消耗估算</div></div>'
+            f'<div class="sub">按去重后合计日均消耗估算</div></div>'
             '</div>')
 
-        # 账号汇总表
+        def _cover_cell(cv) -> str:
+            if cv is None:
+                return '<td class="dim">—</td>'
+            cls = ' class="cfbad"' if cv < 2 else ""
+            return f'<td{cls}>{cv:g} 天</td>'
+
+        def _gap_chip(gap) -> str:
+            if not gap:
+                return ""
+            return (f'<span class="cfgap" title="对账差额 = 末笔结余 − (期初 + 充值 − 消费)，'
+                    f'通常因为区间内缺少某天未结算记录">差额 {gap:+,.2f}</span>')
+
+        # 账号汇总表（按商家资金户分组，合计严格去重）
         rows = []
-        for a in accs:
-            cover_a = a["cover_days"]
-            rows.append(
-                f'<tr><td><b>{_e(a["label"])}</b></td>'
-                f'<td class="dim">{a["account_id"]}</td>'
-                f'<td>{_cf_money(a["cash_balance"])}</td>'
-                f'<td>{_cf_money(a["begin_balance"])}</td>'
-                f'<td>{_cf_money(a["recharge_sum"])}</td>'
-                f'<td>{_cf_money(a["consume_sum"])}</td>'
-                f'<td>{_cf_money(a["day_avg"])}</td>'
-                f'<td>{"—" if cover_a is None else f"{cover_a:g} 天"}</td>'
-                f'<td class="dim">{_e(a["begin_from"])}</td></tr>')
-        rows.append(
-            f'<tr><td><b>合计</b></td><td class="dim"></td>'
+        for g in groups:
+            if g["kind"] == "group":
+                p = g["parent"]
+                p_settled = (f'<span class="cfsubtxt">昨结总余 {_cf_money(p["settled_balance"])}</span>'
+                             if p.get("settled_balance") is not None else "")
+                p_note = _e(p["begin_from"]) + _gap_chip(p.get("reconcile_gap"))
+                rows.append(
+                    f'<tr class="cfgrp">'
+                    f'<td><b>{_e(p["label"])}</b><span class="cftag g">资金户</span></td>'
+                    f'<td class="dim">{p["account_id"]}</td>'
+                    f'<td>{_cf_money(p.get("group_cash_balance", p["cash_balance"]))}{p_settled}</td>'
+                    f'<td>{_cf_money(p["begin_balance"])}</td>'
+                    f'<td>{_cf_money(p["recharge_sum"])}</td>'
+                    f'<td>{_cf_money(p["consume_sum"])}</td>'
+                    f'<td>{_cf_money(p["day_avg"])}</td>'
+                    f'{_cover_cell(p.get("group_cover_days"))}'
+                    f'<td class="dim">{p_note}</td></tr>')
+
+                sl = p["self_slice"]
+                sl_other = sl.get("other_pins") or []
+                if sl_other:
+                    sl_note = (f'含未接入子号：{_e("、".join(sl_other))}'
+                               f'<span class="cfsubtxt">划入 +{sl["other_alloc"]:,.2f}（不单算可撑）</span>')
+                else:
+                    sl_note = '资金户总消耗 − 已接入子号'
+                sl_alloc = (_cf_money(sl["alloc_net"]) if p.get("has_merchant_assign") else "—")
+                rows.append(
+                    f'<tr class="cfsub">'
+                    f'<td><span class="cftree">└</span>{_e(sl["label"])}<span class="cftag m">主投</span></td>'
+                    f'<td class="dim">{sl["account_id"]}</td>'
+                    f'<td>{_cf_money(sl["cash_balance"])}</td>'
+                    f'<td>{_cf_money(sl["begin_balance"]) if sl.get("begin_balance") is not None else "—"}</td>'
+                    f'<td class="dim">{sl_alloc}</td>'
+                    f'<td>{_cf_money(sl["consume_sum"])}</td>'
+                    f'<td>{_cf_money(sl["day_avg"])}</td>'
+                    f'{_cover_cell(sl.get("cover_days"))}'
+                    f'<td class="dim">{sl_note}</td></tr>')
+
+                for c in g["children"]:
+                    dr = c.get("direct_recharge") or 0.0
+                    c_in = (_cf_money(c.get("alloc_net"))
+                            if (c.get("has_merchant_assign") or c.get("alloc_net"))
+                            else _cf_money(c["recharge_sum"]))
+                    if dr:
+                        c_in += f'<span class="cfsubtxt">含直充 {_cf_money(dr)}</span>'
+                    rows.append(
+                        f'<tr class="cfsub">'
+                        f'<td><span class="cftree">└</span>{_e(c["label"])}<span class="cftag s">子号</span></td>'
+                        f'<td class="dim">{c["account_id"]}</td>'
+                        f'<td>{_cf_money(c["cash_balance"])}</td>'
+                        f'<td>{_cf_money(c["begin_balance"])}</td>'
+                        f'<td>{c_in}</td>'
+                        f'<td>{_cf_money(c["consume_sum"])}</td>'
+                        f'<td>{_cf_money(c["day_avg"])}</td>'
+                        f'{_cover_cell(c.get("cover_days"))}'
+                        f'<td class="dim">{_e(c["begin_from"])}</td></tr>')
+            else:
+                a = g["account"]
+                a_note = _e(a["begin_from"]) + _gap_chip(a.get("reconcile_gap"))
+                rows.append(
+                    f'<tr><td><b>{_e(a["label"])}</b></td>'
+                    f'<td class="dim">{a["account_id"]}</td>'
+                    f'<td>{_cf_money(a["cash_balance"])}</td>'
+                    f'<td>{_cf_money(a["begin_balance"])}</td>'
+                    f'<td>{_cf_money(a["recharge_sum"])}</td>'
+                    f'<td>{_cf_money(a["consume_sum"])}</td>'
+                    f'<td>{_cf_money(a["day_avg"])}</td>'
+                    f'{_cover_cell(a.get("cover_days"))}'
+                    f'<td class="dim">{a_note}</td></tr>')
+
+        tfoot_gap = _gap_chip(rec_gap)
+        tfoot = (
+            f'<tfoot><tr><td><b>全公司合计（去重）</b></td><td class="dim"></td>'
             f'<td><b>{_cf_money(totals["cash"])}</b></td>'
             f'<td><b>{_cf_money(totals["begin"])}</b></td>'
             f'<td><b>{_cf_money(totals["recharge"])}</b></td>'
             f'<td><b>{_cf_money(totals["consume"])}</b></td>'
             f'<td><b>{_cf_money(day_avg)}</b></td>'
-            f'<td><b>{"—" if cover is None else f"{cover:g} 天"}</b></td><td></td></tr>')
+            f'<td><b>{"—" if cover is None else f"{cover:g} 天"}</b></td>'
+            f'<td class="dim">仅汇总顶层资金户{tfoot_gap}</td></tr></tfoot>')
         table = (
-            '<div class="card"><h2>账号汇总 <span class="tagline">按账号看资金</span></h2>'
+            '<div class="card"><h2>账号汇总 <span class="tagline">按商家资金户分组 · 合计已去重</span></h2>'
             '<div style="overflow:auto"><table class="cftable"><thead><tr>'
-            '<th>账号</th><th>账户ID</th><th>当前可用余额</th><th>区间期初</th>'
-            '<th>区间充值</th><th>区间消费</th><th>日均消费</th><th>可撑</th>'
-            '<th>期初口径</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
-            '<p class="hint">消费 = 财务记录的「消费记录」合计（现金 + 红包）；'
-            '可撑 = 当前余额 ÷ 日均消费，<b>不足 2 天要补钱</b>。</p></div>')
+            '<th>账号 / 资金户</th><th>账户ID</th><th>当前可用余额</th><th>区间期初</th>'
+            '<th>外部充值 / 划入</th><th>区间消费</th><th>日均消费</th><th>可撑</th>'
+            '<th>期初 / 对账口径</th></tr></thead><tbody>' + "".join(rows) + '</tbody>'
+            + tfoot + '</table></div>'
+            '<p class="hint"><b>资金户</b>汇总行已包含全部子账号充值与消费，'
+            '底部合计<b>只汇总资金户与独立账号</b>，绝不重复扣减；'
+            '子号行「外部充值 / 划入」列显示来自商家账户的净划入金额。'
+            '可撑 = 可用余额 ÷ 日均消费，<b>不足 2 天标红提示补钱</b>。</p></div>')
 
         # 柱状图
-        charts = ('<div class="card"><h2>充值 vs 消费 <span class="tagline">绿上红下 · 上下各自独立刻度</span></h2>'
-                  '<p class="hint">绿色向上是当日充值到账，红色向下是当日广告消耗。'
-                  '上下两块刻度独立，所以两向柱高不能直接比（左侧数字是各自的满格值）。'
+        charts = ('<div class="card"><h2>充值 / 划入 vs 消费 <span class="tagline">绿上红下 · 上下各自独立刻度 · 总图已去重</span></h2>'
+                  '<p class="hint">总图与资金户绿柱为外部充值到账，子账号绿柱为商家账户划入；'
+                  '红色向下是当日广告消耗。上下两块刻度独立，两向柱高不能直接比（左侧数字是各自的满格值）。'
                   '鼠标悬停柱子可看精确金额。</p>'
                   + cashflow.charts_html(snap) + '</div>')
 
-        # 每日流水（日期 × 账号 的消费）
+        # 每日消费（按去重拆分列展示，横向相加 == 当日去重总消费）
         dates = cashflow.date_list(begin, end)
-        mat = {(r["date"], r["account"]): r for r in snap["daily"]}
-        head = "".join(f"<th>{_e(a['label'])}</th>" for a in accs)
+        ds = snap.get("daily_split") or {"columns": [], "by_day": {}, "totals": {}}
+        ds_cols = ds.get("columns") or []
+        ds_by_day = ds.get("by_day") or {}
+        ds_totals = ds.get("totals") or {}
+        head = "".join(f"<th>{_e(col['label'])}</th>" for col in ds_cols)
         drows = []
         for d in reversed(dates):
-            vals = [(mat.get((d, a["account"])) or {}).get("consume") or 0 for a in accs]
-            tot = round(sum(vals), 2)
+            tot = ds_totals.get(d) or 0.0
             if not tot:
                 continue
+            rmap = ds_by_day.get(d) or {}
             cells = "".join(
-                (f"<td>{_cf_money(v)}</td>" if v else '<td class="dim">—</td>') for v in vals)
+                (f"<td>{_cf_money(rmap.get(col['key']) or 0)}</td>"
+                 if (rmap.get(col['key']) or 0) else '<td class="dim">—</td>')
+                for col in ds_cols)
             drows.append(f"<tr><td>{d}</td>{cells}<td><b>{_cf_money(tot)}</b></td></tr>")
         daily_table = (
-            '<div class="card"><h2>每日消费 <span class="tagline">按消耗日归属</span></h2>'
+            '<div class="card"><h2>每日消费 <span class="tagline">按消耗日归属 · 主投已扣减子号</span></h2>'
             '<div class="cfscroll"><table class="cftable"><thead><tr>'
-            f'<th>日期</th>{head}<th>合计</th></tr></thead><tbody>'
+            f'<th>日期</th>{head}<th>合计（去重）</th></tr></thead><tbody>'
             + "".join(drows) + '</tbody></table></div>'
-            '<p class="hint">次日 08:45 左右批量扣款，所以「今天的消耗」要到明早才从余额里扣掉。'
-            '逐笔明细（充值/分配/冻结）在导出的 Excel 里。</p></div>')
+            '<p class="hint">每一列互不重叠，横向相加精确等于当日去重总消耗。'
+            '次日 08:45 左右批量扣款，逐笔明细（充值/分配/冻结）在导出的 Excel 里。</p></div>')
 
         body = kpis + table + charts + daily_table
         if gap_days:
@@ -2473,11 +2681,14 @@ def cashflow_page(request: Request):
 <div class="wrap">
 {body}
 <div class="note" style="margin-top:18px">
-  <p><b>口径</b>：交易日期 = 广告实际消耗日；记账时间 = 次日 08:45 左右批量扣款；
-  结余取接口原值，接口不返回结余的账号按「期初 + 充值 − 消费」逐日滚动推算。</p>
-  <p><b>分配</b>是同一资金户内「商家账户 ↔ 投放子账户」的划转，不改变账户现金总额，不计入余额滚动。</p>
-  <p>本地缓存<b>按天拼接</b>：查询任意区间都会用已有缓存拼出结果，不会重新请求京东；
-  「抓取」只补缓存里缺的日期。缓存清单在「缓存」页，要强制刷新可先在那里删掉对应区间再抓。</p>
+  <p><b>1. 主子账号去重</b>：京准通主账号（如梓云茶、蛇吞象水果）的「财务记录」已包含下属全部子账号的充值与消费；
+  本页按<b>商家资金户</b>分层展示，全公司合计只统计资金户与独立账号，每日消费列的主投余量已扣除已接入子号，避免重复扣减。</p>
+  <p><b>2. 期初与对账差额</b>：资金户总账按「首笔已结算结余」推算真实期初，不再用末笔结余反推掩盖缺口；
+  <b>对账差额 = 末笔结余 − (期初 + 充值 − 消费)</b>，非 0 通常表示区间内缺少某个未结算日的缓存。</p>
+  <p><b>3. 子账号划入口径</b>：接口不返回子账号结余，子账号按「商家账户 ↔ 该子号」的净划入倒推期初并滚算结余
+  （排除 <code>pin ↔ 京东联盟专用账户</code> 的内部口袋挪动）。</p>
+  <p><b>4. 缓存拼接</b>：查询任意区间都会用已有缓存按天拼接，不发请求；「抓取」只补缺失日期，
+  且抓取当天尚未次日结算的日子会自动标为待补抓。如需强制刷新可去「缓存」页删除对应区间。</p>
 </div>
 </div>
 <script>window.CF_RUNNING = {"true" if running else "false"};</script>
@@ -2507,7 +2718,7 @@ def api_cashflow_export(start: str = "", end: str = ""):
     snap = cashflow.snapshot(start, end)
     if not snap.get("ok"):
         return JSONResponse({"ok": False, "error": "还没有数据，请先抓取一次"}, status_code=404)
-    data = cashflow.xlsx_bytes(snap["accounts"], snap["daily"], snap["begin"], snap["end"])
+    data = cashflow.xlsx_bytes(snap["accounts"], snap["daily"], snap["begin"], snap["end"], snap=snap)
     from urllib.parse import quote
     fname = f"账号广告费流水表_{snap['begin']}_{snap['end']}.xlsx"
     disp = f"attachment; filename=\"cashflow.xlsx\"; filename*=UTF-8''{quote(fname)}"
@@ -2889,8 +3100,8 @@ function run(force){
 }
 function reprice(){
   if(!JOB){ msg('还没有结果，先点「查询」','bad'); return; }
-  if(!confirm('只重新拉取 ERP 成本并重算到手价/毛利/净利？\n\n商智成交与 CPS/京准通花费都沿用本地缓存，不会重新抓。')) return;
-  msg('正在重拉 ERP 成本…');
+  if(!confirm('只重新拉取 ERP 成本并重算到手价/毛利/净利？\n\n会请求上游强制刷新成本快照（约 30 秒）；商智成交与 CPS/京准通花费都沿用本地缓存，不会重新抓。')) return;
+  msg('正在重拉 ERP 成本（含上游快照重算，约 30 秒）…');
   $('pfReprice').disabled = true;
   var qs = new URLSearchParams({job: JOB, account: $('pfAcc').value,
     start: $('pfStart').value, end: $('pfEnd').value});
@@ -2956,27 +3167,59 @@ function mbTable(groups){
   var rows=[];
   (groups||[]).forEach(function(g){ (g.items||[]).forEach(function(it){ rows.push(it); }); });
   if(!rows.length) return '<div class="hint" style="padding:12px 0">没有可用于测算的 SKU。</div>';
-  var h='<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
-    + '<th class="l noSort">温层</th><th class="l noSort">SKU</th><th class="l noSort">商品名称</th>'
-    + '<th class="n noSort">商智件数</th><th class="n noSort">预估结算件数</th>'
-    + '<th class="n noSort">商智成交额</th><th class="n noSort">收入系数</th>'
-    + '<th class="n noSort">预估毛保收入</th><th class="n noSort">结算单价</th>'
-    + '<th class="n noSort">采购额</th><th class="n noSort">京东毛利</th><th class="n noSort">毛利率</th>'
-    + '<th class="n noSort">单SKU缺口</th></tr></thead><tbody>';
+  var tl={frozen:'冷冻',normal:'常温'}, seen={}, order=[], hasBill=false;
   rows.forEach(function(it){
-    h += '<tr><td class="l">'+(it.temp==='frozen'?'冷冻':'常温')+'</td>'
-      + '<td class="l"><b>'+esc(it.skuId)+'</b></td>'
-      + '<td class="l nm" title="'+esc(it.itemName)+'">'+esc(it.itemName||'—')+'</td>'
-      + '<td class="n">'+fmt(it.qty,'int')+'</td>'
-      + '<td class="n">'+fmt(it.qtyEst,'int')+'</td>'
-      + '<td class="n">¥'+fmt(it.sale,'money')+'</td>'
-      + '<td class="n">'+fmt(it.factor)+'</td>'
-      + '<td class="n">¥'+fmt(it.revenue,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.unitCost,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.cost,'money')+'</td>'
-      + '<td class="n">¥'+fmt(it.profit,'money')+'</td>'
-      + '<td class="n">'+mbPct(it.margin)+'</td>'
-      + '<td class="n">'+fmt(it.shortfall,'money')+'</td></tr>';
+    var k=it.tempKind||it.temp||'normal';
+    if(k!=='frozen'&&k!=='normal') k='normal';
+    if(!seen[k]){ seen[k]=1; order.push(k); }
+    if(it.temp==='bill') hasBill=true;
+  });
+  var tabs='<button type="button" class="active" data-kind="all">全部</button>'
+    + order.map(function(k){
+        return '<button type="button" data-kind="'+esc(k)+'">'+esc(tl[k]||k)+'</button>';
+      }).join('')
+    + (hasBill ? '<button type="button" data-bill="1">返利单</button>' : '');
+  var h='<div class="mb-tools"><div class="mb-tabs" id="mbTabs">'+tabs+'</div>'
+    + '<input class="mb-search" id="mbSearch" type="search" '
+    + 'placeholder="搜索 SKU / 商品名（；任一命中，空格同时命中）" aria-label="搜索 SKU 或商品名">'
+    + '<span class="mb-count" id="mbCount">共 '+rows.length+' 个 SKU</span></div>'
+    + '<div class="tblwrap long" style="margin-top:10px"><table id="mbTable"><thead><tr>'
+    + '<th class="l" data-k="temp">温层<span class="mb-arrow"></span></th>'
+    + '<th class="l" data-k="skuId">SKU<span class="mb-arrow"></span></th>'
+    + '<th class="l" data-k="itemName">商品名称<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="qty">商智件数<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="qtyEst">预估结算件数<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="sale">商智成交额<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="factor">收入系数<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="revenue">预估毛保收入<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="unitCost">结算单价<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="cost">采购额<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="profit">京东毛利<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="margin">毛利率<span class="mb-arrow"></span></th>'
+    + '<th class="n" data-k="shortfall">单SKU缺口<span class="mb-arrow"></span></th>'
+    + '</tr></thead><tbody>';
+  function dv(x){ return (x===null||x===undefined)?'':String(x); }
+  rows.forEach(function(it){
+    var k=it.tempKind||it.temp||'normal';
+    if(k!=='frozen'&&k!=='normal') k='normal';
+    var klab=tl[k]||'常温', isBill=(it.temp==='bill');
+    var nm=it.itemName||'', en=it.erpName||'', sn=(nm+' '+en).trim();
+    var tt=en ? (nm+'（ERP：'+en+'）') : nm;
+    var kh=esc(klab)+(isBill?' <span style="font-size:11px;color:var(--muted)">返利单</span>':'');
+    h += '<tr data-kind="'+esc(k)+'" data-bill="'+(isBill?1:0)+'" data-sku="'+esc(it.skuId)+'" data-name="'+esc(sn)+'">'
+      + '<td class="l" data-k="temp" data-v="'+esc(klab)+'">'+kh+'</td>'
+      + '<td class="l" data-k="skuId" data-v="'+esc(it.skuId)+'"><b>'+esc(it.skuId)+'</b></td>'
+      + '<td class="l nm" data-k="itemName" data-v="'+esc(nm)+'" title="'+esc(tt)+'">'+esc(nm||'—')+'</td>'
+      + '<td class="n" data-k="qty" data-v="'+dv(it.qty)+'">'+fmt(it.qty,'int')+'</td>'
+      + '<td class="n" data-k="qtyEst" data-v="'+dv(it.qtyEst)+'">'+fmt(it.qtyEst,'int')+'</td>'
+      + '<td class="n" data-k="sale" data-v="'+dv(it.sale)+'">¥'+fmt(it.sale,'money')+'</td>'
+      + '<td class="n" data-k="factor" data-v="'+dv(it.factor)+'">'+fmt(it.factor)+'</td>'
+      + '<td class="n" data-k="revenue" data-v="'+dv(it.revenue)+'">¥'+fmt(it.revenue,'money')+'</td>'
+      + '<td class="n" data-k="unitCost" data-v="'+dv(it.unitCost)+'">¥'+fmt(it.unitCost,'money')+'</td>'
+      + '<td class="n" data-k="cost" data-v="'+dv(it.cost)+'">¥'+fmt(it.cost,'money')+'</td>'
+      + '<td class="n" data-k="profit" data-v="'+dv(it.profit)+'">¥'+fmt(it.profit,'money')+'</td>'
+      + '<td class="n" data-k="margin" data-v="'+dv(it.margin)+'">'+mbPct(it.margin)+'</td>'
+      + '<td class="n" data-k="shortfall" data-v="'+dv(it.shortfall)+'">'+fmt(it.shortfall,'money')+'</td></tr>';
   });
   return h+'</tbody></table></div>';
 }
@@ -3040,6 +3283,7 @@ function maobao(){
         + (hasRules ? '<span>预估补差合计 <b>¥'+fmt(estimate,'money')+'</b></span>' : '')
         + '</div>'
         + mbTable(groups);
+      if(window.MBWIRE) MBWIRE($('mbBody'));
       msg(hasRules ? '毛保诊断：预估补差 ¥'+fmt(estimate,'money') : '毛保诊断：该账号未配置毛保线');
     })
     .catch(function(err){ $('mbBody').innerHTML='<div class="warn">'+esc(String(err))+'</div>'; });
@@ -3097,7 +3341,7 @@ def profit_page(request: Request):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>月度利润分析 · 京东广告运营</title>
 <style>{DASH_CSS}</style><style>{report2.UI_CSS}</style><style>{PAYCOMM_CSS}</style>
-<style>{QUICK_RANGE_CSS}</style>
+<style>{QUICK_RANGE_CSS}</style><style>{MAOBAO_CSS}</style>
 </head><body>
 {report2.navtop("/profit")}
 <header class="top"><div class="wrap pagehead">
@@ -3195,6 +3439,7 @@ def profit_page(request: Request):
 <script>window.QRANGE_TODAY = "{today_iso}";</script>
 <script>{QUICK_RANGE_JS}</script>
 <script>window.PC_INIT = {json.dumps(init, ensure_ascii=False)};</script>
+<script>{MAOBAO_JS}</script>
 <script>{PROFIT_JS}</script>
 </body></html>""")
 
@@ -3211,6 +3456,11 @@ def _mb_num(v, kind: str = "money") -> str:
     if kind == "pct":
         return f"{n * 100:.2f}%"
     return f"{n:,.2f}"
+
+
+def _mb_dv(v) -> str:
+    """排序用的原始值（None/空 → 空串，前端把空值排最后）。"""
+    return "" if v is None else str(v)
 
 
 def _mb_group_card(g: dict) -> str:
@@ -3306,32 +3556,79 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         warn = (f'<div class="warn">{len(skipped)} 个 SKU 缺平均前台价或扣点前供货价，未计入测算：'
                 f'{names}{" 等" if len(skipped) > 5 else ""}。可先到「月度利润」点「只更新 ERP 成本」再试。</div>')
 
+    kind_labels = {"frozen": "冷冻", "normal": "常温"}
     rows = []
+    seen_kinds: list[str] = []
+    has_bill = False
     for g in groups:
         for it in (g.get("items") or []):
+            temp = str(it.get("temp") or "normal")
+            kind = str(it.get("tempKind") or "")
+            if kind not in kind_labels:
+                kind = maobao.temp_of(it.get("skuId"), it.get("itemName") or "")
+            if kind not in seen_kinds:
+                seen_kinds.append(kind)
+            is_bill = temp == "bill"
+            if is_bill:
+                has_bill = True
+            kind_label = kind_labels.get(kind, kind)
+            kind_html = _e(kind_label)
+            if is_bill:
+                kind_html += ' <span style="font-size:11px;color:var(--muted)">返利单</span>'
+            nm = str(it.get("itemName") or "")
+            en = str(it.get("erpName") or "")
+            search_name = f"{nm} {en}".strip()
+            title = f"{nm}（ERP：{en}）" if en else nm
             rows.append(
-                '<tr>'
-                f'<td class="l">{"冷冻" if it.get("temp") == "frozen" else ("返利单" if it.get("temp") == "bill" else "常温")}</td>'
-                f'<td class="l"><b>{_e(it.get("skuId"))}</b></td>'
-                f'<td class="l nm" title="{_e(it.get("itemName"))}">{_e(it.get("itemName") or "—")}</td>'
-                f'<td class="n">{_mb_num(it.get("qty"), "int")}</td>'
-                f'<td class="n">{_mb_num(it.get("qtyEst"), "int")}</td>'
-                f'<td class="n">¥{_mb_num(it.get("sale"))}</td>'
-                f'<td class="n">{_mb_num(it.get("factor"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("revenue"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("unitCost"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("cost"))}</td>'
-                f'<td class="n">¥{_mb_num(it.get("profit"))}</td>'
-                f'<td class="n">{_mb_num(it.get("margin"), "pct")}</td>'
-                f'<td class="n">{_mb_num(it.get("shortfall"))}</td>'
+                f'<tr data-kind="{_e(kind)}" data-bill="{1 if is_bill else 0}" '
+                f'data-sku="{_e(it.get("skuId"))}" data-name="{_e(search_name)}">'
+                f'<td class="l" data-k="temp" data-v="{_e(kind_label)}">{kind_html}</td>'
+                f'<td class="l" data-k="skuId" data-v="{_e(it.get("skuId"))}"><b>{_e(it.get("skuId"))}</b></td>'
+                f'<td class="l nm" data-k="itemName" data-v="{_e(nm)}" '
+                f'title="{_e(title)}">{_e(nm or "—")}</td>'
+                f'<td class="n" data-k="qty" data-v="{_mb_dv(it.get("qty"))}">{_mb_num(it.get("qty"), "int")}</td>'
+                f'<td class="n" data-k="qtyEst" data-v="{_mb_dv(it.get("qtyEst"))}">{_mb_num(it.get("qtyEst"), "int")}</td>'
+                f'<td class="n" data-k="sale" data-v="{_mb_dv(it.get("sale"))}">¥{_mb_num(it.get("sale"))}</td>'
+                f'<td class="n" data-k="factor" data-v="{_mb_dv(it.get("factor"))}">{_mb_num(it.get("factor"))}</td>'
+                f'<td class="n" data-k="revenue" data-v="{_mb_dv(it.get("revenue"))}">¥{_mb_num(it.get("revenue"))}</td>'
+                f'<td class="n" data-k="unitCost" data-v="{_mb_dv(it.get("unitCost"))}">¥{_mb_num(it.get("unitCost"))}</td>'
+                f'<td class="n" data-k="cost" data-v="{_mb_dv(it.get("cost"))}">¥{_mb_num(it.get("cost"))}</td>'
+                f'<td class="n" data-k="profit" data-v="{_mb_dv(it.get("profit"))}">¥{_mb_num(it.get("profit"))}</td>'
+                f'<td class="n" data-k="margin" data-v="{_mb_dv(it.get("margin"))}">{_mb_num(it.get("margin"), "pct")}</td>'
+                f'<td class="n" data-k="shortfall" data-v="{_mb_dv(it.get("shortfall"))}">{_mb_num(it.get("shortfall"))}</td>'
                 '</tr>')
-    table = ('<div class="tblwrap long" style="margin-top:14px"><table><thead><tr>'
-             '<th class="l">温层</th><th class="l">SKU</th><th class="l">商品名称</th>'
-             '<th class="n">商智件数</th><th class="n">预估结算件数</th>'
-             '<th class="n">商智成交额</th><th class="n">收入系数</th>'
-             '<th class="n">预估毛保收入</th><th class="n">结算单价</th>'
-             '<th class="n">采购额</th><th class="n">京东毛利</th><th class="n">毛利率</th>'
-             '<th class="n">单SKU缺口</th></tr></thead><tbody>'
+    tab_order = [k for k in ("normal", "frozen") if k in seen_kinds]
+    tabs = '<button type="button" class="active" data-kind="all">全部</button>' + "".join(
+        f'<button type="button" data-kind="{_e(k)}">{_e(kind_labels[k])}</button>'
+        for k in tab_order)
+    if has_bill:
+        tabs += '<button type="button" data-bill="1">返利单</button>'
+    tools = (
+        '<div class="mb-tools">'
+        f'<div class="mb-tabs" id="mbTabs">{tabs}</div>'
+        '<input class="mb-search" id="mbSearch" type="search" '
+        'placeholder="搜索 SKU / 商品名（；任一命中，空格同时命中）" '
+        'aria-label="搜索 SKU 或商品名">'
+        f'<span class="mb-count" id="mbCount">共 {len(rows)} 个 SKU</span>'
+        '</div>')
+    head = (
+        '<tr>'
+        '<th class="l" data-k="temp">温层<span class="mb-arrow"></span></th>'
+        '<th class="l" data-k="skuId">SKU<span class="mb-arrow"></span></th>'
+        '<th class="l" data-k="itemName">商品名称<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="qty">商智件数<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="qtyEst">预估结算件数<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="sale">商智成交额<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="factor">收入系数<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="revenue">预估毛保收入<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="unitCost">结算单价<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="cost">采购额<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="profit">京东毛利<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="margin">毛利率<span class="mb-arrow"></span></th>'
+        '<th class="n" data-k="shortfall">单SKU缺口<span class="mb-arrow"></span></th>'
+        '</tr>')
+    table = (tools + '<div class="tblwrap long" style="margin-top:10px"><table id="mbTable"><thead>'
+             + head + '</thead><tbody>'
              + ("".join(rows) or '<tr><td class="l" colspan="13">没有可用于测算的 SKU</td></tr>')
              + '</tbody></table></div>')
 
@@ -3380,19 +3677,44 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
     )
 
 
+def _maobao_rows(acc: str, start: str, end: str, data: dict, costs: dict,
+                 rules: dict | None, all_rows: list[dict] | None = None) -> list[dict]:
+    """毛保诊断的行集。
+
+    毛保按「入仓范围」算，不是按「谁投了广告」算：本账号利润表只列京准通有投放的
+    SKU，会漏掉自然成交、或由别的账号投放的入仓品（实测雨润禾常温只出 4 个，
+    漏了花糯礼盒/白拇指礼盒/甜玉米粒/玉米段 4 个）。配了毛保线的账号改用
+    「全账号按 SKU 合并后的全部入仓品」；没配毛保线的账号保持原样（只算本账号利润行）。
+    """
+    rows = list(data.get("rows") or [])
+    if not rules:
+        return rows
+    if all_rows is None:
+        all_data = _profit.load_cached("all", start, end)
+        all_rows = (all_data or {}).get("rows") or []
+    skus = (costs or {}).get("skus") or {}
+    by_id: dict[str, dict] = {str(r.get("skuId")): r for r in rows}
+    for r in all_rows or []:
+        sid = str(r.get("skuId"))
+        if ((skus.get(sid) or {}).get("_source") == "warehouse"
+                or sid in maobao.SKU_TEMP):
+            by_id[sid] = r
+    return list(by_id.values())
+
+
 def _maobao_diag(acc: str, start: str, end: str) -> dict | None:
     data = _profit.load_cached(acc, start, end)
     if not data:
         return None
     costs = settings.load_costs(start, end)
     rules = maobao.rules_for(acc, data.get("accountLabel"))
+    rows = _maobao_rows(acc, start, end, data, costs, rules)
     rate = float((rules or {}).get("normal") or 0.10)
     maobao.scan_docs_bills(account_key=acc, rate=rate,
-                           rows=data.get("rows") or [],
+                           rows=rows,
                            costs=(costs or {}).get("skus") or {})
-    maobao.ensure_calibration(acc, data.get("rows") or [], start, end)
-    return maobao.diagnose(data.get("rows") or [], acc,
-                           data.get("accountLabel"), costs, start, end)
+    maobao.ensure_calibration(acc, rows, start, end)
+    return maobao.diagnose(rows, acc, data.get("accountLabel"), costs, start, end)
 
 
 @app.get("/maobao", response_class=HTMLResponse)
@@ -3430,7 +3752,7 @@ def maobao_page(request: Request):
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>毛保诊断 · 京东广告运营</title>
-<style>{DASH_CSS}</style><style>{report2.UI_CSS}</style><style>{PAYCOMM_CSS}</style>
+<style>{DASH_CSS}</style><style>{report2.UI_CSS}</style><style>{PAYCOMM_CSS}</style><style>{MAOBAO_CSS}</style>
 </head><body>
 {report2.navtop("/maobao")}
 <header class="top"><div class="wrap pagehead">
@@ -3465,11 +3787,17 @@ def maobao_page(request: Request):
      成本 = 预估结算件数 × 结算单价（返利单成本 ÷ 结算件数；未校准时用扣点前供货价 supplyGross）。
      京东毛利率 = 毛利 ÷ 收入；补差 = 毛保线 × 收入 − 毛利。</p>
   <p><b>毛保线</b>：雨润禾常温品 10%、冷冻品 18%，按温层分别汇总判定，高毛利 SKU 可抵低毛利 SKU。</p>
+  <p><b>行集口径</b>：配了毛保线的账号按「全账号合并后的全部入仓品」测算（成本表 _source=warehouse），
+     不只看本账号京准通投放的 SKU——自然成交、或别的账号在投的入仓品（如花糯礼盒、白拇指礼盒、甜玉米粒、玉米段）也会计入；
+     未配毛保线的账号仍只列本账号利润行。</p>
   <p><b>为什么预估会偏低</b>：商智成交额多为券前/含补贴价，返利单收入是券后实际销售金额，双11 期间差距可达 15%+；
      返利单只包含特定采销范围，程序按温层全量预估，范围也可能不同。收到返利单后请导入，以实际金额为准。</p>
 </div>
 
-</div></body></html>""")
+</div>
+<script>{MAOBAO_JS}</script>
+<script>MBWIRE(document);</script>
+</body></html>""")
 
 
 @app.get("/api/maobao/diagnose")
@@ -3569,9 +3897,13 @@ def api_profit_status(rows: int = 0, job: str | None = None):
 
 @app.post("/api/profit/reprice")
 def api_profit_reprice(job: str | None = None, account: str | None = None,
-                       start: str | None = None, end: str | None = None):
-    """只重拉 ERP 成本并重算利润；商智成交与 CPS/京准通花费沿用缓存。"""
-    return _profit.reprice(job, account, start, end)
+                       start: str | None = None, end: str | None = None,
+                       refresh: int = 1):
+    """只重拉 ERP 成本并重算利润；商智成交与 CPS/京准通花费沿用缓存。
+
+    refresh=1（默认）带上游 refresh=1 强制重算快照（约 30s），改完商品编码/店铺可立即生效。
+    """
+    return _profit.reprice(job, account, start, end, refresh=bool(refresh))
 
 
 @app.get("/api/profit/export")
@@ -3607,6 +3939,7 @@ def _midmonth_done(payload: dict | None, release: bool = False) -> None:
             return
         start, end = payload.get("start") or "", payload.get("end") or ""
         costs = settings.load_costs(start, end)
+        all_rows = ((payload.get("byAccount") or {}).get("all") or {}).get("rows") or []
         diag: dict[str, dict] = {}
         for acc in payload.get("accounts") or []:
             block = (payload.get("byAccount") or {}).get(acc) or {}
@@ -3614,7 +3947,7 @@ def _midmonth_done(payload: dict | None, release: bool = False) -> None:
             rules = maobao.rules_for(acc, label)
             if not rules:
                 continue
-            rows = block.get("rows") or []
+            rows = _maobao_rows(acc, start, end, block, costs, rules, all_rows=all_rows)
             try:
                 maobao.scan_docs_bills(account_key=acc, rate=float(rules.get("normal") or 0.10),
                                        rows=rows, costs=(costs or {}).get("skus") or {})
@@ -3748,7 +4081,9 @@ def api_activity_config_get():
     hints = activity.account_activity_hints()
     return JSONResponse(
         {"ok": True, "accounts": hints,
-         "enabled": activity.get_scrape_account_keys(), "total": len(hints)},
+         "enabled": activity.get_scrape_account_keys(),
+         "autoRealtime": activity.get_auto_realtime(),
+         "total": len(hints)},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -3760,12 +4095,17 @@ async def api_activity_config_set(request: Request):
     except Exception:  # noqa: BLE001
         body = {}
     keys = body.get("accounts") if isinstance(body, dict) else []
+    auto_rt = body.get("autoRealtime") if isinstance(body, dict) and "autoRealtime" in body else None
     try:
-        saved = activity.set_scrape_account_keys(keys if isinstance(keys, list) else [])
+        saved = activity.set_scrape_account_keys(
+            keys if isinstance(keys, list) else [],
+            auto_realtime=bool(auto_rt) if auto_rt is not None else None,
+        )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     total = len(settings.ad_accounts())
-    return JSONResponse({"ok": True, "accounts": saved, "total": total})
+    return JSONResponse({"ok": True, "accounts": saved,
+                         "autoRealtime": activity.get_auto_realtime(), "total": total})
 
 
 @app.post("/api/activity/run")
@@ -3837,11 +4177,14 @@ PRICE_CSS = """
   font-size:12.5px;font-weight:600;margin-bottom:6px;padding:0 2px}
 .pwrtsplit .pwrthead .sub{font-size:11.5px;font-weight:400;color:var(--muted2)}
 .pwrtsplit .pwrtlist{margin-top:0}
-.pwrtsplit .pwrtlist th,.pwrtsplit .pwrtlist td{padding:7px 6px;font-size:12px;white-space:nowrap}
+.pwrtsplit .pwrtlist table{width:100%}
+.pwrtsplit .pwrtlist th,.pwrtsplit .pwrtlist td{padding:6px 5px;font-size:11.5px;white-space:nowrap}
 .pwrtsplit .pwrtlist td.l{white-space:normal}
-.pwrtsplit .pwrtlist .nm{max-width:205px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+.pwrtsplit .pwrtlist .nm{max-width:175px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   font-size:12px;line-height:1.35}
 .pwrtsplit .pwrtlist .id{font-size:10.5px;color:var(--muted2);font-family:var(--mono)}
+.pwrtsplit .pwbadge{font-size:10px;line-height:16px;padding:0 5px}
+.pwrtsplit .pwbadges{gap:3px;flex-wrap:wrap}
 .pwrtsplit .pwrtempty{padding:24px 12px;text-align:center;color:var(--muted2);font-size:12px;
   border:1px solid var(--hair);border-radius:var(--r-md);background:var(--soft)}
 @media(max-width:1100px){.pwrtsplit{grid-template-columns:1fr}}
@@ -3951,9 +4294,10 @@ details.pwfold .pwfold-body{margin-top:10px;padding-top:10px;border-top:1px soli
 .skday.today .top b{color:#c0272d}
 .skst{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .skst-active{background:#fdeaea;color:#c0272d;border:1px solid #f6c9c9}
+.skst-preview,.skst-preview_today{background:#fff4e5;color:#b45309;border:1px solid #f5c88a}
 .skst-today{background:#fff0e6;color:#c4511a;border:1px solid #f4cfb8}
 .skst-pending{background:#fffaf0;color:#9a6700;border:1px dashed #e2c574}
-.skst-missed{background:var(--soft);color:var(--muted2);border:1px solid var(--hair);text-decoration:line-through}
+.skst-missed{background:var(--soft);color:var(--muted2);border:1px solid var(--hair)}
 .skst-tomorrow{background:#fef7e6;color:#a86b08;border:1px solid #f1dfae}
 .skst-upcoming{background:var(--soft);color:var(--muted);border:1px solid var(--hair)}
 .skprobe-mini{padding:1px 6px;border-radius:4px;border:1px solid var(--hair);background:var(--canvas);
@@ -3971,10 +4315,20 @@ details.pwfold .pwfold-body{margin-top:10px;padding-top:10px;border-top:1px soli
 .skconf-mid{background:var(--soft);color:var(--muted)}
 .skver{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;
   margin-left:4px;background:#fdeaea;color:#c0272d}
-.skchips{display:flex;gap:4px;flex-wrap:wrap}
+.skchips{display:inline-flex;gap:4px;flex-wrap:nowrap;align-items:center}
 .skchip{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-family:var(--mono);
-  background:var(--soft);color:var(--muted);border:1px solid var(--hair)}
+  background:var(--soft);color:var(--muted);border:1px solid var(--hair);white-space:nowrap}
 .skchip.today{background:#fdeaea;color:#c0272d;border-color:#f6c9c9;font-weight:600}
+.sktbl th,.sktbl td{white-space:nowrap;padding:9px 10px;vertical-align:middle}
+.sktbl .sk-nm-cell{white-space:normal;min-width:220px;max-width:290px}
+.skprice-main{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-0.01em}
+.skprice-tag{display:inline-block;padding:0 5px;border-radius:4px;font-size:10.5px;line-height:17px;
+  font-weight:600;margin-left:4px;vertical-align:1px}
+.sktag-off{background:#fdeaea;color:#c0272d;border:1px solid #f6c9c9}
+.sktag-pre{background:#fff4e5;color:#b45309;border:1px solid #f5c88a}
+.sktag-est{background:var(--soft);color:var(--muted);border:1px solid var(--hair)}
+.sksess-row{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.sksess-dt{font-weight:700;font-size:13px;font-variant-numeric:tabular-nums}
 .skbanner{margin-top:8px;padding:8px 12px;border-radius:8px;background:#fdf5f1;border:1px solid #f2d7c9;
   font-size:12px;color:var(--ink);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
 /* 曲线弹窗：在今日盯盘/秒杀预测里点击 SKU 不必跳转或滚屏 */
@@ -4022,7 +4376,7 @@ var INIT = window.PW_INIT || {};
 var API = INIT.api || '/api/price';
 var DAYS = [], ROWS = [], TOT = {}, SEL = null, LAST = null, CH = null, MCH = null;
 var RT = null, SNAP = null, PROBE_BUSY = false;
-var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '';
+var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '', SK_SORT = {k:'eta', d:1};
 var WATCH_LIST = (INIT.watchlist || []).slice(), WATCH_SET = {};
 WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
 var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
@@ -4192,9 +4546,13 @@ function priceTags(r){
   var usk = r.unionSeckill || {};
   var psk = r.probeSeckill || {};
   var hasSk = !!(usk.on || psk.on || (r.probeBadges || []).some(function(b){ return b && b.key === 'seckill'; }));
+  var hasPreview = !hasSk && !!(usk.upcoming || psk.upcoming);
   if(hasSk){
     var skp = num(usk.price) !== null ? num(usk.price) : num(psk.price);
     out.push('<span class="pwbadge pb-seckill">秒杀' + (skp !== null ? (' ¥'+fx(skp,2)) : '') + '</span>');
+  } else if(hasPreview){
+    var pvp = num(usk.price) !== null ? num(usk.price) : num(psk.price);
+    out.push('<span class="pwbadge pb-coupon" title="京东商品页已挂秒杀预告（尚未开场）">秒杀预告' + (pvp !== null ? (' ¥'+fx(pvp,2)) : '') + '</span>');
   }
   var cpn = r.unionCoupon || r.probeCoupon || '';
   if(cpn){
@@ -4203,7 +4561,7 @@ function priceTags(r){
       : (r.unionSource === 'union_web' ? '京东联盟推广页搜索实时到手价'
       : (r.unionSource === 'item_page' ? '京东商品页兜底实时到手价' : '京东联盟含券到手价')));
     out.push('<span class="pwbadge pb-coupon" title="'+esc(tip)+'">'+esc(cpn)+'</span>');
-  } else if(num(r.unionPrice) !== null){
+  } else if(!hasSk && num(r.unionPrice) !== null){
     var refP = num(r.priceLatest) !== null ? num(r.priceLatest) : num(r.price);
     if(refP !== null && num(r.unionPrice) < refP - 0.2){
       out.push('<span class="pwbadge pb-coupon" title="联盟/商品页实时含券到手价">到手价</span>');
@@ -4222,10 +4580,16 @@ function probeReason(r){
   if(acts.length) bits.push(acts.join(' + '));
   if(ms.on){
     var sp = num(ms.price);
+    var remLive = ms.endTime ? Math.max(0, (Number(ms.endTime) - Date.now()) / 1000) : Number(ms.remainSeconds || 0);
     bits.push('秒杀价 ' + (sp !== null ? money(sp) : '—')
       + (num(ms.finalPrice) !== null && num(ms.finalPrice) !== sp
           ? ('（到手 ' + money(ms.finalPrice) + '）') : '')
-      + (ms.remainSeconds ? ('，剩余 ' + fx(ms.remainSeconds / 3600, 1) + ' 小时') : ''));
+      + (remLive > 0 ? ('，距结束 ' + fx(remLive / 3600, 1) + ' 小时') : ''));
+  } else if(ms.upcoming){
+    var psp = num(ms.price);
+    var remPre = ms.startTime ? Math.max(0, (Number(ms.startTime) - Date.now()) / 1000) : Number(ms.remainSeconds || 0);
+    bits.push('秒杀预告价 ' + (psp !== null ? money(psp) : '—')
+      + (remPre > 0 ? ('，距开场 ' + fx(remPre / 3600, 1) + ' 小时') : ''));
   }
   if(pp !== null && cp !== null && cp){
     var d = pp - cp;
@@ -4476,21 +4840,62 @@ function cover(){
   $('pwCover').innerHTML = html;
 }
 
+function skRemainTxt(psk){
+  if(!psk) return '';
+  var nowMs = Date.now(), sec = 0;
+  if(psk.on){
+    sec = psk.endTime ? Math.max(0, (Number(psk.endTime) - nowMs) / 1000) : Number(psk.remainSeconds || 0);
+    if(sec <= 0) return '';
+    return sec >= 3600 ? ('距结束 ' + fx(sec / 3600, 1) + 'h') : ('距结束 ' + Math.max(1, Math.round(sec / 60)) + 'm');
+  }
+  if(psk.upcoming){
+    sec = psk.startTime ? Math.max(0, (Number(psk.startTime) - nowMs) / 1000) : Number(psk.remainSeconds || 0);
+    if(sec <= 0) return '';
+    return sec >= 3600 ? ('距开场 ' + fx(sec / 3600, 1) + 'h') : ('距开场 ' + Math.max(1, Math.round(sec / 60)) + 'm');
+  }
+  return '';
+}
+
+function skStatusLabel(sk){
+  if(!sk) return '';
+  var md = (sk.targetDate || '').slice(5);
+  if(sk.status === 'active') return (sk.probeSeckill && sk.probeSeckill.on) ? '秒杀进行中' : '今日已降价';
+  if(sk.status === 'preview_today') return '今日预告 待开场';
+  if(sk.status === 'preview') return sk.eta === 1 ? ('明日预告 ' + md) : (md + ' 预告已出');
+  if(sk.status === 'today') return '预计今日';
+  if(sk.status === 'pending') return '今日暂常规价';
+  if(sk.status === 'tomorrow') return '预计明日 ' + md;
+  if(sk.status === 'missed') return '今日未开 → ' + md;
+  if(sk.eta === 2) return '预计后天 ' + md;
+  return '预计 ' + sk.eta + '天后 ' + md;
+}
+
 function skBannerHtml(sk){
   if(!sk) return '';
-  var stTxt = sk.status === 'active' ? (sk.probeSeckill ? '实测秒杀中' : '今日已降价（命中周期）')
+  var md = (sk.targetDate || '').slice(5);
+  var stTxt = sk.status === 'active' ? ((sk.probeSeckill && sk.probeSeckill.on) ? '秒杀进行中' : '今日已降价（命中周期）')
+    : (sk.status === 'preview_today' ? ('今日秒杀预告（' + (sk.previewStartStr || '待开场') + '）')
+    : (sk.status === 'preview' ? ('官方秒杀预告已出（' + (sk.previewStartStr || md) + '）')
     : (sk.status === 'today' ? '预计今日秒杀'
     : (sk.status === 'pending' ? '今日暂常规价（晚场或轮空）'
-    : (sk.status === 'missed' ? '今日实测未开秒杀'
-    : (sk.status === 'tomorrow' ? '预计明日秒杀 ('+sk.targetDate.slice(5)+')'
-    : ('预计 '+sk.eta+' 天后秒杀 ('+sk.targetDate.slice(5)+')')))));
+    : (sk.status === 'missed' ? ('今日未开 → 下轮 ' + md)
+    : (sk.status === 'tomorrow' ? ('预计明日秒杀 (' + md + ')')
+    : ('预计 ' + sk.eta + ' 天后秒杀 (' + md + ')')))))));
+  var tgtPrice = num(sk.realSeckillPrice) !== null ? sk.realSeckillPrice
+    : (num(sk.officialPrice) !== null ? sk.officialPrice : sk.estSeckillPrice);
+  var hasCouponReal = (sk.status === 'active' && num(sk.officialPrice) !== null && num(tgtPrice) !== null && tgtPrice < sk.officialPrice - 0.05);
+  var tgtLbl = hasCouponReal ? '券后真实到手价'
+    : (num(sk.officialPrice) !== null ? (sk.status === 'active' ? '秒杀价' : '官方预告价') : '预计秒杀价');
   return '<div class="skbanner">'
     + '<span class="skst skst-'+sk.status+'">'+stTxt+'</span>'
     + '<span>周期 <b>每 '+sk.period+' 天</b>（近 '+sk.totalGaps+' 次命中 '+sk.exactHits+' 次 · '+sk.confidence+'置信度'
     + (sk.qtyRatio >= 1.2 ? (' · 销量 '+fx(sk.qtyRatio,1)+'×') : '') + '）</span>'
-    + (sk.probeVerified ? '<span class="skver">商品页秒杀已验证</span>' : '')
-    + '<span>常规价 <b>'+money(sk.normalPrice)+'</b> → 预计秒杀价 <b class="down">'+money(sk.estSeckillPrice)+'</b>（'+fx(sk.dropPct,1)+'%）</span>'
-    + (sk.status === 'active' || sk.status === 'missed' ? ('<span>下次周期 <b>'+sk.nextDate.slice(5)+'</b></span>') : '')
+    + (sk.probeVerified ? '<span class="skver">商品页已验证</span>' : '')
+    + '<span>常规价 <b>'+money(sk.normalPrice)+'</b> → '+tgtLbl+' <b class="down">'+money(tgtPrice)+'</b>'
+    + (sk.probeCoupon && sk.status === 'active' ? (' <span class="pwbadge pb-coupon">'+esc(sk.probeCoupon)+'</span>') : '')
+    + (hasCouponReal ? ('（秒杀标价 '+money(sk.officialPrice)+'）') : '')
+    + '（'+fx(sk.dropPct,1)+'%）</span>'
+    + '<span>下轮周期 <b>'+esc((sk.nextDate||'').slice(5))+'</b></span>'
     + '</div>';
 }
 
@@ -4556,15 +4961,18 @@ function drawChartOn(box, isModal, baseDays, basePrices, baseQtys, avgPrice, sk,
         realPrices.push(null);
         coupons.push('');
         qtys.push(null);
-        predSeries.push(sk.futureDates.indexOf(ndStr) >= 0 ? sk.estSeckillPrice : null);
+        predSeries.push(sk.futureDates.indexOf(ndStr) >= 0
+          ? ((ndStr === sk.targetDate && num(sk.officialPrice) !== null) ? sk.officialPrice : sk.estSeckillPrice)
+          : null);
       }
     }
     sk.futureDates.forEach(function(fd){
       var idx = allDays.indexOf(fd);
       if(idx >= 0){
         if(fd > lastDayStr){
-          markLines.push({xAxis: idx, lineStyle:{type:'dashed', color:'#e07a38', width:1.5},
-            label:{formatter:'预计秒杀 '+fd.slice(5), position:'insideEndTop', fontSize:10, color:'#c4511a'}});
+          var isOffPrev = (fd === sk.targetDate && (sk.status === 'preview' || sk.status === 'preview_today'));
+          markLines.push({xAxis: idx, lineStyle:{type: isOffPrev ? 'solid' : 'dashed', color:'#e07a38', width:1.5},
+            label:{formatter:(isOffPrev ? '官方预告 ' : '预计秒杀 ') + fd.slice(5), position:'insideEndTop', fontSize:10, color:'#c4511a'}});
         }
       }
     });
@@ -4774,11 +5182,20 @@ function loadForecast(acc){
         + '（高置信 <b>' + cnt(sm.high) + '</b> 个 · 商品页已验证 <b>' + cnt(sm.verified) + '</b> 个'
         + (sm.paused ? (' · 已剔除近期改价 <b>' + cnt(sm.paused) + '</b> 个') : '') + '）'
         + '　今日 <b class="down">' + cnt(sm.today) + '</b> 个（进行中 ' + cnt(sm.active) + '）'
-        + ' · 明日 <b>' + cnt(sm.tomorrow) + '</b> 个';
+        + ' · 明日 <b style="color:#b45309">' + cnt(sm.tomorrow) + '</b> 个'
+        + (sm.tomorrowPreview ? ('（官方预告已出 ' + cnt(sm.tomorrowPreview) + '）') : '');
       var tb = $('tabBadgeSk');
       if(tb){
-        tb.textContent = sm.today ? ('今日 ' + sm.today) : String(sm.total || 0);
-        tb.className = 'pill' + (sm.today ? ' hot' : '');
+        if(sm.today){
+          tb.textContent = '今日 ' + sm.today + (sm.tomorrow ? (' · 明' + sm.tomorrow) : '');
+          tb.className = 'pill hot';
+        } else if(sm.tomorrow){
+          tb.textContent = '明日 ' + sm.tomorrow;
+          tb.className = 'pill hot';
+        } else {
+          tb.textContent = String(sm.total || 0);
+          tb.className = 'pill';
+        }
       }
       renderForecast();
     })
@@ -4791,11 +5208,14 @@ function renderForecast(){
   cal.innerHTML = (SK.calendar || []).map(function(c, idx){
     var on = (SK_DAY === c.day) ? ' on' : '';
     var td = (idx === 0) ? ' today' : '';
+    var subBits = [];
+    if(idx === 0 && c.activeCount) subBits.push('进行中 ' + c.activeCount);
+    if(c.previewCount) subBits.push('<span style="color:#b45309;font-weight:600">预告已出 ' + c.previewCount + '</span>');
+    subBits.push('高置信 ' + cnt(c.highCount));
     return '<button type="button" class="skday'+on+td+'" onclick="PW.skDay(\''+esc(c.day)+'\')">'
       + '<div class="top"><b>'+esc(c.label)+'</b><span>'+esc(c.md)+' '+esc(c.weekday)+'</span></div>'
       + '<div class="cnt">'+cnt(c.count)+'<span>个</span></div>'
-      + '<div class="sub">'+(idx===0 && c.activeCount ? ('进行中 '+c.activeCount+' · ') : '')
-      + '高置信 '+cnt(c.highCount)+'</div></button>';
+      + '<div class="sub">'+subBits.join(' · ')+'</div></button>';
   }).join('');
 
   var kw = ($('pwSkSearch') ? $('pwSkSearch').value : '').trim();
@@ -4808,7 +5228,33 @@ function renderForecast(){
     if(SK_FILTER === 'verified' && !x.probeVerified) return false;
     if(kw && !_matchQ(String(x.skuId) + ' ' + String(x.itemName), kw)) return false;
     return true;
-  });
+  }).slice();
+
+  // 默认按临近时间（eta 升序 → 进行中/官方预告优先 → 结束/开场时刻）排序，也支持点表头切换
+  var realP = function(x){
+    if(num(x.realSeckillPrice) !== null) return x.realSeckillPrice;
+    if(num(x.officialPrice) !== null) return x.officialPrice;
+    return num(x.estSeckillPrice);
+  };
+  if(SK_SORT && (SK_SORT.k !== 'eta' || SK_SORT.d !== 1)){
+    list.sort(function(a, b){
+      var ka = 0, kb = 0;
+      if(SK_SORT.k === 'eta'){
+        ka = Number(a.eta || 0); kb = Number(b.eta || 0);
+      } else if(SK_SORT.k === 'dropPct'){
+        ka = Number(a.dropPct || 0); kb = Number(b.dropPct || 0);
+      } else if(SK_SORT.k === 'spread'){
+        var pa = realP(a), pb = realP(b);
+        ka = (pa !== null && num(a.supplyGross) !== null) ? (pa - a.supplyGross) : 99999;
+        kb = (pb !== null && num(b.supplyGross) !== null) ? (pb - b.supplyGross) : 99999;
+      } else if(SK_SORT.k === 'period'){
+        ka = Number(a.period || 99); kb = Number(b.period || 99);
+      }
+      if(ka !== kb) return (ka - kb) * SK_SORT.d;
+      return (Number(a.eta || 0) - Number(b.eta || 0)) || ((Number(b.amt || 0)) - (Number(a.amt || 0)));
+    });
+  }
+
   var cntEl = $('pwSkCount');
   if(cntEl){
     cntEl.textContent = '显示 ' + list.length + ' / ' + (SK.rows || []).length + ' 个'
@@ -4818,68 +5264,130 @@ function renderForecast(){
     box.innerHTML = '<div class="pwempty">当前筛选条件下没有符合的周期秒杀 SKU。</div>';
     return;
   }
-  box.innerHTML = '<div class="tblwrap long" style="margin-top:10px"><table><thead><tr>'
+  var arw = function(k){ return SK_SORT.k === k ? (SK_SORT.d > 0 ? ' ↑' : ' ↓') : ''; };
+  box.innerHTML = '<div class="tblwrap long" style="margin-top:10px"><table class="sktbl"><thead><tr>'
     + '<th class="l noSort">商品</th>'
-    + '<th class="l noSort">预测状态</th>'
-    + '<th class="l noSort">周期规律与依据</th>'
-    + '<th class="n noSort">常规价 / 预计秒杀价</th>'
-    + '<th class="l noSort">今日前台实测</th>'
+    + '<th class="l" style="cursor:pointer" onclick="PW.skSort(\'eta\')" title="默认按最近一场秒杀的临近时间由近到远排序">状态 / 最近场次' + arw('eta') + '</th>'
+    + '<th class="n" style="cursor:pointer" onclick="PW.skSort(\'dropPct\')" title="优先展示真实券后到手价，点击按相对常规价降幅排序">真实到手 / 秒杀价' + arw('dropPct') + '</th>'
+    + '<th class="n" style="cursor:pointer" onclick="PW.skSort(\'spread\')" title="按真实到手价 - 采购价排序，负数倒挂越靠前">采购 / 价差' + arw('spread') + '</th>'
+    + '<th class="l" style="cursor:pointer" onclick="PW.skSort(\'period\')" title="点击按周期天数排序">周期规律与依据' + arw('period') + '</th>'
     + '<th class="l noSort">近期历史秒杀日</th>'
-    + '<th class="n noSort">下次周期</th>'
     + '</tr></thead><tbody>'
     + list.map(function(x){
         var img = x.img ? '<img src="'+esc(x.img)+'" alt="" loading="lazy">' : '<span class="pwph"></span>';
-        var stLbl = x.status === 'active' ? (x.probeSeckill ? '实测秒杀中' : '今日已降价')
+        var psk = x.probeSeckill || null;
+        var tMd = (x.targetDate || '').slice(5);
+        var nMd = (x.nextDate || '').slice(5);
+
+        // 1) 状态 / 最近场次（紧凑两行：徽章 + 场次日期；副行动态倒计时 + 下轮周期）
+        var stPill = x.status === 'active' ? '秒杀中'
+          : (x.status === 'preview_today' ? '今日预告'
+          : (x.status === 'preview' ? '明日预告'
           : (x.status === 'today' ? '预计今日'
-          : (x.status === 'pending' ? '今日暂常规价'
-          : (x.status === 'missed' ? '今日实测未开'
-          : (x.status === 'tomorrow' ? ('明日 ' + x.targetDate.slice(5))
-          : (x.eta + '天后 ' + x.targetDate.slice(5))))));
-        var chips = (x.historyDips || []).map(function(h){
-          var isTd = (h.day === SK.today);
-          return '<span class="skchip'+(isTd?' today':'')+'" title="'+esc(h.day)+' 前台价 '+money(h.price)+'（'+fx(h.dropPct,1)+'%）">'
-            + esc(h.day.slice(5)) + '</span>';
-        }).join('');
-        var showP = num(x.probePrice) !== null ? x.probePrice
-                  : (num(x.todayPrice) !== null ? x.todayPrice
-                  : (num(x.latestPrice) !== null ? x.latestPrice : x.normalPrice));
-        var liveHtml = '';
-        if(x.probeSeckill){
-          var skp = num(x.probeSeckill.price) !== null ? x.probeSeckill.price : x.probePrice;
-          var rem = x.probeSeckill.remainSeconds ? (' · 剩' + fx(x.probeSeckill.remainSeconds / 3600, 1) + 'h') : '';
-          liveHtml = '<span class="pwbadge pb-seckill">秒杀 ' + money(skp) + '</span>'
-            + '<div class="pwsub">商品页已实测' + rem + '</div>';
-        } else if(num(x.probePrice) !== null){
-          liveHtml = '<span class="pwcur">' + money(x.probePrice) + '</span>'
-            + '<div class="pwsub">商品页实测（无秒杀）</div>';
-        } else if(num(x.todayPrice) !== null){
-          var dropToday = x.normalPrice ? ((x.todayPrice - x.normalPrice) / x.normalPrice * 100) : 0;
-          liveHtml = '<span class="pwcur'+(dropToday <= -3.5 ? ' down' : '')+'">' + money(x.todayPrice) + '</span>'
-            + (x.eta === 0 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验是否开秒杀">核验</button>' : '')
-            + '<div class="pwsub">商智实时 · ' + cnt(x.todayQty) + '件'
-            + (dropToday <= -3.5 ? (' (' + fx(dropToday, 1) + '%)') : ' (常规价)') + '</div>';
-        } else {
-          liveHtml = '<span class="flat">今日暂无成交</span>'
-            + (x.eta === 0 ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验是否开秒杀">核验</button>' : '');
+          : (x.status === 'pending' ? '暂常规价'
+          : (x.status === 'missed' ? '今日轮空'
+          : (x.status === 'tomorrow' ? '预计明日' : '周期预测'))))));
+        var dtTxt = x.eta === 0 ? ('今天 ' + tMd)
+          : (x.eta === 1 ? ('明天 ' + tMd)
+          : (x.eta === 2 ? ('后天 ' + tMd)
+          : (x.eta + '天后 ' + tMd)));
+        var dtCls = x.eta === 0 ? ' down' : '';
+        var dtStyle = x.eta === 1 ? ' style="color:#b45309"' : '';
+        var remTxt = skRemainTxt(psk);
+        var sessSubBits = [];
+        if(psk && psk.on && remTxt) sessSubBits.push(remTxt);
+        else if(psk && psk.upcoming){
+          if(x.previewStartStr) sessSubBits.push(x.previewStartStr + ' 开');
+          if(remTxt) sessSubBits.push(remTxt);
+        } else if(x.missedToday){
+          sessSubBits.push('今日实测未开');
         }
+        sessSubBits.push('下轮 ' + nMd);
+        var needProbeBtn = !psk && x.eta <= 1;
+        var sessHtml = '<div class="sksess-row"><span class="skst skst-'+x.status+'">'+stPill+'</span>'
+          + '<span class="sksess-dt'+dtCls+'"'+dtStyle+'>'+esc(dtTxt)+'</span>'
+          + (needProbeBtn ? '<button type="button" class="skprobe-mini" data-sku="'+esc(x.skuId)+'" onclick="event.stopPropagation();PW.probeOne(this)" title="打开京东商品页实时核验秒杀或明日预告">核验</button>' : '')
+          + '</div><div class="pwsub">' + esc(sessSubBits.join(' · ')) + '</div>';
+
+        // 2) 真实到手 / 秒杀价（直接把真正消费者到手价放最大最醒目位置！）
+        var mainP = realP(x);
+        var offP = num(x.officialPrice);
+        var curP = num(x.curRealPrice) !== null ? x.curRealPrice : num(x.probePrice);
+        var hasCpn = !!(x.probeCoupon && x.status === 'active');
+        var hasLowerCoupon = (x.status === 'active' && offP !== null && mainP !== null && mainP < offP - 0.05);
+        var tagHtml = '';
+        if(x.status === 'active'){
+          if(hasCpn) tagHtml = '<span class="pwbadge pb-coupon" style="margin-left:4px">'+esc(x.probeCoupon)+'</span>';
+          else if(hasLowerCoupon) tagHtml = '<span class="pwbadge pb-coupon" style="margin-left:4px">券后到手</span>';
+          else if(offP !== null) tagHtml = '<span class="skprice-tag sktag-off">秒杀价</span>';
+          else tagHtml = '<span class="skprice-tag sktag-off">已降价</span>';
+        } else if(x.status === 'preview' || x.status === 'preview_today'){
+          tagHtml = '<span class="skprice-tag sktag-pre">预告价</span>';
+        } else {
+          tagHtml = '<span class="skprice-tag sktag-est">预计</span>';
+        }
+        var priceSubBits = [];
+        if(hasLowerCoupon){
+          priceSubBits.push('秒杀标价 ' + money(offP));
+        } else if(x.status !== 'active' && curP !== null){
+          priceSubBits.push('当前 ' + money(curP) + (x.probeCoupon ? (' ' + x.probeCoupon) : ''));
+        } else if(x.status !== 'active' && num(x.todayPrice) !== null){
+          priceSubBits.push('今日均 ' + money(x.todayPrice));
+        }
+        priceSubBits.push('常规 ' + money(x.normalPrice) + ' (' + fx(x.dropPct, 1) + '%)');
+        var priceColor = (x.status === 'preview' || x.status === 'preview_today') ? ' style="color:#b45309"' : '';
+        var priceCls = (x.status === 'preview' || x.status === 'preview_today') ? 'skprice-main' : 'skprice-main down';
+        var priceHtml = '<div><span class="'+priceCls+'"'+priceColor+'>'+money(mainP)+'</span>'+tagHtml+'</div>'
+          + '<div class="pwsub">' + esc(priceSubBits.join(' · ')) + '</div>';
+
+        // 3) 采购 / 价差（严格用真实到手价 - 采购价，真实倒挂一目了然！）
+        var sup = num(x.supplyGross);
+        var supHtml = '<span class="flat">—</span>';
+        if(sup !== null && sup > 0){
+          var spDiff = mainP !== null ? Number((mainP - sup).toFixed(2)) : null;
+          if(spDiff !== null && spDiff < 0){
+            supHtml = '<span>' + money(sup) + '</span>'
+              + '<div class="pwsub"><span class="pwbadge pb-invert" title="真实到手价低于采购价，采销亏本补贴">倒挂 ' + fx(spDiff, 2) + '元</span></div>';
+          } else if(spDiff !== null){
+            supHtml = '<span>' + money(sup) + '</span>'
+              + '<div class="pwsub">差 +' + fx(spDiff, 2) + '元</div>';
+          } else {
+            supHtml = '<span>' + money(sup) + '</span>';
+          }
+        }
+
+        // 4) 周期规律与依据（单行主标不折行）
         var evSub = [];
         if(x.qtyRatio >= 1.2) evSub.push('销量 ' + fx(x.qtyRatio, 1) + '×');
-        if(x.dipSpreadPct !== null && x.dipSpreadPct !== undefined) evSub.push('低价波动 ±' + fx(x.dipSpreadPct, 1) + '%');
+        if(x.dipSpreadPct !== null && x.dipSpreadPct !== undefined) evSub.push('波动 ±' + fx(x.dipSpreadPct, 1) + '%');
+        var cycHtml = '<div><b>每 '+x.period+' 天</b>'
+          + '<span class="skconf '+(x.confidence==='高'?'skconf-hi':'skconf-mid')+'">'+x.confidence+' '+x.exactHits+'/'+x.totalGaps+'</span>'
+          + (x.probeVerified ? '<span class="skver" title="商品页已验证京东秒杀/官方预告：'+esc((x.probeDates||[]).join('、') || tMd)+'">已验证</span>' : '')
+          + '</div>'
+          + (evSub.length ? '<div class="pwsub">'+evSub.join(' · ')+'</div>' : '');
+
+        // 5) 近期历史秒杀日（固定单行横排最近 5 次，彻底杜绝竖向堆叠）
+        var recDips = (x.historyDips || []).slice(-5);
+        var chips = recDips.map(function(h){
+          var isTd = (h.day === SK.today);
+          return '<span class="skchip'+(isTd?' today':'')+'" title="'+esc(h.day)+' 商智均价 '+money(h.price)+'（'+fx(h.dropPct,1)+'%）">'
+            + esc(h.day.slice(5)) + '</span>';
+        }).join('');
+
+        var copyP = (x.status === 'active' && mainP !== null) ? mainP
+                  : (curP !== null ? curP
+                  : (num(x.todayPrice) !== null ? x.todayPrice
+                  : (num(x.latestPrice) !== null ? x.latestPrice : x.normalPrice)));
+
         return '<tr class="pwrow" data-sku="'+esc(x.skuId)+'" onclick="PW.openModal(\''+esc(x.skuId)+'\')">'
-          + '<td class="l"><div class="pwsku">'+copyBtn(x.skuId, x.itemName, showP)+img
+          + '<td class="l sk-nm-cell"><div class="pwsku">'+copyBtn(x.skuId, x.itemName, copyP)+watchBtn(x.skuId)+img
             + '<div><div class="nm" title="'+esc(x.itemName)+'">'+esc(shortName(x.itemName)||x.skuId)+'</div>'
             + '<div class="id">'+skuLink(x.skuId)+'</div></div></div></td>'
-          + '<td class="l"><span class="skst skst-'+x.status+'">'+stLbl+'</span></td>'
-          + '<td class="l"><b>每 '+x.period+' 天</b>'
-            + '<span class="skconf '+(x.confidence==='高'?'skconf-hi':'skconf-mid')+'">'+x.confidence+' ('+x.exactHits+'/'+x.totalGaps+')</span>'
-            + (x.probeVerified ? '<span class="skver" title="历史商品页已验证京东秒杀：'+esc((x.probeDates||[]).join('、'))+'">已验证</span>' : '')
-            + (evSub.length ? '<div class="pwsub">'+evSub.join(' · ')+'</div>' : '')
-            + '</td>'
-          + '<td><span>'+money(x.normalPrice)+'</span> → <span class="pwcur down">'+money(x.estSeckillPrice)+'</span>'
-            + '<div class="pwsub">'+fx(x.dropPct,1)+'% · -'+fx(x.dropYuan,2)+'元</div></td>'
-          + '<td class="l">'+liveHtml+'</td>'
+          + '<td class="l">'+sessHtml+'</td>'
+          + '<td>'+priceHtml+'</td>'
+          + '<td>'+supHtml+'</td>'
+          + '<td class="l">'+cycHtml+'</td>'
           + '<td class="l"><div class="skchips">'+chips+'</div></td>'
-          + '<td><b>'+esc(x.nextDate.slice(5))+'</b></td>'
           + '</tr>';
       }).join('')
     + '</tbody></table></div>';
@@ -5062,25 +5570,34 @@ function qtyRank(j){
     return '<div class="pwrtcol">' + head
       + '<div class="pwrtlist"><table><thead><tr>'
       + '<th class="l noSort">商品</th>'
-      + '<th class="n noSort">今日件数</th><th class="n noSort">昨日同刻</th>'
-      + '<th class="n noSort">变动件数</th><th class="n noSort">变动幅度</th>'
-      + '<th class="n noSort">今日前台价</th></tr></thead><tbody>'
+      + '<th class="n noSort">今日</th><th class="n noSort">昨日</th>'
+      + '<th class="n noSort">变动</th><th class="n noSort">今日价</th>'
+      + '<th class="l noSort">活动图标</th></tr></thead><tbody>'
       + items.map(function(x){
           var r = x.r;
           var front = realPriceOf(r);
           var dcls = x.d > 0 ? 'up' : (x.d < 0 ? 'down' : 'flat');
           var dtxt = (x.d > 0 ? '+' : '') + cnt(x.d);
-          var pct = x.pct !== null ? pctCell(x.pct, '') : '<span class="flat">新增</span>';
-          var tag = priceTags(r);
-          var priceCell = money(front) + (tag ? (' ' + tag) : '');
+          var pctTxt = '';
+          if(x.pct === null){
+            pctTxt = '新增';
+          } else {
+            var ap = Math.abs(x.pct);
+            var arw = x.pct > 0.05 ? '↑ ' : (x.pct < -0.05 ? '↓ ' : '· ');
+            pctTxt = arw + (ap >= 100 ? cnt(Math.round(ap)) : fx(ap, 1)) + '%';
+          }
+          var chgCell = '<span class="delta ' + dcls + '">' + dtxt + '</span>'
+            + '<div class="pwsub">' + pctTxt + '</div>';
+          var tag = priceTags(r) || '<span class="flat">—</span>';
           return '<tr class="pwrow" data-sku="' + esc(r.skuId) + '" onclick="PW.pickSku(this.getAttribute(\'data-sku\'))">'
             + '<td class="l"><div class="pwitemcell">'
             + copyBtn(r.skuId, r.itemName, front) + watchBtn(r.skuId)
             + '<div class="pwitemtxt"><div class="nm" title="' + esc(r.itemName) + '">' + esc(shortName(r.itemName) || r.skuId) + '</div>'
             + '<div class="id">' + skuLink(r.skuId) + '</div></div></div></td>'
-            + '<td>' + cnt(x.q) + '</td><td>' + cnt(x.c) + '</td>'
-            + '<td><span class="' + dcls + '">' + dtxt + '</span></td>'
-            + '<td>' + pct + '</td><td>' + priceCell + '</td></tr>';
+            + '<td><b>' + cnt(x.q) + '</b></td><td>' + cnt(x.c) + '</td>'
+            + '<td>' + chgCell + '</td>'
+            + '<td><span class="pwcur">' + money(front) + '</span></td>'
+            + '<td class="l">' + tag + '</td></tr>';
         }).join('')
       + '</tbody></table></div></div>';
   }
@@ -5768,6 +6285,14 @@ window.PW = {
     SK_DAY = (SK_DAY === d) ? '' : d;
     renderForecast();
   },
+  skSort: function(k){
+    if(SK_SORT.k === k){
+      SK_SORT.d = -SK_SORT.d;
+    } else {
+      SK_SORT = {k: k, d: 1};
+    }
+    renderForecast();
+  },
   renderForecast: renderForecast,
   renderPromo: renderPromo,
   promoFilter: function(f, btn){
@@ -6058,17 +6583,17 @@ window.PW = {
     if(sm && CUR_TAB === 'seckill') sm.textContent = '正在打开京东商品页核验 SKU ' + sid + '（约 5 秒）…';
     msg('正在探寻 SKU ' + sid + ' 的商品页真实到手价（约 5 秒）…');
   },
-  /* 一键核验今日预测的所有秒杀 SKU（走商品页实测，验证是否真的开启秒杀） */
+  /* 一键核验今日与明日秒杀 SKU（京东商品页提前 24 小时挂出明日秒杀预告，一次核验今明两天） */
   probeSeckill: function(){
-    var list = ((SK && SK.rows) || []).filter(function(x){ return x.eta === 0; });
+    var list = ((SK && SK.rows) || []).filter(function(x){ return x.eta <= 1; });
     if(!list.length){
       var sm = $('pwSkMsg');
-      if(sm) sm.textContent = '今日没有待核验的预测秒杀 SKU';
+      if(sm) sm.textContent = '今明两天没有待核验的预测秒杀 SKU';
       return;
     }
     var ids = list.map(function(x){ return x.skuId; }).join(',');
     var sm = $('pwSkMsg');
-    if(sm) sm.textContent = '正在核验今日 ' + list.length + ' 个预测 SKU 的商品页实时价格与秒杀标识…';
+    if(sm) sm.textContent = '正在核验今明两天 ' + list.length + ' 个预测 SKU 的商品页实时秒杀与明日预告…';
     startProbe(ids, true);
   },
   /* 前台查价统一设置弹窗（按天分批查全店 + 油猴 + OpenAPI） */
@@ -6768,9 +7293,9 @@ def price_page(request: Request):
 <!-- 页签 2：秒杀预测 -->
 <div class="pwPane" data-pane="seckill">
   <div class="card" id="pwSkCard">
-    <h2>秒杀周期预测 <span class="tagline">局部 V 型降价 + 销量放量 + 调价拦截 · 点任意行看走势与预测标线</span>
+    <h2>秒杀周期预测 <span class="tagline">局部 V 型降价 + 销量放量 + 官方预告校准 · 按临近场次排序，点任意行看走势</span>
       <button type="button" class="btn sec mini" style="margin-left:auto" onclick="PW.probeSeckill()"
-              title="打开今日预测秒杀 SKU 的京东商品页，实时核验是否真的开启了京东秒杀">核验今日秒杀</button></h2>
+              title="京东商品页会提前 24h 挂出秒杀预告，一键核验今天进行中与明天待开场的秒杀 SKU">核验今明秒杀</button></h2>
     <div class="hint" id="pwSkMsg" style="margin-bottom:0">分析近 60 天价格周期中…</div>
     <div class="skcal" id="pwSkCal"></div>
     <div class="toolbar" id="pwSkFilters" style="margin-top:12px">
@@ -6976,6 +7501,19 @@ def api_price_seckill(account: str | None = None, lookback: int = 60):
         unionprice.attach_history(data.get("rows") or [], data.get("days") or [])
     except Exception:  # noqa: BLE001
         pass
+    try:
+        days_list = data.get("days") or []
+        if days_list:
+            cost_skus = (settings.load_costs(days_list[0], days_list[-1]) or {}).get("skus") or {}
+            for r in data.get("rows") or []:
+                c = cost_skus.get(str(r.get("skuId") or "")) or {}
+                sg = c.get("supplyGross")
+                if sg is not None and sg != "":
+                    v = float(sg)
+                    if v > 0:
+                        r["supplyGross"] = round(v, 2)
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
@@ -7158,25 +7696,42 @@ def api_price(account: str | None = None, start: str = "", end: str = ""):
         return {"ok": False, "error": "区间最长 400 天，请缩小范围"}
     # 价格会随着商智回补/补抓变化，别让浏览器缓存住上一次的结果
     data = pricewatch.build(acc, span[0], span[-1])
-    # 商品页探寻结果：只补齐「最新价就是今天」的行，避免把今天的商品页价贴到历史日
+    # 计算商智最新有价日锚点：连续 2 天以上无商智数据的旧链接保留历史记录，但不贴今天的他店商品页价
+    today_iso = ds.today().isoformat()
+    rows_all = data.get("rows") or []
+    anchor_day = max((str(r.get("latestDay") or "") for r in rows_all), default=today_iso)
+    stale_cutoff = (dt.date.fromisoformat(anchor_day) - dt.timedelta(days=1)).isoformat() if anchor_day else ""
+    data["staleCutoff"] = stale_cutoff
     try:
-        data["probe"] = itemprobe.attach(data.get("rows") or [],
-                                         ds.today().isoformat(),
-                                         only_day_field="latestDay")
+        wl_skus = unionprice.load_watchlist().get("skus") or []
+    except Exception:  # noqa: BLE001
+        wl_skus = []
+    # 商品页探寻结果：查询区间包含今天时，给活跃 SKU（latestDay >= stale_cutoff 或观察池）挂上今日实测
+    try:
+        if span[-1] >= today_iso:
+            data["probe"] = itemprobe.attach(
+                rows_all, today_iso,
+                active_cutoff=stale_cutoff, keep_skus=wl_skus,
+            )
+        else:
+            data["probe"] = itemprobe.attach(
+                rows_all, span[-1],
+                only_day_field="latestDay",
+            )
     except Exception as exc:  # noqa: BLE001
         data["probe"] = {"available": False,
                          "error": f"{type(exc).__name__}: {exc}"[:200]}
-    # 计算商智最新有价日锚点：连续 2 天以上无商智数据的旧链接保留历史记录，但不贴今天的他店商品页价
     try:
-        rows_all = data.get("rows") or []
-        anchor_day = max((str(r.get("latestDay") or "") for r in rows_all), default=ds.today().isoformat())
-        stale_cutoff = (dt.date.fromisoformat(anchor_day) - dt.timedelta(days=1)).isoformat() if anchor_day else ""
-        data["staleCutoff"] = stale_cutoff
-        wl_skus = unionprice.load_watchlist().get("skus") or []
-        data["union"] = unionprice.attach(
-            rows_all, ds.today().isoformat(),
-            active_cutoff=stale_cutoff, keep_skus=wl_skus,
-        )
+        if span[-1] >= today_iso:
+            data["union"] = unionprice.attach(
+                rows_all, today_iso,
+                active_cutoff=stale_cutoff, keep_skus=wl_skus,
+            )
+        else:
+            data["union"] = unionprice.attach(
+                rows_all, span[-1],
+                only_day_field="latestDay",
+            )
         data["realHistory"] = unionprice.attach_history(rows_all, data.get("days") or [])
         data["watchlist"] = wl_skus
     except Exception as exc:  # noqa: BLE001
@@ -8883,6 +9438,84 @@ def api_ai_status():
                 "generatedAt": cur.get("generatedAt"), "model": cur.get("model")})}
 
 
+@app.get("/api/daily-review")
+def api_daily_review(start: str | None = None, end: str | None = None,
+                     accounts: str | None = None):
+    """每日调计划清单（规则层，纯本地）。不传区间则贴本地最近 AI_RANGE_DAYS 天。"""
+    accs = account_list([accounts] if accounts else None)
+    if not (start and end):
+        rng = analyze_ai.local_range(accs)
+        if not rng:
+            return {"ok": False, "error": "本地还没有已抓取的数据"}
+        start, end = rng
+    data = analyze2.build(start=start, end=end, accounts=accs)
+    review = plan_review.build(data)
+    tips = analyze_ai.tips_for_range(analyze_ai.load_tips(), start, end)
+    return {"ok": True, "review": review,
+            "ai": {"running": _daily_ai_state.get("running"),
+                   "error": _daily_ai_state.get("error"),
+                   "advice": (tips or {}).get("advice"),
+                   "validation": (tips or {}).get("validation"),
+                   "generatedAt": (tips or {}).get("generatedAt")},
+            "params": {"start": start, "end": end, "accounts": [a["key"] for a in accs]}}
+
+
+_daily_ai_lock = threading.Lock()
+_daily_ai_state = {"running": False, "startedAt": None, "finishedAt": None,
+                   "error": None, "range": None}
+
+
+def _daily_ai_worker(start: str, end: str, keys: list[str]) -> None:
+    try:
+        accs = [a for a in settings.ad_accounts() if a["key"] in keys]
+        data = analyze2.build(start=start, end=end, accounts=accs)
+        review = plan_review.build(data)
+        plan_review.save(review)
+        out = analyze_ai.run_daily(review, data)
+        analyze_ai.save_tips(out)
+        v = out.get("validation") or {}
+        with _daily_ai_lock:
+            _daily_ai_state.update({"running": False, "finishedAt": settings.now_iso(),
+                                    "error": None})
+        _log_progress(f"今日 AI 调计划完成：{v.get('n_plan_changes', 0)} 条动作，"
+                      f"校验{'通过' if v.get('ok') else '有问题'}")
+    except Exception as exc:  # noqa: BLE001
+        with _daily_ai_lock:
+            _daily_ai_state.update({"running": False, "finishedAt": settings.now_iso(),
+                                    "error": f"{type(exc).__name__}: {exc}"})
+        _log_progress(f"今日 AI 调计划失败：{type(exc).__name__}: {exc}")
+
+
+@app.get("/api/daily-review/ai/status")
+def api_daily_review_ai_status():
+    with _daily_ai_lock:
+        st = dict(_daily_ai_state)
+    return {"ok": True, **st}
+
+
+@app.post("/api/daily-review/ai")
+def api_daily_review_ai(start: str | None = None, end: str | None = None,
+                        accounts: str | None = None):
+    """手动生成／更新「今日 AI 调计划」（后台线程，约 1~2 分钟）。"""
+    if not settings.AI_ENABLED:
+        return {"ok": False, "error": "AI 已禁用（JD_AI_ENABLED=0）"}
+    accs = account_list([accounts] if accounts else None)
+    if not (start and end):
+        rng = analyze_ai.local_range(accs)
+        if not rng:
+            return {"ok": False, "error": "本地还没有已抓取的数据"}
+        start, end = rng
+    keys = [a["key"] for a in accs]
+    with _daily_ai_lock:
+        if _daily_ai_state.get("running"):
+            return {"ok": False, "error": "已有 AI 调计划任务在运行"}
+        _daily_ai_state.update({"running": True, "startedAt": settings.now_iso(),
+                                "finishedAt": None, "error": None, "range": [start, end]})
+    threading.Thread(target=_daily_ai_worker, args=(start, end, keys),
+                     name="daily-review-ai", daemon=True).start()
+    return {"ok": True, "range": [start, end]}
+
+
 @app.post("/api/ai/run")
 def api_ai_run(start: str | None = None, end: str | None = None,
                accounts: str | None = None):
@@ -10049,8 +10682,13 @@ class AiRunner:
                     industry.wait_for(ind_res["missing"], start, end, timeout=300)
                 data = analyze2.build(start=start, end=end,
                                       accounts=[a for a in settings.ad_accounts() if a["key"] in keys])
-                job.emit("phase", "数据就绪（保本线 / 词分层 / 定向缺口已算好），交给模型套方法论判断…")
-                out = analyze_ai.analyze_data(data, None, on_event=job.emit)
+                job.emit("phase", "先按保本 ROI / 预算利用率 / SKU 结构算出今日调计划清单…")
+                review = plan_review.build(data)
+                review_path, review_md = plan_review.save(review)
+                _log_progress(f"每日调计划已生成：P0 {review['kpis']['p0']} / "
+                              f"P1 {review['kpis']['p1']} 条 -> {review_path.name}")
+                job.emit("phase", "数据就绪（保本线 / 调计划清单已算好），交给模型套方法论判断…")
+                out = analyze_ai.analyze_data(data, None, on_event=job.emit, review=review)
                 job.emit("phase", "生成完成，正在落盘…")
                 path, md = analyze_ai.save(out)
                 ok = not (out.get("validation") or {}).get("issues")
@@ -11350,6 +11988,47 @@ def _spawn_pop_orders(delay: int = 0) -> None:
     threading.Thread(target=_work, name="pop-orders", daemon=True).start()
 
 
+def _daily_review_job():
+    """每天 16:00：对「本地已抓到的数据」出调计划清单 + 轻量 AI 复盘。
+
+    与凌晨夜间任务的区别：夜间任务是**抓数**，这里是**看计划、给建议**。
+    顺序：规则层先落盘（data/daily_review.json/.md），再让 AI 按清单写成可执行动作
+    （data/daily_tips.json/.md）；模型失败也不影响规则清单可用。
+    """
+    if not settings.DAILY_REVIEW_ENABLED:
+        return
+    if scrape_day.is_running():
+        _log_progress("每日调计划：抓取任务进行中，本次跳过（避免用半截数据下结论）")
+        return
+    rng = analyze_ai.local_range(settings.ad_accounts())
+    if not rng:
+        _log_progress("每日调计划：本地没有已抓取的数据，跳过")
+        return
+    start, end = rng
+    try:
+        data = analyze2.build(start=start, end=end, accounts=settings.ad_accounts())
+        review = plan_review.build(data)
+        p, md = plan_review.save(review)
+        k = review.get("kpis") or {}
+        _log_progress(f"每日调计划已生成（{start} ~ {end}）：P0 {k.get('p0', 0)} / "
+                      f"P1 {k.get('p1', 0)} 条 -> {p.name}")
+    except Exception as exc:  # noqa: BLE001
+        _log_progress(f"每日调计划生成失败：{type(exc).__name__}: {exc}")
+        return
+    if not (settings.AI_ENABLED and settings.DAILY_REVIEW_AI):
+        return
+    try:
+        _log_progress("每日调计划：AI 正在按清单写可执行动作…")
+        out = analyze_ai.run_daily(review, data)
+        tp, tmd = analyze_ai.save_tips(out)
+        v = out.get("validation") or {}
+        _log_progress(f"每日调计划 AI 复盘完成：{v.get('n_plan_changes', 0)} 条动作，"
+                      f"校验{'通过' if v.get('ok') else '有问题'}，告警 {len(v.get('warnings', []))} 条 "
+                      f"-> {tp.name}")
+    except Exception as exc:  # noqa: BLE001
+        _log_progress(f"每日调计划 AI 复盘失败（规则清单仍可用）：{type(exc).__name__}: {exc}")
+
+
 def _nightly_job():
     """回刷最近 REFRESH_DAYS 天，并补齐停机期间的空洞。"""
     # POP 店订单是独立口径，和广告抓取互不影响，先起线程再跑广告回刷
@@ -11461,7 +12140,7 @@ def _sz_retry_loop() -> None:
     while True:
         time.sleep(300)
         try:
-            if not (settings.SZ_RETRY_ENABLED or settings.SZ_RT_ENABLED or settings.ACTIVITY_RT_ENABLED):
+            if not (settings.SZ_RETRY_ENABLED or settings.SZ_RT_ENABLED or activity.get_auto_realtime()):
                 continue
             now = dt_now()
             if not (settings.SZ_RETRY_START_HOUR <= now.hour <= settings.SZ_RETRY_END_HOUR):
@@ -11474,8 +12153,8 @@ def _sz_retry_loop() -> None:
                 wres = unionprice.start_watchlist_sync(log=_log_progress)
                 if not wres.get("ok"):
                     _log_progress(f"观察池自动查价未启动：{wres.get('error')}")
-            # ①.8 团长诊断今日实时自动刷新（默认白天每 60 分钟一次，按账号独立加锁）
-            if (settings.ACTIVITY_RT_ENABLED
+            # ①.8 团长诊断今日实时自动刷新（默认关闭、推荐手动按需刷新；若用户开启则白天按间隔执行）
+            if (activity.get_auto_realtime()
                     and not activity.runtime_status().get("active")
                     and time.time() - _sz_retry_state.get("act_rt_at", 0.0)
                     >= settings.ACTIVITY_RT_INTERVAL):
@@ -11641,6 +12320,15 @@ def _startup():
                                         timezone=settings.TZ),
                             id="midmonth", replace_existing=True,
                             max_instances=1, coalesce=True, misfire_grace_time=21600)
+            if settings.DAILY_REVIEW_ENABLED:
+                # 每天 16:00 看计划：规则层清单 + AI 复盘（与凌晨抓数解耦）
+                from apscheduler.triggers.cron import CronTrigger
+                sch.add_job(_daily_review_job,
+                            CronTrigger(hour=settings.DAILY_REVIEW_HOUR,
+                                        minute=settings.DAILY_REVIEW_MINUTE,
+                                        timezone=settings.TZ),
+                            id="daily-review", replace_existing=True,
+                            max_instances=1, coalesce=True, misfire_grace_time=7200)
             sch.start()
             app.state.scheduler = sch
             _t, _off = _schedule_target()
@@ -11659,6 +12347,11 @@ def _startup():
                 print(f"[webapp] 月中复盘已启动：每月 {settings.MIDMONTH_DAY} 号 "
                       f"{settings.MIDMONTH_HOUR:02d}:{settings.MIDMONTH_MINUTE:02d} "
                       f"统计本月 1 号 ~ 昨天（{settings.TZ}）", flush=True)
+            if settings.DAILY_REVIEW_ENABLED:
+                print(f"[webapp] 每日调计划已启动：每天 "
+                      f"{settings.DAILY_REVIEW_HOUR:02d}:{settings.DAILY_REVIEW_MINUTE:02d} "
+                      f"看计划给建议（AI 复盘{'开' if settings.DAILY_REVIEW_AI else '关'}，{settings.TZ}）",
+                      flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[webapp] 调度启动失败：{exc}", flush=True)
         if settings.SZ_RETRY_ENABLED:

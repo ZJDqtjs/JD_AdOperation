@@ -44,37 +44,76 @@ def load(src: Path) -> list[dict]:
     return items
 
 
-def write_md(accs: list[dict], daily: list[dict], begin: str, end: str, path: Path) -> None:
+def write_md(snap: dict, path: Path) -> None:
+    begin, end = snap["begin"], snap["end"]
+    groups = snap["groups"]
+    totals = snap["totals"]
+    ds = snap["daily_split"]
+    ds_cols = ds["columns"]
+    ds_by_day = ds["by_day"]
+    ds_totals = ds["totals"]
+
     L = [f"# 账号广告费流水表（{begin} ~ {end}）", "",
-         "> 充值 / 消费柱状图见同名 `.html`（绿上红下、上下独立刻度），"
+         "> 充值 / 划入 / 消费柱状图见同名 `.html`（绿上红下、上下独立刻度、总图已去重），"
          "或打开网页 `/cashflow`。", "",
-         "## 一、账号汇总", "",
-         "| 账号 | 账户ID | 当前余额 | 期初余额 | 充值 | 消费 | 现金/红包 | 日均消费 | 可撑天数 |",
-         "|---|---|---:|---:|---:|---:|---|---:|---:|"]
-    for a in accs:
-        L.append(f"| {a['label']} | {a['account_id']} | {a['cash_balance']:,.2f} | "
-                 f"{a['begin_balance']:,.2f} | {a['recharge_sum']:,.2f} | "
-                 f"{a['consume_sum']:,.2f} | {a['cash_cost']:,.2f}/{a['award_cost']:,.2f} | "
-                 f"{a['day_avg']:,.2f} | {a['cover_days'] if a['cover_days'] is not None else '—'} |")
-    L.append(f"| **合计** | | **{sum(a['cash_balance'] for a in accs):,.2f}** | "
-             f"**{sum(a['begin_balance'] for a in accs):,.2f}** | "
-             f"**{sum(a['recharge_sum'] for a in accs):,.2f}** | "
-             f"**{sum(a['consume_sum'] for a in accs):,.2f}** | | | |")
-    L += ["", "## 二、每日消费（按账号）", "",
-          "| 日期 | " + " | ".join(a["label"] for a in accs) + " | 合计 |",
-          "|---|" + "---:|" * (len(accs) + 1)]
-    byday: dict[str, dict[str, float]] = defaultdict(dict)
-    for r in daily:
-        if r["consume"]:
-            byday[r["date"]][r["account"]] = r["consume"]
-    for day in sorted(byday):
-        vals = [byday[day].get(a["account"], 0) for a in accs]
+         "## 一、账号汇总（按资金户分层 · 合计已去重）", "",
+         "| 账号 / 资金户 | 层级 | 账户ID | 当前余额 | 期初余额 | 充值/划入 | 消费 | 对账差额 | 日均消费 | 可撑天数 |",
+         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for g in groups:
+        if g["kind"] == "group":
+            p = g["parent"]
+            gap = f"{p['reconcile_gap']:+,.2f}" if p.get("reconcile_gap") else "0.00"
+            cv = f"{p['group_cover_days']:g}" if p.get("group_cover_days") is not None else "—"
+            L.append(f"| **{p['label']}** | 资金户总账 | {p['account_id']} | "
+                     f"{p['group_cash_balance']:,.2f} | {p['begin_balance']:,.2f} | "
+                     f"{p['recharge_sum']:,.2f} | {p['consume_sum']:,.2f} | {gap} | "
+                     f"{p['day_avg']:,.2f} | {cv} |")
+            sl = p["self_slice"]
+            sb = f"{sl['begin_balance']:,.2f}" if sl.get("begin_balance") is not None else "—"
+            sc = f"{sl['cover_days']:g}" if sl.get("cover_days") is not None else "—"
+            sa = f"{sl['alloc_net']:,.2f}" if p.get("has_merchant_assign") else "—"
+            L.append(f"| └ {sl['label']} | 主投余量 | {sl['account_id']} | "
+                     f"{sl['cash_balance']:,.2f} | {sb} | {sa} | "
+                     f"{sl['consume_sum']:,.2f} | — | {sl['day_avg']:,.2f} | {sc} |")
+            for c in g["children"]:
+                cin = c.get("alloc_net") if (c.get("has_merchant_assign") or c.get("alloc_net")) else c["recharge_sum"]
+                ccv = f"{c['cover_days']:g}" if c.get("cover_days") is not None else "—"
+                L.append(f"| └ {c['label']} | 子账号 | {c['account_id']} | "
+                         f"{c['cash_balance']:,.2f} | {c['begin_balance']:,.2f} | "
+                         f"{cin:,.2f} | {c['consume_sum']:,.2f} | — | "
+                         f"{c['day_avg']:,.2f} | {ccv} |")
+        else:
+            a = g["account"]
+            gap = f"{a['reconcile_gap']:+,.2f}" if a.get("reconcile_gap") else "—"
+            cv = f"{a['cover_days']:g}" if a.get("cover_days") is not None else "—"
+            L.append(f"| {a['label']} | 独立账号 | {a['account_id']} | "
+                     f"{a['cash_balance']:,.2f} | {a['begin_balance']:,.2f} | "
+                     f"{a['recharge_sum']:,.2f} | {a['consume_sum']:,.2f} | {gap} | "
+                     f"{a['day_avg']:,.2f} | {cv} |")
+
+    tgap = f"{totals['reconcile_gap']:+,.2f}" if totals.get("reconcile_gap") else "0.00"
+    tcv = f"{totals['cover_days']:g}" if totals.get("cover_days") is not None else "—"
+    L.append(f"| **全公司合计（去重）** | 顶层汇总 | | **{totals['cash']:,.2f}** | "
+             f"**{totals['begin']:,.2f}** | **{totals['recharge']:,.2f}** | "
+             f"**{totals['consume']:,.2f}** | **{tgap}** | "
+             f"**{totals['day_avg']:,.2f}** | **{tcv}** |")
+
+    L += ["", "## 二、每日消费（按消耗日归属 · 主投已扣减子号）", "",
+          "| 日期 | " + " | ".join(col["label"] for col in ds_cols) + " | 合计（去重） |",
+          "|---|" + "---:|" * (len(ds_cols) + 1)]
+    for day in sorted(ds_totals):
+        tot = ds_totals[day]
+        if not tot:
+            continue
+        rmap = ds_by_day.get(day) or {}
+        vals = [rmap.get(col["key"]) or 0.0 for col in ds_cols]
         L.append(f"| {day} | " + " | ".join(f"{v:,.2f}" if v else "—" for v in vals) +
-                 f" | {sum(vals):,.2f} |")
+                 f" | {tot:,.2f} |")
     L += ["", "## 三、口径", "",
+          "- 资金户总账已包含全部子账号充值与消费，合计仅汇总顶层资金户与独立账号，零重复",
+          "- 资金户总账按首笔已结算结余推算真实期初，并展示对账差额（末笔结余 − (期初 + 充值 − 消费)）",
+          "- 子账号按「商家账户 ↔ 该子号」净划入倒推期初并滚算结余（排除联盟专用账户内部划转）",
           "- 交易日期 = 广告消耗日；记账时间 = 次日 08:45 左右批量扣款",
-          "- 结余取接口 balanceAmount 原值；接口不给结余的账号按「期初 + 充值 - 消费」滚动推算",
-          "- 分配（商家账户 ↔ 投放子账户）不改变账户现金总额，单列不计入余额滚动",
           ""]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(L), encoding="utf-8")
@@ -121,21 +160,29 @@ def main() -> int:
     begin = min((r[0] for r in ranges if r[0]), default="")
     end = max((r[1] for r in ranges if r[1]), default="")
     daily = cashflow.daily_rows(accs, begin, end)
-    snap = {"accounts": accs, "daily": daily, "begin": begin, "end": end}
+    hier = cashflow.reconcile_hierarchy(accs, daily, begin, end)
+    snap = {"accounts": accs, "daily": daily, "begin": begin, "end": end,
+            "groups": hier["groups"], "daily_split": hier["daily_split"],
+            "totals": hier["totals"]}
 
     stem = f"账号广告费流水表_{begin}_{end}"
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"{stem}.xlsx").write_bytes(cashflow.xlsx_bytes(accs, daily, begin, end))
-    write_md(accs, daily, begin, end, out / f"{stem}.md")
+    (out / f"{stem}.xlsx").write_bytes(cashflow.xlsx_bytes(accs, daily, begin, end, snap=snap))
+    write_md(snap, out / f"{stem}.md")
     write_html(snap, out / f"{stem}.html")
 
     print(f"[OK] {out / (stem + '.xlsx')}")
     print(f"[OK] {out / (stem + '.md')}")
     print(f"[OK] {out / (stem + '.html')}")
     for a in accs:
-        print(f"  {a['label']:<8} 余额 {a['cash_balance']:>10,.2f} 期初 {a['begin_balance']:>10,.2f} "
+        role = {"parent": "资金户", "child": "子号", "standalone": "独立"}.get(a.get("role"), "")
+        print(f"  {a['label']:<8} ({role}) 余额 {a['cash_balance']:>10,.2f} 期初 {a['begin_balance']:>10,.2f} "
               f"充值 {a['recharge_sum']:>10,.2f} 消费 {a['consume_sum']:>10,.2f} "
               f"日均 {a['day_avg']:>8,.2f} 可撑 {a['cover_days']} 天")
+    t = snap["totals"]
+    print(f"  合计（去重） 余额 {t['cash']:>10,.2f} 期初 {t['begin']:>10,.2f} "
+          f"充值 {t['recharge']:>10,.2f} 消费 {t['consume']:>10,.2f} "
+          f"差额 {t['reconcile_gap']:+,.2f} 可撑 {t['cover_days']} 天")
     return 0
 
 

@@ -478,6 +478,8 @@ def union_path(day: str) -> Path:
 
 
 def load_day(day: str | None = None) -> dict:
+    from . import itemprobe
+
     day = ds.norm_day(day or ds.today())
     fp = union_path(day)
     try:
@@ -488,6 +490,12 @@ def load_day(day: str | None = None) -> dict:
         return {"day": day, "rows": {}, "updatedAt": "", "source": ""}
     data.setdefault("day", day)
     data.setdefault("rows", {})
+    live_now = (day == ds.norm_day(ds.today()))
+    for _rec in (data.get("rows") or {}).values():
+        if isinstance(_rec, dict) and isinstance(_rec.get("seckill"), dict):
+            _rec["seckill"] = itemprobe.normalize_seckill(
+                _rec["seckill"], _rec.get("at") or "", live_now=live_now
+            )
     return data
 
 
