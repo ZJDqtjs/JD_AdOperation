@@ -459,6 +459,16 @@ main{padding-bottom:calc(var(--tab-h) + var(--sab) + 12px)}
   font-weight:600;letter-spacing:.2px;
 }
 
+/* 卡片头里的刷新按钮（团长活动「刷新实时」用） */
+.rtbtn{
+  flex:none;height:26px;padding:0 10px;border-radius:999px;
+  border:1px solid var(--hair);background:var(--card);color:var(--primary-a);
+  font-family:var(--sans);font-size:11.5px;font-weight:700;cursor:pointer;
+  white-space:nowrap;
+}
+.rtbtn:active{transform:scale(.96)}
+.rtbtn[disabled]{opacity:.55;cursor:default}
+
 /* 「添加到主屏幕」提示条（iOS Safari 才提示） */
 .installbar{
   display:flex;align-items:center;gap:10px;

@@ -42,6 +42,17 @@ def _f(v, d: float = 0.0) -> float:
         return d
 
 
+def _n(v):
+    """可空数值：没值返回 None（区别于 0）。价格/费率这类字段要用，
+    否则「没有价」会被当成「价是 0」。"""
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _r2(v) -> float:
     return round(_f(v), 2)
 
@@ -453,6 +464,18 @@ def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
         crow = cost_skus.get(str(r.get("skuId") or "")) or {}
         # 券：联盟到手价实际计入的券（unionCoupon）优先，商品页实测券（probeCoupon）兜底
         coupon = r.get("unionCoupon") or r.get("probeCoupon") or ""
+        # 展示价优先级与桌面端 webapp.realPriceOf() 完全一致：
+        #   联盟/浏览器真实含券到手价 > 商品页探寻价 > 商智成交均价
+        # 只显示商智成交均价会看不出实际到手多少（券后差几元很常见）。
+        _up = _n(r.get("unionPrice"))
+        _pp = _n(r.get("probePrice"))
+        _lp = _n(r.get("priceLatest"))
+        if _up is not None:
+            _real, _src = _up, "union"
+        elif _pp is not None:
+            _real, _src = _pp, "probe"
+        else:
+            _real, _src = _lp, "sz"
         rows.append({
             "skuId": r.get("skuId"),
             "name": name,
@@ -461,6 +484,8 @@ def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
             "url": ("https:" + r["url"]) if str(r.get("url") or "").startswith("//")
                     else (r.get("url") or ""),
             "priceLatest": r.get("priceLatest"),
+            "realPrice": _real,
+            "priceSource": _src,
             "latestDay": r.get("latestDay"),
             "pricePrev": r.get("pricePrev"),
             "changeDod": r.get("changeDod"),
@@ -677,6 +702,12 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
                        .get("name") or ""})
     ending.sort(key=lambda x: x["endTime"])
 
+    sku_rows, rt_fetched_at = _activity_skus(keys, start, end, limit)
+    # 今日实时卡片要标「数据是什么时候刷的」：
+    # 实时 SKU 数据来自数据看板的 realtime 缓存，抓取时间取它自己的 fetchedAt；
+    # 拿不到就退回团长诊断的 fetchedAt。
+    if rt_fetched_at:
+        rt["skuFetchedAt"] = rt_fetched_at
     return {
         "ok": True,
         "range": {"start": start, "end": end},
@@ -689,7 +720,7 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
         "signupTotal": len(signup_rows),
         "ending": ending[:limit],
         "unionCount": len(unions),
-        "skus": _activity_skus(keys, start, end, limit),
+        "skus": sku_rows,
     }
 
 
@@ -719,14 +750,48 @@ def _rec_covers(r: dict, day: str) -> bool:
     return (not s0 or s0 <= day) and (not e0 or e0 >= day)
 
 
-def _days_between(start: str, end: str) -> list:
+def _rec_covers_day(rec: dict, day: str) -> bool:
+    """报名是否在这一天生效。
+
+    与桌面端 ``activity_ui._rec_covers_day`` 同口径：只看报名记录自己的
+    startDate/endDate（官方活动这两个字段是空的，桌面端也不进「推广团长」列）。
+    """
+    s0 = str(rec.get("startDate") or "")
+    e0 = str(rec.get("endDate") or "")
+    if not (s0 or e0):
+        return False
+    return (not s0 or s0 <= day) and (not e0 or e0 >= day)
+
+
+def _rec_rank(rec: dict) -> tuple:
+    """同一天多个团长覆盖一个 SKU 时谁生效。
+
+    与桌面端 ``activity_ui._rec_rank`` 完全一致：佣金 + 服务费最高者生效
+    （商品被切给该团长）；费率相同取报名操作时间最新的。
+    """
+    comm = _f(rec.get("commission"))
+    sf = _f(rec.get("serviceFee"))
+    return (comm + sf, comm, sf, str(rec.get("optTime") or ""), str(rec.get("startDate") or ""))
+
+
+def _days_between(start: str, end: str) -> list[str]:
     try:
-        return ds.day_span(start, end)
-    except Exception:  # noqa: BLE001
+        d0 = dt.date.fromisoformat(start)
+        d1 = dt.date.fromisoformat(end)
+    except ValueError:
         return []
+    if d1 < d0:
+        return []
+    return [(d0 + dt.timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
 
 
-def _activity_skus(keys: list[str], start: str, end: str, limit: int) -> list[dict]:
+def _activity_skus(keys: list[str], start: str, end: str, limit: int
+                   ) -> tuple[list[dict], str]:
+    """返回 (SKU 列表, 实时数据抓取时间)。
+
+    抓取时间要给页面显示「数据是什么时候刷的」，否则用户不知道看到的
+    今日实时是几分钟前的还是早上的。
+    """
     """SKU 维度的团长活动效果：出单量、成交额、团长、佣金、服务费、生效期。
 
     数据源（都是本地缓存，只读）：
@@ -793,6 +858,7 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int) -> list[di
         aid = str(r.get("activityId") or "")
         info = items.get(aid) or {}
         rec = {
+            "key": str(r.get("key") or ""),
             "account": ak,
             "accountLabel": r.get("accountLabel") or "",
             "cpUnionId": uid,
@@ -828,10 +894,15 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int) -> list[di
 
     # 今日实时（数据看板 realtime）
     rt_map: dict = {}
+    rt_fetched_at = ""
     for ak in keys:
         rt = db_rt.get(ak) or {}
         if str(rt.get("date") or "") != end:
             continue
+        # 实时数据的抓取时间：页面上要标「数据是什么时候刷的」
+        fa = str(rt.get("fetchedAt") or "")
+        if fa and fa > rt_fetched_at:
+            rt_fetched_at = fa
         for row in (rt.get("rows") or []):
             sid = str(row.get("skuId") or "")
             if not sid:
@@ -848,11 +919,19 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int) -> list[di
         cands[key] = key
 
     out: list[dict] = []
+    today_iso = _today().isoformat()
+    is_today = (start == end == today_iso)
     for (ak, sid) in cands:
         recs = sku_signups.get((ak, sid)) or []
         dbm = db_sum.get((ak, sid))
         rt = rt_map.get((ak, sid))
         om = ord_sku.get((ak, sid))
+        # 今日实时：只展示数据看板「实时 TOP 商品」里的 SKU。
+        # 桌面端同理（activity_ui：is_today 时 rtrow 为空就 continue）——
+        # 报着名但没进实时 TOP 的商品，两端口径要一致。
+        if is_today and (ak, sid) not in rt_map:
+            continue
+
         # 「今日」优先走实时：数据看板的逐日库里今天还没落，
         # 用 db 会把今天的数当成 0。
         if rt is not None:
@@ -890,35 +969,102 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int) -> list[di
         if not (order_cnt or fi_order or recs):
             continue
 
-        # 团长列表（可能多个，按生效期排序）
-        leaders = []
-        for rec in recs:
-            leaders.append({
-                "cpUnionId": rec["cpUnionId"],
-                "cpUnionName": rec["cpUnionName"],
-                "activityId": rec["activityId"],
-                "activityName": rec["activityName"],
-                "commission": rec["commission"],
-                "serviceFee": rec["serviceFee"],
-                "startDate": rec["startDate"],
-                "endDate": rec["endDate"],
-                "optTime": rec["optTime"],
-                "official": rec["official"],
-                "active": rec["active"],
-            })
-        leaders.sort(key=lambda x: str(x.get("startDate") or ""))
-        # 「当期生效团长」：按天裁定 —— 同一天多个团长时取佣金+服务费最高的那个
-        # （和桌面端 activity_ui._rec_rank 同口径）。列表显示这个当值，
-        # 抽屉里列全部报名，避免把「报名过」读成「现在在跑」。
-        active_leader = ""
+        # ── 当期生效的团长/活动：按天裁定（与桌面端 activity_ui 同口径）
+        # 桌面端的做法（见 activity_ui.py「按所选日期逐天裁定生效团长」）：
+        #   逐日看当天被哪些报名覆盖，其中佣金+服务费最高的那条当天生效；
+        #   只有**真的抢到过某一天**的报名才会进「推广团长」列。
+        # 所以被切走、已过期的团长不会出现在列表里 —— 移动端之前把所有
+        # 「报名过」的记录都列出来，用户会误以为那个团长还在跑。
+        win_by_rec: dict = {}
+        win_order: list = []
         for day in _days_between(start, end):
-            day_recs = [l for l in leaders
-                        if (not l["startDate"] or l["startDate"] <= day)
-                        and ((not l["endDate"]) or l["endDate"] >= day)]
+            day_recs = [r for r in recs if _rec_covers_day(r, day)]
             if not day_recs:
                 continue
-            win = max(day_recs, key=lambda l: (_f(l.get("commission")) + _f(l.get("serviceFee"))))
-            active_leader = win.get("cpUnionName") or active_leader
+            win = max(day_recs, key=_rec_rank)
+            rk = str(win.get("key") or "|".join(str(win.get(x) or "") for x in
+                     ("activityId", "cpUnionId", "skuId", "startDate", "endDate", "optTime")))
+            w = win_by_rec.get(rk)
+            if w is None:
+                w = {"rec": win, "days": []}
+                win_by_rec[rk] = w
+                win_order.append(rk)
+            w["days"].append(day)
+
+        # 只有**当期真正生效过团长**的 SKU 才展示 —— 与桌面端一致
+        # （桌面端 activity_ui：「所选日期不在任何团长活动报名生效区间内
+        #   → 不展示该 SKU」）。今日实时里那些没报名/报名已过期的商品
+        #   桌面端不列，移动端也不能列，否则两端口径对不上。
+        if not win_order:
+            continue
+
+        leaders: list[dict] = []
+        cap_names: list[str] = []
+        act_meta: dict = {}
+        eff_s: list[str] = []
+        eff_e: list[str] = []
+        for rk in win_order:
+            w = win_by_rec[rk]
+            r = w["rec"]
+            days = sorted(w.get("days") or [])
+            if not days:
+                continue
+            rs0, re0 = days[0], days[-1]
+            eff_s.append(rs0)
+            eff_e.append(re0)
+            uid = str(r.get("cpUnionId") or "")
+            uname = r.get("cpUnionName") or uid
+            if uid and uname not in cap_names:
+                cap_names.append(uname)
+            aid = str(r.get("activityId") or "")
+            if aid:
+                am = act_meta.get(aid)
+                if am is None:
+                    act_meta[aid] = {
+                        "activityId": aid,
+                        "name": r.get("activityName") or aid,
+                        "commission": r.get("commission"),
+                        "serviceFee": r.get("serviceFee"),
+                        "start": rs0, "end": re0,
+                        "opt": r.get("optTime") or "",
+                        "cpUnionName": uname,
+                    }
+                else:
+                    if rs0 and (not am["start"] or rs0 < am["start"]):
+                        am["start"] = rs0
+                    if re0 and (not am["end"] or re0 > am["end"]):
+                        am["end"] = re0
+                    # 同一活动若被重新报过，取最新那次报名（桌面端同逻辑）
+                    if (r.get("optTime") or "") > str(am.get("opt") or ""):
+                        am["name"] = r.get("activityName") or am["name"]
+                        am["commission"] = r.get("commission")
+                        am["serviceFee"] = r.get("serviceFee")
+                        am["opt"] = r.get("optTime") or ""
+            leaders.append({
+                "cpUnionId": uid,
+                "cpUnionName": uname,
+                "activityId": aid,
+                "activityName": r.get("activityName") or "",
+                "commission": r.get("commission"),
+                "serviceFee": r.get("serviceFee"),
+                "startDate": rs0,
+                "endDate": re0,
+                "optTime": r.get("optTime") or "",
+                "official": bool(r.get("official")),
+                "active": bool(r.get("active")),
+                "days": len(days),
+            })
+
+        # 最后一天（也就是「现在」）生效的团长
+        active_leader = ""
+        last_days = _days_between(start, end)
+        if last_days:
+            day = last_days[-1]
+            day_recs = [r for r in recs if _rec_covers_day(r, day)]
+            if day_recs:
+                win = max(day_recs, key=_rec_rank)
+                active_leader = win.get("cpUnionName") or ""
+
         name = names.get(sid) or ""
         try:
             short = report2._short_name(name)
@@ -938,15 +1084,24 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int) -> list[di
             "fiGmv": fi_gmv,
             "fee": fee,
             "roi": round(fi_gmv / fee, 2) if fee else 0.0,
+            # leaders：只有当期真正生效过的团长（列表用）
             "leaders": leaders,
-            "leaderCount": len(leaders),
+            # signups：全部报名（明细抽屉用）——「报名过」≠「现在在跑」
+            "signups": recs,
+            "leaderCount": len(cap_names),
+            "leaderNames": cap_names,
             "activeLeader": active_leader,
+            "effectiveStart": min(eff_s) if eff_s else "",
+            "effectiveEnd": max(eff_e) if eff_e else "",
             "acts": list(((om or {}).get("acts") or {}).values()),
+            # 生效活动（含费率），对齐桌面端「活动名 · 佣金% + 服务费%」
+            "actMeta": sorted(act_meta.values(),
+                              key=lambda a: str(a.get("opt") or ""), reverse=True),
         })
 
     # 排序：有成交的排前面，再按出单量
     out.sort(key=lambda x: (x["fiOrderCnt"] or x["orderCnt"], x["fiGmv"]), reverse=True)
-    return out[:limit]
+    return out[:limit], rt_fetched_at
 
 
 # ================================================================ 利润（只读缓存）

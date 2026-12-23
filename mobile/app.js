@@ -27,7 +27,7 @@
     data: {},
     busy: false,
     sort: { ads: 'cost', profit: 'net', price: 'amt' },
-    q: { price: '' },     // 价格页搜索词
+    q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
   };
 
   const VIEWS = {
@@ -673,6 +673,14 @@
       '" data-sort="profit:loss">只看亏损</button>' +
       '</div>';
 
+    // 搜索：商品名 / 类目 / SKU 号都能命中
+    h += '<div class="searchbar">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" id="profitSearch" placeholder="搜商品名 / 类目 / SKU 号" value="' +
+      esc(S.q.profit) + '" autocomplete="off">' +
+      (S.q.profit ? '<button class="ib-x" type="button" data-act="clear-profit-search" aria-label="清除">×</button>' : '') +
+      '</div>';
+
     // 净利降序会把亏损 SKU 压在最后一屏（手机要划一万多像素），
     // 「只看亏损」一按就把该处理的顶到最前面。
     const all = d.rows || [];
@@ -686,11 +694,18 @@
         kMoney(lossSum) + '</span></div>' +
         '</div></div></div>';
     }
-    const rows = S.sort.profit === 'loss'
-      ? sortRows(lossRows, 'profit:loss')
-      : sortRows(all, 'profit:' + S.sort.profit);
+    // 搜索过滤在前端做，不再打接口
+    const q = S.q.profit;
+    const pool = S.sort.profit === 'loss' ? lossRows : all;
+    const hits = pool.filter((r) => profitMatches(r, q));
+    const rows = sortRows(hits, S.sort.profit === 'loss' ? 'profit:loss' : 'profit:' + S.sort.profit);
+    if (q) {
+      h += '<p class="searchnote">匹配 ' + hits.length + ' / ' + pool.length + ' 个 SKU</p>';
+    }
     if (!rows.length) {
-      h += '<div class="card"><div class="empty"><div class="s">没有明细</div></div></div>';
+      h += '<div class="card"><div class="empty"><div class="s">' +
+        (q ? '没有匹配「' + esc(q) + '」的 SKU' : '没有明细') +
+        '</div></div></div>';
     } else {
       h += '<div class="card"><div class="list" data-list="profit">';
       rows.forEach((r, i) => {
@@ -720,7 +735,9 @@
     // （带保本线），别在这儿用「前台价 - 供货价」凑一个会误导人的毛利率。
     const b = [];
     const supply = num(r.supplyGross);
-    if (supply != null) b.push({ cls: 'grey', text: '供货¥' + supply.toFixed(0) });
+    // 采购价保留 2 位小数（桌面端 money() 同口径）：供货价常是 21.35 这种，
+    // 四舍五入成 21 会让人以为比实际便宜/贵了一块多
+    if (supply != null) b.push({ cls: 'grey', text: '供货¥' + supply.toFixed(2) });
     if (r.coupon) b.push({ cls: 'amber', text: '券 ' + String(r.coupon).slice(0, 10) });
     const sec = r.unionSeckill || {};
     const psec = r.probeSeckill || {};
@@ -735,6 +752,13 @@
   function priceMatches(r, q) {
     if (!q) return true;
     const hay = [r.name, r.shortName, r.skuId, r.itemName].join(' ').toLowerCase();
+    return hay.indexOf(q.toLowerCase()) >= 0;
+  }
+
+  // 利润页搜索：商品名 / 类目 / SKU 号
+  function profitMatches(r, q) {
+    if (!q) return true;
+    const hay = [r.itemName, r.category, r.skuId].join(' ').toLowerCase();
     return hay.indexOf(q.toLowerCase()) >= 0;
   }
 
@@ -792,17 +816,30 @@
         const cls = ch == null ? 'flat' : ch > 0.5 ? 'up' : ch < -0.5 ? 'dn' : 'flat';
         const sp = sparkSVG(r.spark, 58, 20, cls);
         const badges = priceBadges(r);
+        // 主价用**真实到手价**（与桌面端 realPriceOf 同优先级）：
+        // 联盟含券到手价 > 商品页实测价 > 商智成交均价。
+        // 只报商智均价会看不出实际到手多少（券后差几元很常见）。
+        const real = num(r.realPrice);
+        const latest = num(r.priceLatest);
+        const srcTag = r.priceSource === 'union'
+          ? '<span class="tag amber">到手价</span>'
+          : (r.priceSource === 'probe' ? '<span class="tag teal">商品页</span>' : '');
+        const szNote = (r.priceSource !== 'sz' && latest != null && real != null
+          && Math.abs(real - latest) > 0.15)
+          ? ' · 商智¥' + latest.toFixed(2) : '';
         h += '<div class="row" data-price-row="' + esc(r.skuId) + '">' +
           (r.img ? '<img class="thumb" loading="lazy" src="' + esc(r.img) + '" alt="">' : '') +
           '<div class="grow"><div class="t">' + esc(r.shortName || r.name) + '</div>' +
           '<div class="s">' + esc(r.skuId) + ' · 均价 ' +
-          (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) + '</div>' +
-          (badges.length ? '<div class="badgeRow">' + badges.map((b) =>
-            '<span class="tag ' + b.cls + '">' + esc(b.text) + '</span>').join('') + '</div>' : '') +
+          (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) + szNote + '</div>' +
+          ((badges.length || srcTag) ? '<div class="badgeRow">' +
+            (srcTag ? srcTag : '') + badges.map((b) =>
+            '<span class="tag ' + b.cls + '">' + esc(b.text) + '</span>').join('') +
+            '</div>' : '') +
           '</div>' +
           (sp ? '<div style="flex:none;width:58px">' + sp + '</div>' : '') +
           '<div class="m"><div class="mv ' + (cls === 'flat' ? '' : cls) + '">' +
-          (num(r.priceLatest) == null ? '—' : '¥' + num(r.priceLatest).toFixed(2)) + '</div>' +
+          (real == null ? '—' : '¥' + real.toFixed(2)) + '</div>' +
           '<div class="ms">' + (ch == null ? '—' : pct(ch)) + '</div></div></div>';
       });
       h += '</div></div>';
@@ -819,10 +856,15 @@
     const isRt = (d.range || {}).start === (d.range || {}).end;
 
     // ── 总览
+    // 今日实时要标清「数据是什么时候刷的」，并给一个刷新按钮
+    // （与桌面端「刷新今日实时」同一个接口：/api/activity/run?mode=realtime）
+    const rtAt = (rt.skuFetchedAt || rt.fetchedAt || '').replace('T', ' ').slice(0, 16);
+    const rtSub = esc(md((d.range || {}).start)) + (isRt ? '' : ' ~ ' + esc(md((d.range || {}).end)));
     h += '<div class="card"><div class="card-h"><h3>' +
-      (isRt ? '今日实时' : '区间总览') + '</h3><span class="sub">' +
-      esc(md((d.range || {}).start)) + (isRt ? '' : ' ~ ' + esc(md((d.range || {}).end))) +
-      '</span></div><div class="card-b">';
+      (isRt ? '今日实时' : '区间总览') + '</h3>' +
+      (isRt && rtAt ? '<span class="sub">' + esc(rtAt) + ' 更新</span>' : '') +
+      '<button class="rtbtn" type="button" data-act="rt-refresh">刷新实时</button>' +
+      '<span class="sub">' + rtSub + '</span></div><div class="card-b">';
     if (isRt && rt.available) {
       h += '<div class="kpis k3">' +
         kpi('订单', kMoney(rt.orders)) +
@@ -856,24 +898,13 @@
     } else {
       h += '<div class="card"><div class="list" data-list="actskus">';
       skus.forEach((s) => {
+        // 「推广团长 / 活动」与桌面端对齐：只显示**当期真正生效过**的团长，
+        // 被切走、已过期的团长不再出现在这里（明细抽屉里仍能查到全部报名）。
         const leaders = s.leaders || [];
-        const names = leaders.map((l) => l.cpUnionName).filter(Boolean);
-        const uniq = [];
-        names.forEach((n) => { if (uniq.indexOf(n) < 0) uniq.push(n); });
-        const feeRate = leaders.length
-          ? leaders.map((l) => num(l.serviceFee)).filter((x) => x != null) : [];
-        const svc = feeRate.length ? Math.max.apply(null, feeRate) : null;
-        const cm = leaders.map((l) => num(l.commission)).filter((x) => x != null);
-        const comm = cm.length ? Math.max.apply(null, cm) : null;
-        const acts = [];
-        leaders.forEach((l) => {
-          if (l.activityName && acts.indexOf(l.activityName) < 0) acts.push(l.activityName);
-        });
-        const dates = [];
-        leaders.forEach((l) => {
-          const k = md(l.startDate) + '~' + md(l.endDate);
-          if (dates.indexOf(k) < 0 && l.startDate) dates.push(k);
-        });
+        const uniq = s.leaderNames || [];
+        const actMeta = s.actMeta || [];
+        const eff = (s.effectiveStart ? md(s.effectiveStart) : '') +
+          (s.effectiveEnd ? '~' + md(s.effectiveEnd) : '');
         h += '<div class="row" data-act-sku="' + esc(s.skuId) + '" data-act-acct="' + esc(s.account) + '">' +
           '<div class="grow">' +
           '<div class="t">' + esc(s.shortName || s.name || s.skuId) + '</div>' +
@@ -881,13 +912,17 @@
           (uniq.length
             ? (esc(uniq.slice(0, 2).join('、')) +
                (uniq.length > 2 ? ' 等' + uniq.length + '个团长' : ''))
-            : '无报名记录') +
+            : '无生效团长') +
           '</div>' +
           '<div class="badgeRow">' +
-          (cm != null ? '<span class="tag blue">佣金' + cm + '%</span>' : '') +
-          (svc != null ? '<span class="tag teal">服务费' + svc + '%</span>' : '') +
-          (dates.length ? '<span class="tag grey">' + esc(dates[0]) + '</span>' : '') +
-          (uniq.length > 1 ? '<span class="tag amber">多团长</span>' : '') +
+          actMeta.slice(0, 2).map((a) => {
+            const c = num(a.commission), sf = num(a.serviceFee);
+            let rate = '';
+            if (c != null) rate = ' · ' + c + '%' + (sf != null ? '+' + sf + '%' : '');
+            return '<span class="tag blue">' + esc(short(a.name, 10)) + rate + '</span>';
+          }).join('') +
+          (eff ? '<span class="tag grey">' + esc(eff) + '</span>' : '') +
+          (uniq.length > 1 ? '<span class="tag amber">按天切换</span>' : '') +
           '</div>' +
           '</div>' +
           '<div class="m"><div class="mv">' + kMoney(s.fiOrderCnt || s.orderCnt) + '</div>' +
@@ -895,8 +930,9 @@
           '</div>';
       });
       h += '</div></div>';
-      h += '<p class="note">出单为下单口径，成交额为支付口径；佣金/服务费取该 SKU 报名里的最高档。' +
-        '点一行看这个 SKU 的报名明细。</p>';
+      h += '<p class="note">出单为下单口径，成交额为支付口径。团长/活动按所选区间**逐天裁定**：' +
+        '同一天多个团长覆盖时取佣金+服务费最高的那位，只有真正生效过的才列在这里；' +
+        '点一行看这个 SKU 的全部报名明细。</p>';
     }
 
     // ── 团长榜
@@ -976,9 +1012,11 @@
   function priceSheet(r) {
     const ch = num(r.changeDodPct);
     const cost = num(r.supplyGross);
-    const price = num(r.priceLatest);
+    // 抽屉里主价也用真实到手价（和列表一致）
+    const price = num(r.realPrice != null ? r.realPrice : r.priceLatest);
+    const srcName = { union: '联盟含券到手价', probe: '商品页实测价', sz: '商智成交均价' }[r.priceSource] || '';
     let h = '<div class="kpis k3" style="margin-bottom:12px">' +
-      kpi('最新价', price == null ? '—' : '¥' + price.toFixed(2)) +
+      kpi(srcName || '最新价', price == null ? '—' : '¥' + price.toFixed(2)) +
       kpi('均价', num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) +
       kpi('涨跌', ch == null ? '—' : pct(ch)) + '</div>';
     h += '<div class="card"><div class="card-h"><h3>价格走势</h3><span class="sub">' +
@@ -1014,17 +1052,24 @@
     const s = skus.filter((x) => String(x.skuId) === String(skuId)
       && (!account || x.account === account))[0];
     if (!s) { toast('这个 SKU 不在当前区间里'); return; }
-    const leaders = s.leaders || [];
+    // 抽屉列**全部报名**（「报名过」≠「现在在跑」），生效的标出来
+    const signups = s.signups || s.leaders || [];
+    const effKey = {};
+    (s.leaders || []).forEach((l) => {
+      effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.startDate || '') + '|' + (l.endDate || '')] = 1;
+    });
     let h = '<div class="kpis k3" style="margin-bottom:12px">' +
       kpi('出单', kMoney(s.orderCnt)) + kpi('成交单', kMoney(s.fiOrderCnt)) +
       kpi('成交额', yuan(s.fiGmv || s.orderGmv)) + '</div>';
     h += '<div class="card"><div class="card-h"><h3>报名明细</h3>' +
-      '<span class="sub">' + leaders.length + ' 条</span></div><div class="card-b tight">' +
+      '<span class="sub">' + signups.length + ' 条</span></div><div class="card-b tight">' +
       '<div class="mini-table">';
-    leaders.forEach((l) => {
+    signups.forEach((l) => {
+      const on = effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.startDate || '') + '|' + (l.endDate || '')];
       h += '<div class="r" style="align-items:flex-start">' +
         '<span class="k" style="width:auto;flex:1">' + esc(l.cpUnionName || '—') +
-        (l.official ? ' <span class="tag blue">官方</span>' : '') + '</span>' +
+        (l.official ? ' <span class="tag blue">官方</span>' : '') +
+        (on ? ' <span class="tag green">生效</span>' : '') + '</span>' +
         '<span class="v" style="max-width:58%">' + esc(short(l.activityName, 12)) + '<br>' +
         '<span style="color:var(--muted2);font-size:11px">' +
         esc(md(l.startDate)) + ' ~ ' + esc(md(l.endDate)) + '</span></span>' +
@@ -1033,7 +1078,7 @@
         (l.serviceFee != null ? '<span style="color:var(--muted2);font-size:11px">服务费 ' +
           l.serviceFee + '%</span>' : '') + '</span></div>';
     });
-    if (!leaders.length) {
+    if (!signups.length) {
       h += '<div class="r"><span class="k">报名</span><span class="v">该区间无报名记录</span></div>';
     }
     h += '</div></div></div>';
@@ -1284,6 +1329,11 @@
         if (S.data.price) renderPrice(S.data.price);
         return;
       }
+      if (e.target.closest('[data-act="clear-profit-search"]')) {
+        S.q.profit = '';
+        if (S.data.profit) renderProfit(S.data.profit);
+        return;
+      }
       const sort = e.target.closest('[data-sort]');
       if (sort) {
         const p = sort.dataset.sort.split(':');
@@ -1308,6 +1358,7 @@
       if (tab && tab.dataset.tab) { setView(tab.dataset.tab); return; }
       if (e.target.closest('[data-act="retry"]')) { load(S.view, true); return; }
       if (e.target.closest('[data-act="run-profit"]')) { runProfit(); return; }
+      if (e.target.closest('[data-act="rt-refresh"]')) { refreshRealtime(); return; }
       if (e.target.closest('[data-act="hide-install"]')) {
         localStorage.setItem('m.hideInstall', '1');
         const bar = $('#installBar');
@@ -1339,16 +1390,22 @@
       if (e.key === 'Escape') closeSheet();
     });
 
-    // 价格页搜索：输入即过滤（前端过滤，不再打接口）
+    // 价格页 / 利润页搜索：输入即过滤（前端过滤，不再打接口）
     let searchTimer = null;
     document.addEventListener('input', (e) => {
-      if (!e.target || e.target.id !== 'priceSearch') return;
+      const id = e.target && e.target.id;
+      if (id !== 'priceSearch' && id !== 'profitSearch') return;
       const v = e.target.value;
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
-        S.q.price = v.trim();
-        if (S.data.price) renderPrice(S.data.price);
-        const box = $('#priceSearch');
+        if (id === 'priceSearch') {
+          S.q.price = v.trim();
+          if (S.data.price) renderPrice(S.data.price);
+        } else {
+          S.q.profit = v.trim();
+          if (S.data.profit) renderProfit(S.data.profit);
+        }
+        const box = document.getElementById(id);
         if (box) { box.focus(); box.setSelectionRange(v.length, v.length); }
       }, 220);
     });
@@ -1376,6 +1433,54 @@
       toast('启动失败：' + e.message);
       if (btn) btn.disabled = false;
     }
+  }
+
+  /* ------------------------------------------------------------------ 刷新今日实时
+   * 与桌面端「刷新今日实时」同一个接口：POST /api/activity/run?mode=realtime
+   * （桌面端在 activity_ui.js 的 actRun('realtime')）。只调 3 个轻量接口，
+   * 约 5~20 秒完成。跑完把活动页重新拉一遍。
+   */
+  async function refreshRealtime() {
+    const btn = $('[data-act="rt-refresh"]');
+    if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+    toast('正在刷新今日实时（约 5~20 秒）…');
+    try {
+      const u = new URL(API + '/activity/run', location.origin);
+      u.searchParams.set('mode', 'realtime');
+      if (S.account && S.account !== 'all') u.searchParams.set('account', S.account);
+      const res = await fetch(u.toString(), { method: 'POST' });
+      const j = await res.json();
+      if (!j.ok) {
+        toast(j.error || '启动失败');
+        if (btn) { btn.disabled = false; btn.textContent = '刷新实时'; }
+        return;
+      }
+      pollRealtime(btn);
+    } catch (e) {
+      toast('启动失败：' + e.message);
+      if (btn) { btn.disabled = false; btn.textContent = '刷新实时'; }
+    }
+  }
+
+  async function pollRealtime(btn) {
+    const t0 = Date.now();
+    const tick = async () => {
+      try {
+        const s = await api('/activity/status', {});
+        if (s.active) {
+          if (Date.now() - t0 < 180000) { setTimeout(tick, 2200); return; }
+          toast('还在后台跑，稍后刷新看看');
+        } else {
+          toast('今日实时已刷新');
+        }
+      } catch (e) {
+        toast('查询状态失败：' + e.message);
+      }
+      if (btn) { btn.disabled = false; btn.textContent = '刷新实时'; }
+      S.data.activity = null;
+      load('activity', true);
+    };
+    setTimeout(tick, 2200);
   }
 
   async function pollProfit(jobId, r) {
