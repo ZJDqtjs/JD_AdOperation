@@ -15,17 +15,27 @@
 ## 1. 接口规格（实测）
 
 ```
-GET <供货方内网地址>/api/open/sku-costs?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD
+GET <供货方内网地址>/api/open/sku-costs?sku=100284897924&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD
 X-Api-Token: <token>
 ```
 
 | 项 | 说明 | 实测结果 |
 | --- | --- | --- |
-| `date_from` / `date_to` | 可选，`YYYY-MM-DD`，只影响「订单商品」的单件均值；入仓品按全部记录汇总 | ✅ 生效。不传 = 近 30 天（返回全量 SKU）；传单日则只返回当天有成交的 SKU |
-| `sku_id` | 文档里写的是过滤单品 | ❌ **未生效**：带 `sku_id=<skuId>` 仍返回全量。本工具已改为在本地按 skuId 取，不依赖这个参数 |
+| `date_from` / `date_to` | 可选，`YYYY-MM-DD`，只影响「订单商品」的单件均值；入仓品按全部记录汇总 | ✅ 生效。不传 = 全量历史口径（返回全部 SKU）；传单日则只返回当天有成交的 SKU |
+| `sku` | 可选，只取指定 SKU（多 SKU 用英文逗号/空格/中文逗号分隔，如 `sku=100284897924,100024877397`） | ✅ 2026-12 新接口生效；未命中的 skuId 进 `meta.sku_missing`（旧 `sku_id` 参数已废弃） |
+| `refresh` | 可选，`refresh=1` 强制上游重算并刷新快照（约 30s） | ✅ 改完商品编码/店铺后用它立即生效；不传时走上游快照 |
 | 鉴权 | `X-Api-Token: <token>`，兼容 `Authorization: Bearer <token>` | ✅ 两种都可用；错误 Token → `401 {"detail":"Token 无效"}` |
 | 分仓参数 | 无，接口内部已跨分仓合并 | ✅ |
-| 返回规模 | 全量 N 个 SKU（出库口径 + 入仓口径），`meta.failed = []` | ✅ 单次响应约 60 KB，无分页 |
+| 返回规模 | 全量约 281 个 SKU（出库口径 + 入仓口径），区间快照命中约 0.16s / 139KB；全量约 0.13s | ✅ 无分页；`meta` 含 `date_from/date_to/sku_filter/sku_missing/sku_count` |
+
+### 1.1 上游快照缓存（2026-12 新增）
+
+* 上游按**规范化后的日期区间**缓存结果：区间结果 **10 分钟**、全量历史 **1 小时**（后台自动预热）。
+* 快照命中时可直接返回（实测 0.16s），本工具本地 TTL 与上游对齐：`JD_COSTS_TTL_RANGE=600`（区间）、
+  `JD_COSTS_TTL_FULL=3600`（全量历史）；`JD_COSTS_REFRESH_TIMEOUT=90` 用于 `refresh=1` 时的慢请求。
+* 改完商品编码/店铺后，如需立即生效，请求带 `refresh=1`（本工具「只更新 ERP 成本」按钮默认带上）。
+* 按 SKU 查成本走 `load_costs(..., skus=[...])` → 独立小缓存 `costs_sku_<区间>_<hash>.json`，TTL 10 分钟；
+  接口失败时回退同区间缓存，不阻塞报表。
 
 状态码：`200` 正常；`401` Token 无效；`404` 路径不存在（后端未部署该路由）；`502/503` 后端重启中或未开放接口。
 本工具对 `401/404/5xx` 的处理一致：**打印告警 → 用上次成功的本地缓存 → 再退回 `config/costs.json` → 再退回全店 Excel 口径**，不会因接口抖动而阻塞报表生成。
@@ -46,6 +56,14 @@ X-Api-Token: <token>
 | `price` | 单件售价 | ⚠️ 全量记录里 **100% 为 `null`** → 本工具用商智「**前台件单价**」= 该 SKU 成交额 ÷ 件数（消费者实付，见第 2.1 节） |
 | `returnRate` | 退货率 | ⚠️ 同样 **100% 为 `null`** → 回落 `default.returnRate`（0.05），且只算退货的运费+包材损失，不进毛利率 |
 | `_qty` `_turnover` `_source` `_name` | 附带信息 | `_qty` 用于「单位换算体检」（第 6.1 节），其余仅展示 |
+| **`unitProfit`** | **单件毛利（元/件）**，上游直接算好（已扣货款/运费/包材/人工） | **优先采用**：直接作为单件贡献算保本 ROI；旧公式仅在上游没返回该字段时回退 |
+| **`periodProfit`** | 所选时间段毛利合计（元） | 区间汇总/核对展示；区间无成交时为 0 |
+| **`_period`** | `range`=区间实际有成交；`all`=区间内无成交，毛利/成本用全量历史兜底；`spec`=入仓品仅资料价 | 报表/成本面板展示并提示，判断「该 SKU 区间是否真有销售」要结合 `_qty`/`periodProfit`/`_period` |
+| **`_priceDate`** | 结算价/成本取价的最近有效日期 | 报表悬停展示 |
+| `platformRate` | 扣点比例 | 仅核对展示，不进成本 |
+
+`meta.sku_missing`：请求了但系统未找到的 skuId 列表；本工具在成本面板与每日调计划 notes 里提示核对商品编码/店铺。
+区间内没有成交时 `_period=all`、`_qty=0`、`periodProfit=0`，不会拿全量兜底数据冒充区间成交。
 
 ### 2.1 【关键】两个价格口径别混：前台件单价 ≠ 到手结算价
 
@@ -76,15 +94,30 @@ X-Api-Token: <token>
 
 ```
 前台件单价 = 商智该 SKU 成交额 ÷ 件数            （ERP 的 price 恒为 null，只能这样取）
-单件贡献   = 到手结算价 supply − _goodsCost − shipping − package − labor
+单件毛利   = ERP unitProfit（优先；元/件）
+             └ 上游未返回时回退：到手结算价 supply − _goodsCost − shipping − package − labor
 到手率     = 到手结算价 supply ÷ 前台件单价
-毛利率     = 单件贡献 ÷ 前台件单价                // 与京准通 ROI 同口径
-保本 ROI   = 前台件单价 ÷ 单件贡献 = 1 ÷ 毛利率
+毛利率     = 单件毛利 ÷ 前台件单价                // 与京准通 ROI 同口径
+保本 ROI   = 前台件单价 ÷ 单件毛利 = 1 ÷ 毛利率
 放量 ROI   = 保本 ROI × 1.25
-毛利率(对照)= 单件贡献 ÷ 到手结算价 supply         // = ERP _marginRate 口径，仅展示
+毛利率(对照)= 单件毛利 ÷ 到手结算价 supply         // = ERP _marginRate 口径，仅展示
 保本(对照) = 保本 ROI × 到手率                    // 仅展示，不参与判定
 退货损失   = default.returnRate × (shipping + package)   // 单独一行展示，不进毛利率
 ```
+
+### 2.2.1 平均订单成本（CPA）与单均毛利
+
+```
+CPA（平均订单成本） = 广告花费 ÷ 广告促成订单
+件/单               = 商智成交件数 ÷ 商智订单数（缺失时按 1）
+单均毛利            = 单件毛利 × 件/单
+单均净利            = 单均毛利 − CPA
+判定：CPA > 单均毛利（单均净利 < 0） ⇔ 每成交一单净亏，优先压 CPC / 关低效词与人群 / 调目标投产比；
+      CPA 明显低于单均毛利才有放量空间（与 ROI vs 保本线同底，但更直观）。
+```
+
+计划级单件毛利按计划内 SKU 成交额加权；计划级单均毛利 = 加权单件毛利 × 件/单（件/单 = 计划客单价 ÷ 加权前台件单价）。
+报表「商品ROI」「计划明细」、AI 分析台「今日调计划」、AI 解读/对话上下文与规则层证据都带 CPA 与单均毛利对比。
 
 ### 2.3 为什么旧文档那条公式要用错（别再照抄）
 
@@ -116,10 +149,13 @@ X-Api-Token: <token>
 
 | 位置 | 做了什么 |
 | --- | --- |
-| `jd_roi/settings.py` | `load_costs(date_from, date_to)`：远端接口 → `data/costs_cache.json`（默认 6 小时 TTL）→ `config/costs.json` → 空；`costs_unit_map()` 读手工单位换算表 |
-| `jd_roi/analyze2.py` | `sku_cost_of(skuId, 前台件单价, 全店口径, costs, units)`：逐 SKU 真实保本线；查不到就回落全店口径并在报表标 `*`；`_verdict` / 计划级 / 词级都改用**各自**的保本线（计划级按计划内 SKU 成交额加权） |
-| `jd_roi/report2.py` | 商品表新增「前台件单价 / 到手结算价 / 单件贡献」列，保本线悬停显示成本明细；总结页新增**成本来源面板**（来源、更新时间、覆盖率、未接入清单、成本口径待确认清单） |
-| `.env` / `.env.example` / `docker-compose.yml` | 新增 `JD_COSTS_URL`、`JD_COSTS_TOKEN`、`JD_COSTS_TIMEOUT`、`JD_COSTS_TTL`；`settings` 会读仓库根 `.env`（已 export 的变量优先） |
+| `jd_roi/settings.py` | `load_costs(date_from, date_to, skus=, refresh=)`：远端接口（支持新 `sku=`/`refresh=1`，区间 10 分钟 / 全量 1 小时 TTL 对齐上游快照）→ 按区间本地缓存 → `config/costs.json` → 空；`load_costs_skus()` 按 SKU 查并缓存；`costs_missing_skus()` 读 `meta.sku_missing`；`costs_unit_map()` 读手工单位换算表 |
+| `jd_roi/analyze2.py` | `sku_cost_of(...)` 优先采用 ERP `unitProfit`（保留旧公式回退），并透传 `periodProfit/_period/_priceDate`；`sku_rows`/`plan_rows` 增加 `unitProfit/itemsPerOrder/profitPerOrder/breakevenCpa/cpa/netPerOrder`；`_cost_coverage` 增加 `unitProfitCount/periodCounts/skuMissing`；`_verdict` 证据补 CPA vs 单均毛利 |
+| `jd_roi/analyze_ai.py` / `ai_page.py` | 摘要新增 CPA、单件/单均毛利、单均净利、成本 `_period`；系统提示词/对话/每日调计划提示加入「CPA > 单均毛利 = 每单净亏」规则；分析台「今日调计划」KPI 增加 CPA / 单均毛利 |
+| `jd_roi/plan_review.py` | 规则层计划/SKU 证据加入 CPA vs 单均毛利（单均净利）、单件毛利×件/单；`kpis` 增加整店 `cpa/profitPerOrder/netPerOrder`；`notes` 提示 `_period=all/spec` 与 `meta.sku_missing`；`compact()/ai_context()` 携带新字段 |
+| `jd_roi/report2.py` | 商品表与计划明细新增「单件毛利 / 单均毛利 / 单均净利」列（CPA 列加正负判定说明），悬停显示 unitProfit、`periodProfit`、`_period`、取价日；成本来源面板展示 unitProfit 覆盖数、`_period` 分布、`sku_missing` 与快照 TTL；口径说明同步更新 |
+| `jd_roi/profit.py` / `webapp.py` | 「只更新 ERP 成本」默认带 `refresh=1` 强制刷新上游快照（约 30s），重算后同步日报表 |
+| `.env` / `.env.example` / `docker-compose.yml` | 新增 `JD_COSTS_URL`、`JD_COSTS_TOKEN`、`JD_COSTS_TIMEOUT`、`JD_COSTS_TTL`、`JD_COSTS_TTL_RANGE`、`JD_COSTS_TTL_FULL`、`JD_COSTS_REFRESH_TIMEOUT`；`settings` 会读仓库根 `.env`（已 export 的变量优先） |
 
 回滚：把 `JD_COSTS_URL` / `JD_COSTS_TOKEN` 留空即可，一切退回 Excel 全店口径，报表文案会自动改成「未接入真实成本」。
 
@@ -209,7 +245,7 @@ python -m jd_roi.report2  --start 2026-09-27 --end 2026-10-03
 
 * 目前是**纯 HTTP + Bearer Token**，Token 在公网明文传输。建议：① 换成 HTTPS（哪怕自签+固定 CA）；② 或加 IP 白名单；③ Token 定期轮换。
 * Token 与接口地址只存 `.env`（已在 `.gitignore` 内）与 `docker-compose` 变量透传，文档、代码、提交记录里都不出现。
-* 供货方每次改价后请同步更新 `updatedAt`；本工具会在报表里显示它，并在缓存超过 `JD_COSTS_TTL`（默认 6 小时）后自动重新拉取。
+* 供货方每次改价后请同步更新 `updatedAt`；本工具会在报表里显示它，并在缓存超过 `JD_COSTS_TTL_RANGE`（区间 10 分钟）/ `JD_COSTS_TTL_FULL`（全量 1 小时）后自动重新拉取；改完商品编码/店铺可带 `refresh=1` 立即刷新。
 
 ---
 
@@ -224,3 +260,4 @@ python -m jd_roi.report2  --start 2026-09-27 --end 2026-10-03
 | 2026-10-07 | 单位换算自查：按「件数比」换算会让到手结算价高于消费者实付，**不成立** → 确认按 1:1 计算；改为请供货方澄清 `_qty` 是否含其他渠道，并复查个别 SKU |
 | 2026-10-07 | **拆清两个价格口径**（第 2.1 节）：前台件单价（消费者实付，商智成交额÷件数）≠ `supply`（到手结算价）；实测广告客单价÷商智客单价 ≈ 1.06 ⇒ 京准通 ROI 分子是前台成交额，保本线只能除以**前台件单价**；报表同时给出到手结算口径毛利率/保本线作对照（到手结算口径保本 = 前台口径保本 × 到手率） |
 | 2026-10-07 | **本文脱敏为仓库版**：真实 SKU / 商品 / 金额 / 地址移除，原件转为本地不入库文件 |
+| 2026-12 | 上游接口升级：新增 `sku=` 多 SKU 过滤、`refresh=1`、快照缓存（区间 10 分钟 / 全量 1 小时）、`unitProfit`/`periodProfit`/`_period`/`_priceDate`/`meta.sku_missing`；本工具优先用 `unitProfit`、各分析模块接入 CPA vs 单均毛利、TTL 对齐快照、报表/AI 台/规则层同步改造 |

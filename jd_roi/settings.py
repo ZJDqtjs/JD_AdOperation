@@ -79,7 +79,11 @@ COSTS_FILE = Path(_env("JD_COSTS_FILE", str(CONFIG_DIR / "costs.json")) or ".")
 COSTS_URL = (_env("JD_COSTS_URL", "") or "").strip()
 COSTS_TOKEN = (_env("JD_COSTS_TOKEN", "") or "").strip()
 COSTS_TIMEOUT = _env_int("JD_COSTS_TIMEOUT", 20)
-COSTS_TTL = _env_int("JD_COSTS_TTL", 6 * 3600)          # 拉到的结果本地缓存 6 小时
+COSTS_TTL = _env_int("JD_COSTS_TTL", 6 * 3600)          # 旧配置，保留兼容；区间/全量另见下两条
+# 上游 2026-12 上线快照缓存：按日期区间 10 分钟、全量历史 1 小时，快照命中 <1s（refresh=1 才重算）。
+COSTS_TTL_RANGE = _env_int("JD_COSTS_TTL_RANGE", 600)   # 区间成本表本地缓存 10 分钟（与上游快照对齐）
+COSTS_TTL_FULL = _env_int("JD_COSTS_TTL_FULL", 3600)    # 全量历史表本地缓存 1 小时
+COSTS_REFRESH_TIMEOUT = _env_int("JD_COSTS_REFRESH_TIMEOUT", 90)  # refresh=1 上游全量重算约 30s
 COSTS_CACHE_FILE = Path(_env("JD_COSTS_CACHE", str(DATA_DIR / "costs_cache.json")) or ".")
 # 成本表**按区间**各存一份（data/costs/costs_<from>__<to>.json）。
 # 供货方接口给的是「该区间的均价」，10/1~10/27 与 10/1~10/29 是两张不同的表：
@@ -916,8 +920,32 @@ def _guard_costs(data: dict, prev: dict) -> dict:
     return data
 
 
-def _costs_fetch(date_from: str = "", date_to: str = "") -> dict:
-    """拉供货方 ERP 的 SKU 成本接口；任何异常都抛给调用方处理。"""
+def _norm_cost_skus(skus) -> list[str]:
+    """规范化 SKU 列表：接受 list/tuple 或「逗号/空格/中文逗号」分隔的字符串。"""
+    if not skus:
+        return []
+    if isinstance(skus, str):
+        parts = re.split(r"[,，\s]+", skus)
+    else:
+        parts = list(skus)
+    out, seen = [], set()
+    for x in parts:
+        s = str(x or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _costs_fetch(date_from: str = "", date_to: str = "", skus=None, refresh: bool = False) -> dict:
+    """拉供货方 ERP 的 SKU 成本接口；任何异常都抛给调用方处理。
+
+    新接口（2026-12 起）：
+      - `sku=` 可只取指定 SKU（逗号/空格分隔），未命中的进 `meta.sku_missing`；
+      - 返回 `unitProfit`（单件毛利）、`periodProfit`（区间毛利合计）、`_period`
+        （range=区间有成交 / all=区间无成交用全量兜底 / spec=入仓品仅资料价）；
+      - 上游有快照缓存（区间 10 分钟、全量 1 小时）；改完商品编码要立即生效时传 `refresh=True`。
+    """
     import time
     import urllib.parse
     import urllib.request
@@ -925,13 +953,15 @@ def _costs_fetch(date_from: str = "", date_to: str = "") -> dict:
     headers = {"Accept": "application/json", "User-Agent": "jd-roi/1.0"}
     if COSTS_TOKEN:
         headers["X-Api-Token"] = COSTS_TOKEN
+    sku_list = _norm_cost_skus(skus)
+    timeout = max(COSTS_TIMEOUT, COSTS_REFRESH_TIMEOUT) if refresh else COSTS_TIMEOUT
 
     def _get(query: dict) -> dict:
         url = COSTS_URL
         if query:
             url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(query)}"
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=COSTS_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     qs = {}
@@ -939,15 +969,19 @@ def _costs_fetch(date_from: str = "", date_to: str = "") -> dict:
         qs["date_from"] = date_from
     if date_to:
         qs["date_to"] = date_to
+    if sku_list:
+        qs["sku"] = ",".join(sku_list)
+    if refresh:
+        qs["refresh"] = 1
     unranged = False
     try:
         data = _get(qs)
     except Exception:  # noqa: BLE001
-        # 供货方接口对「同时带 date_from + date_to」的请求会 500（2026-10-25 实测），
-        # 退一步不带区间再取一次（该接口本来就返回整张成本表）
-        if not qs:
+        # 兜底：区间请求失败就退成「不带区间」再取一次（该接口本来也返回整张成本表）
+        if not qs or set(qs) <= {"refresh"}:
             raise
-        data = _get({})
+        fallback = {k: v for k, v in qs.items() if k in ("sku",)}
+        data = _get(fallback)
         unranged = True
     if not isinstance(data, dict) or not isinstance(data.get("skus"), dict):
         raise ValueError(f"成本接口返回结构异常：{str(data)[:160]}")
@@ -958,9 +992,73 @@ def _costs_fetch(date_from: str = "", date_to: str = "") -> dict:
     # 就不能冒充是本区间的表 —— 报表要靠它判断成本口径是否对得上。
     data["_query"] = ({"date_from": "", "date_to": ""} if unranged
                       else {"date_from": date_from, "date_to": date_to})
+    if sku_list:
+        data["_query"]["sku"] = sku_list
     if unranged:
         data["_unranged"] = True
     return data
+
+
+def costs_missing_skus(costs: dict) -> list[str]:
+    """请求了但上游没找到的 skuId（`meta.sku_missing`），供下游提示补建商品编码。"""
+    meta = (costs or {}).get("meta") or (costs or {}).get("_meta") or {}
+    return [str(x) for x in (meta.get("sku_missing") or [])]
+
+
+def _costs_sku_cache_file(skus: list[str], date_from: str, date_to: str) -> Path:
+    import hashlib
+    key = hashlib.md5(",".join(sorted(skus)).encode("utf-8")).hexdigest()[:10]
+    return COSTS_CACHE_DIR / f"costs_sku_{_costs_key(date_from, date_to)}_{key}.json"
+
+
+def load_costs_skus(skus, date_from: str = "", date_to: str = "", force: bool = False,
+                    refresh: bool = False) -> dict:
+    """只拉指定 SKU 的成本（`sku=` 过滤）：快照命中时 <1s，供按需查成本/补成本用。
+
+    返回结构与 load_costs 一致（skus 里只含命中的 SKU），`meta.sku_missing` 列出未命中的。
+    带独立的小缓存文件，TTL 与区间表一致（10 分钟）。
+    """
+    global COSTS_SOURCE
+    sku_list = _norm_cost_skus(skus)
+    if not sku_list or not COSTS_URL:
+        return {}
+    rng = f"{date_from or '—'} ~ {date_to or '—'}"
+    fp = _costs_sku_cache_file(sku_list, date_from, date_to)
+    cached: dict = {}
+    if not force:
+        try:
+            cached = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            cached = {}
+    if cached.get("skus") and not refresh:
+        age = time_ago(cached.get("_fetched_at"))
+        if age < COSTS_TTL_RANGE:
+            COSTS_SOURCE = {"kind": "本地缓存（SKU）",
+                            "detail": f"{len(sku_list)} 个 SKU｜{rng}｜{int(age / 60)} 分钟前拉取"}
+            return cached
+    try:
+        t0 = time.time()
+        data = (_costs_fetch(date_from, date_to, skus=sku_list, refresh=refresh) if refresh
+                else _costs_fetch(date_from, date_to, skus=sku_list))
+        try:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = fp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(fp)
+        except Exception:  # noqa: BLE001
+            pass
+        COSTS_SOURCE = {"kind": "供货方接口（SKU）",
+                        "detail": f"{len(sku_list)} 个 SKU｜{rng}｜命中 "
+                                  f"{len(data.get('skus') or {})} 个"
+                                  f"｜耗时 {time.time() - t0:.1f}s"}
+        return data
+    except Exception as e:  # noqa: BLE001
+        if cached.get("skus"):
+            COSTS_SOURCE = {"kind": "本地缓存（SKU）",
+                            "detail": f"接口失败（{type(e).__name__}），沿用 {rng} 的 SKU 表"}
+            return cached
+        print(f"[成本表] 按 SKU 拉取失败 {sku_list[:5]}：{type(e).__name__}: {e}")
+        return {}
 
 
 def costs_unit_map() -> dict:
@@ -1015,26 +1113,35 @@ def _costs_refresh_async(date_from: str, date_to: str) -> None:
     threading.Thread(target=run, daemon=True, name="costs-refresh").start()
 
 
-def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> dict:
+def load_costs(date_from: str = "", date_to: str = "", force: bool = False,
+               skus=None, refresh: bool = False) -> dict:
     """每个 SKU 的真实成本：远端接口优先 → 本地缓存 → config/costs.json → 空（全店口径）。
 
     返回结构：{"default": {...}, "skus": {"<skuId>": {"supply":…, "_goodsCost":…}},
     外加 "_source"/"updatedAt" 等说明字段，供报表标注成本口径来源。
     接口口径：**到手结算价 supply = 京东结算给我们的每件金额（收入，已扣点）**，
     _goodsCost 才是我方货款成本 —— 见《SKU成本接口对接说明.md》第 2 节。
+    新接口另外返回 `unitProfit`（单件毛利）、`periodProfit`（区间毛利合计）、`_period`
+    （range/all/spec），分析层优先用 `unitProfit` 算保本线（运费/包材的历史均值波动大，
+    直接加减会算出像 90 元运费这种脏值）。
 
-    性能约定：接口按区间算均值，实测 1 天 ~0.1s、10 天 ~1s、整月 ~4-7s。
-    报表页开一次就同步等接口会白屏好几秒，所以除了「本地无表」和 force（用户点
-    「只更新 ERP 成本」）之外，一律**先用本地已有的表秒出**，新区间丢给后台线程刷新，
-    下一次请求自然就用上新数据了。
+    `skus`：只查指定 SKU（走 `load_costs_skus`，快照命中 <1s）；
+    `refresh=True`：让上游重算（refresh=1，约 30s，仅改完商品编码需立即生效时用）。
+
+    性能约定：上游有快照缓存（区间 10 分钟、全量 1 小时，命中 ~0.16s），
+    本地 TTL 与之对齐（COSTS_TTL_RANGE / COSTS_TTL_FULL）。除了「本地无表」和
+    force/refresh 之外，一律**先用本地已有的表秒出**，过期丢给后台线程刷新。
 
     区间隔离：每个区间一份缓存（见 COSTS_CACHE_DIR），本区间没拉过时宁可明说
     「借用了另一个区间的均价」，也不再悄悄覆盖别人的表 —— 否则拼接/断点续抓出来的
     毛利会是两种区间均价的混合值，看着像数据，其实对不上任何一天。
     """
     global COSTS_SOURCE
+    if skus:
+        return load_costs_skus(skus, date_from, date_to, force=force, refresh=refresh)
     if COSTS_URL:
         rng = f"{date_from or '—'} ~ {date_to or '—'}"
+        ttl = COSTS_TTL_RANGE if (date_from and date_to) else COSTS_TTL_FULL
         own = _costs_cache_read(date_from, date_to)      # 本区间的表
         # _unranged 的表是整表历史均价（未按区间），不能当作本区间表直接用；
         # 之前只判 skus 非空 → 退化的历史均价被当成本区间成本，保本线整体失真
@@ -1051,7 +1158,8 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
             # 用户显式要求刷新，或本地一份都没有：只能同步等接口
             try:
                 t0 = time.time()
-                fresh = _costs_fetch(date_from, date_to)
+                fresh = (_costs_fetch(date_from, date_to, refresh=refresh) if refresh
+                         else _costs_fetch(date_from, date_to))
                 _costs_cache_write(fresh, date_from, date_to)
                 fq = (fresh.get("_query") or {})
                 COSTS_SOURCE = {"kind": "供货方接口",
@@ -1071,12 +1179,14 @@ def load_costs(date_from: str = "", date_to: str = "", force: bool = False) -> d
                 COSTS_SOURCE = {"kind": "本地缓存",
                                 "detail": f"接口失败（{type(failed).__name__}: {failed}），"
                                           f"沿用 {rng} 的成本表（{int(own_age / 60)} 分钟前）"}
-            elif own_age < COSTS_TTL:
+            elif own_age < ttl:
                 COSTS_SOURCE = {"kind": "本地缓存",
                                 "detail": f"{rng} 的成本表，{int(own_age / 60)} 分钟前拉取"}
             else:
+                age_txt = (f"{int(own_age / 3600)} 小时" if own_age >= 3600
+                           else f"{int(own_age / 60)} 分钟")
                 COSTS_SOURCE = {"kind": "本地缓存",
-                                "detail": f"{rng} 的成本表已 {int(own_age / 3600)} 小时，"
+                                "detail": f"{rng} 的成本表已 {age_txt}，"
                                           f"先用旧值出报表，已在后台按本区间刷新"}
                 _costs_refresh_async(date_from, date_to)
             return _guard_costs_drop(own, latest)

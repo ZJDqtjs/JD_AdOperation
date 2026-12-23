@@ -1036,12 +1036,15 @@ class ProfitRunner:
 
     def reprice(self, job_id: str | None = None, account: str | None = None,
                 start: str | None = None, end: str | None = None,
-                force: bool = True, all_ranges: bool = True) -> dict:
+                force: bool = True, all_ranges: bool = True,
+                refresh: bool = True) -> dict:
         """只重拉 ERP 成本，重算利润（商智成交与 CPS/京准通花费都不动）。
 
         默认把 data/reports 下所有已缓存的月度利润表一起重算，避免另一个月份还是旧成本。
+        refresh=True 会带 refresh=1 让上游重算快照（约 30s）：用户改完商品编码/店铺后
+        需要立即生效（否则上游快照最多会旧 10 分钟~1 小时）。
         """
-        costs = settings.load_costs(start or "", end or "", force=force)
+        costs = settings.load_costs(start or "", end or "", force=force, refresh=refresh)
         if not (costs or {}).get("skus"):
             return {"ok": False,
                     "error": "ERP 成本接口没有返回任何 SKU（接口可能仍在报错），已保留旧数据。"

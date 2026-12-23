@@ -3100,8 +3100,8 @@ function run(force){
 }
 function reprice(){
   if(!JOB){ msg('还没有结果，先点「查询」','bad'); return; }
-  if(!confirm('只重新拉取 ERP 成本并重算到手价/毛利/净利？\n\n商智成交与 CPS/京准通花费都沿用本地缓存，不会重新抓。')) return;
-  msg('正在重拉 ERP 成本…');
+  if(!confirm('只重新拉取 ERP 成本并重算到手价/毛利/净利？\n\n会请求上游强制刷新成本快照（约 30 秒）；商智成交与 CPS/京准通花费都沿用本地缓存，不会重新抓。')) return;
+  msg('正在重拉 ERP 成本（含上游快照重算，约 30 秒）…');
   $('pfReprice').disabled = true;
   var qs = new URLSearchParams({job: JOB, account: $('pfAcc').value,
     start: $('pfStart').value, end: $('pfEnd').value});
@@ -3897,9 +3897,13 @@ def api_profit_status(rows: int = 0, job: str | None = None):
 
 @app.post("/api/profit/reprice")
 def api_profit_reprice(job: str | None = None, account: str | None = None,
-                       start: str | None = None, end: str | None = None):
-    """只重拉 ERP 成本并重算利润；商智成交与 CPS/京准通花费沿用缓存。"""
-    return _profit.reprice(job, account, start, end)
+                       start: str | None = None, end: str | None = None,
+                       refresh: int = 1):
+    """只重拉 ERP 成本并重算利润；商智成交与 CPS/京准通花费沿用缓存。
+
+    refresh=1（默认）带上游 refresh=1 强制重算快照（约 30s），改完商品编码/店铺可立即生效。
+    """
+    return _profit.reprice(job, account, start, end, refresh=bool(refresh))
 
 
 @app.get("/api/profit/export")

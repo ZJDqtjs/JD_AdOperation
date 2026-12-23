@@ -34,6 +34,9 @@ services:
       JD_COSTS_URL: "${JD_COSTS_URL:-}"
       JD_COSTS_TOKEN: "${JD_COSTS_TOKEN:-}"
       JD_COSTS_TTL: "${JD_COSTS_TTL:-21600}"
+      JD_COSTS_TTL_RANGE: "${JD_COSTS_TTL_RANGE:-600}"
+      JD_COSTS_TTL_FULL: "${JD_COSTS_TTL_FULL:-3600}"
+      JD_COSTS_REFRESH_TIMEOUT: "${JD_COSTS_REFRESH_TIMEOUT:-90}"
       JD_COSTS_TIMEOUT: "${JD_COSTS_TIMEOUT:-20}"
       # ---- 登录态保活：后台进程定时「用一下」京准通，防止 sdtoken 30 分钟过期被踢 ----
       JD_KEEPALIVE: "${JD_KEEPALIVE:-1}"
