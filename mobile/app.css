@@ -473,10 +473,10 @@ main{padding-bottom:calc(var(--tab-h) + var(--sab) + 12px)}
   display:grid;place-items:center;font-size:15px;line-height:1;
 }
 .pillrow{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+/* 排序条：换行而不是横滑 —— 横滑会把「只看亏损」这种最该点的按钮藏在屏幕外 */
 .sortbar{
-  display:flex;gap:6px;overflow-x:auto;padding:0 0 10px;scrollbar-width:none;
+  display:flex;gap:6px;flex-wrap:wrap;padding:0 0 10px;
 }
-.sortbar::-webkit-scrollbar{display:none}
 
 @media (min-width:560px){
   .kpis{grid-template-columns:repeat(3,1fr)}
