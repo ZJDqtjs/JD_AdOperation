@@ -866,26 +866,35 @@
       '<button class="rtbtn" type="button" data-act="rt-refresh">刷新实时</button>' +
       '<span class="sub">' + rtSub + '</span></div><div class="card-b">';
     if (isRt && rt.available) {
+      // 全部走 **下单预估口径**（perf），与桌面端今日实时一致。
+      // 完成/付款口径（订单明细，T+1 落）另起一行，标清日期，别混着看。
       h += '<div class="kpis k3">' +
-        kpi('订单', kMoney(rt.orders)) +
-        kpi('GMV' + (rt.ordersDay && rt.ordersDay !== rt.day ? '·' + md(rt.ordersDay) : ''), yuan(rt.gmv)) +
-        kpi('费用', yuan(rt.fee)) +
+        kpi('下单订单量', kMoney(rt.orders)) +
+        kpi('预估 GMV', yuan(rt.gmv)) +
+        kpi('预估费用', yuan(rt.fee)) +
         '</div><div class="kpis k3" style="margin-top:9px">' +
         kpi('团长', kMoney(rt.leaders)) + kpi('点击', kMoney(rt.clicks)) +
-        kpi('活动数', kMoney(rt.activities)) + '</div>';
+        kpi('活动数', kMoney(rt.paidActivities != null ? rt.paidActivities : rt.activities)) +
+        '</div>';
+      if (rt.paidGmv != null) {
+        h += '<div class="note" style="padding:10px 0 0">完成口径（订单明细 T+1 落）：' +
+          '成交 ' + yuan(rt.paidGmv) + ' · 费用 ' + yuan(rt.paidFee) +
+          ' · ' + esc(md(rt.ordersDay)) + '</div>';
+      }
     } else {
       const skus = d.skus || [];
-      const totOrder = skus.reduce((a, s) => a + (num(s.fiOrderCnt) || num(s.orderCnt) || 0), 0);
-      const totGmv = skus.reduce((a, s) => a + (num(s.fiGmv) || num(s.orderGmv) || 0), 0);
+      const totOrder = skus.reduce((a, s) => a + (num(s.orderCnt) || 0), 0);
+      const totGmv = skus.reduce((a, s) => a + (num(s.orderGmv) || 0), 0);
+      const totFi = skus.reduce((a, s) => a + (num(s.fiOrderCnt) || 0), 0);
       const totFee = skus.reduce((a, s) => a + (num(s.fee) || 0), 0);
       h += '<div class="kpis k3">' +
         kpi('SKU 数', kMoney(skus.length)) +
-        kpi('成交单', kMoney(totOrder)) +
-        kpi('成交额', yuan(totGmv)) +
+        kpi('下单订单量', kMoney(totOrder)) +
+        kpi('下单金额', yuan(totGmv)) +
         '</div><div class="kpis k3" style="margin-top:9px">' +
-        kpi('付费佣金', yuan(totFee)) +
+        kpi('完成订单量', kMoney(totFi)) +
+        kpi('预估费用', yuan(totFee)) +
         kpi('团长', kMoney(d.leaderTotal)) +
-        kpi('报名数', kMoney(d.signupTotal)) +
         '</div>';
     }
     h += '</div></div>';
@@ -925,14 +934,18 @@
           (uniq.length > 1 ? '<span class="tag amber">按天切换</span>' : '') +
           '</div>' +
           '</div>' +
-          '<div class="m"><div class="mv">' + kMoney(s.fiOrderCnt || s.orderCnt) + '</div>' +
-          '<div class="ms">出单 · ¥' + kMoney(s.fiGmv || s.orderGmv) + '</div></div>' +
+          '<div class="m"><div class="mv">' + kMoney(s.orderCnt) + '</div>' +
+          '<div class="ms">下单 · ¥' + kMoney(s.orderGmv) +
+          // 完成 0 也要显示：0 表示「还没结算出完成单」，不是「没有这个口径」
+          (s.fiOrderCnt != null ? ' · 完成' + kMoney(s.fiOrderCnt) : '') + '</div></div>' +
           '</div>';
       });
       h += '</div></div>';
-      h += '<p class="note">出单为下单口径，成交额为支付口径。团长/活动按所选区间**逐天裁定**：' +
-        '同一天多个团长覆盖时取佣金+服务费最高的那位，只有真正生效过的才列在这里；' +
-        '点一行看这个 SKU 的全部报名明细。</p>';
+      h += '<p class="note">数字口径与桌面端「商品效果」一致：' +
+        '<b>下单订单量/下单金额</b>是数据看板的团长招商计划口径；' +
+        '<b>完成订单量/完成金额</b>是支付口径（T+1 结算），两者不一样大。' +
+        '团长/活动按所选区间<b>逐天裁定</b>：同一天多个团长覆盖时取佣金+服务费最高的，' +
+        '只有真正生效过的才列在这里；点一行看这个 SKU 的全部报名明细。</p>';
     }
 
     // ── 团长榜
@@ -1062,8 +1075,18 @@
     });
     const isEff = (l) => !!effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.optTime || '')];
     let h = '<div class="kpis k3" style="margin-bottom:12px">' +
-      kpi('出单', kMoney(s.orderCnt)) + kpi('成交单', kMoney(s.fiOrderCnt)) +
-      kpi('成交额', yuan(s.fiGmv || s.orderGmv)) + '</div>';
+      kpi('下单订单量', kMoney(s.orderCnt)) +
+      kpi('下单金额', yuan(s.orderGmv)) +
+      kpi('完成订单量', kMoney(s.fiOrderCnt)) + '</div>';
+    h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+      '<div class="r"><span class="k">完成金额</span><span class="v">' + yuan(s.fiGmv) + '</span></div>' +
+      '<div class="r"><span class="k">点击量</span><span class="v">' + kMoney(s.clicks) + '</span></div>' +
+      '<div class="r"><span class="k">预估费用</span><span class="v">' + yuan(s.fee) + '</span></div>' +
+      (s.payComm != null ? '<div class="r"><span class="k">付款佣金</span><span class="v">' +
+        yuan(s.payComm) + '</span></div>' : '') +
+      '<div class="r"><span class="k">ROI</span><span class="v">' +
+      (s.roi ? s.roi.toFixed(2) : '—') + '</span></div>' +
+      '</div></div></div>';
     h += '<div class="card"><div class="card-h"><h3>报名明细</h3>' +
       '<span class="sub">' + signups.length + ' 条</span></div><div class="card-b tight">' +
       '<div class="mini-table">';
@@ -1097,8 +1120,6 @@
       h += '</div></div></div>';
     }
     h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
-      '<div class="r"><span class="k">点击</span><span class="v">' + kMoney(s.clicks) + '</span></div>' +
-      '<div class="r"><span class="k">付费佣金</span><span class="v">¥' + kMoney(s.fee) + '</span></div>' +
       '<div class="r"><span class="k">团长数</span><span class="v">' + (s.leaderCount || 0) + ' 个</span></div>' +
       '<div class="r"><span class="k">数据源</span><span class="v">' +
       ({ db: '数据看板 SKU 级', realtime: '今日实时', ord: '订单明细', signup: '仅报名' }[s.src] || s.src) +

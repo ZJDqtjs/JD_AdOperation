@@ -603,6 +603,18 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
               "skus": int(_f(summ.get("inOrderSkuCnt"))),
               "fetchedAt": d.get("fetchedAt") or ""}
         break
+    # 预估 GMV / 预估费用：与桌面端 today_perf_meta 同源（perf 的 sku 预估），
+    # 这样「今日实时」卡里的 GMV 和桌面端是同一个数，别混用订单明细口径。
+    try:
+        pmeta = activity.today_perf_meta(keys)
+        rt["gmv"] = pmeta.get("gmv")
+        rt["fee"] = pmeta.get("fee")
+        rt["orders"] = int(_f(pmeta.get("order")))
+        rt["clicks"] = int(_f(pmeta.get("click")))
+        if pmeta.get("fetchedAt"):
+            rt["fetchedAt"] = pmeta.get("fetchedAt")
+    except Exception:  # noqa: BLE001
+        pass
     # 订单明细是 T+1 落的：今天多半还没抓到，退到最近有明细的那天，
     # 并把日期标出来（别让人以为这是今天的 GMV）。
     orders_day = today_iso
@@ -632,11 +644,13 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
         order_day = order_day or str(d.get("date") or "")
         fetched = fetched or str(d.get("fetchedAt") or "")
     if order_day:
-        rt["gmv"] = _r2(gmv)
-        rt["fee"] = _r2(fee)
-        rt["activities"] = activities
+        # 订单明细是**完成/付款口径**且 T+1 落，跟 perf 的「下单预估」不是一个数，
+        # 单独放字段，界面上标清日期，别和上面的预估 GMV 混在一张卡里。
+        rt["paidGmv"] = _r2(gmv)
+        rt["paidFee"] = _r2(fee)
+        rt["paidActivities"] = activities
         rt["ordersDay"] = order_day
-        rt["fetchedAt"] = fetched or rt.get("fetchedAt", "")
+        rt["paidFetchedAt"] = fetched
         rt["available"] = True
 
     # ---- 报名清单（区间内报名 / 区间内生效）
@@ -934,6 +948,7 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
 
         # 「今日」优先走实时：数据看板的逐日库里今天还没落，
         # 用 db 会把今天的数当成 0。
+        pay_comm = None
         if rt is not None:
             src = "realtime"
             clicks = int(_f(rt.get("clicks")))
@@ -941,7 +956,9 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             order_gmv = _r2(rt.get("orderGmv"))
             fi_order = int(_f(rt.get("fiOrderCnt")))
             fi_gmv = _r2(rt.get("fiOrderGmv"))
-            fee = 0.0
+            # 实时不返回预估费用（要次日结算），桌面端这里也是留空显示「—」，
+            # 写 0 会被读成「不花钱」，是误导。
+            fee = None
             days_n = 1
         elif dbm:
             src = "db"
@@ -950,7 +967,8 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             order_gmv = _r2(dbm["orderGmv"])
             fi_order = int(dbm["fiOrderCnt"])
             fi_gmv = _r2(dbm["fiOrderGmv"])
-            fee = _r2(dbm["payCommAmount"])
+            fee = _r2(dbm["preCommAmount"])
+            pay_comm = _r2(dbm["payCommAmount"])
             days_n = int(dbm["_n"])
         elif om and (om["orders"] or om["gmv"]):
             src = "ord"
@@ -1083,7 +1101,12 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             "fiOrderCnt": fi_order,
             "fiGmv": fi_gmv,
             "fee": fee,
-            "roi": round(fi_gmv / fee, 2) if fee else 0.0,
+            "payComm": pay_comm,
+            # ROI 与桌面端一致：下单订单金额 ÷ 预估费用
+            # （桌面端 activity_ui：roi_html = order_gmv / fee，不是完成金额）
+            # 没有费用（今日实时要次日结算）时给 None，界面显示「—」，
+            # 不要给 0 —— 0 会被读成「白送」。
+            "roi": round(order_gmv / fee, 2) if fee else None,
             # leaders：只有当期真正生效过的团长（列表用）
             "leaders": leaders,
             # signups：全部报名（明细抽屉用）——「报名过」≠「现在在跑」
