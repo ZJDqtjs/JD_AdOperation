@@ -826,14 +826,14 @@
           : (r.priceSource === 'probe' ? '<span class="tag teal">商品页</span>' : '');
         const szNote = (r.priceSource !== 'sz' && latest != null && real != null
           && Math.abs(real - latest) > 0.15)
-          ? ' · 商智¥' + latest.toFixed(2) : '';
+          ? '<span class="tag grey">商智¥' + latest.toFixed(2) + '</span>' : '';
         h += '<div class="row" data-price-row="' + esc(r.skuId) + '">' +
           (r.img ? '<img class="thumb" loading="lazy" src="' + esc(r.img) + '" alt="">' : '') +
           '<div class="grow"><div class="t">' + esc(r.shortName || r.name) + '</div>' +
           '<div class="s">' + esc(r.skuId) + ' · 均价 ' +
-          (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) + szNote + '</div>' +
-          ((badges.length || srcTag) ? '<div class="badgeRow">' +
-            (srcTag ? srcTag : '') + badges.map((b) =>
+          (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) + '</div>' +
+          ((badges.length || srcTag || szNote) ? '<div class="badgeRow">' +
+            (srcTag ? srcTag : '') + szNote + badges.map((b) =>
             '<span class="tag ' + b.cls + '">' + esc(b.text) + '</span>').join('') +
             '</div>' : '') +
           '</div>' +
@@ -1052,12 +1052,15 @@
     const s = skus.filter((x) => String(x.skuId) === String(skuId)
       && (!account || x.account === account))[0];
     if (!s) { toast('这个 SKU 不在当前区间里'); return; }
-    // 抽屉列**全部报名**（「报名过」≠「现在在跑」），生效的标出来
+    // 抽屉列**全部报名**（「报名过」≠「现在在跑」），生效的标出来。
+    // 生效名单里的 startDate/endDate 是「实际生效的那几天」，和报名原始区间
+    // 不一样，所以要按 团长+活动+报名时间 认人，不能拿日期段去比。
     const signups = s.signups || s.leaders || [];
     const effKey = {};
     (s.leaders || []).forEach((l) => {
-      effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.startDate || '') + '|' + (l.endDate || '')] = 1;
+      effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.optTime || '')] = 1;
     });
+    const isEff = (l) => !!effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.optTime || '')];
     let h = '<div class="kpis k3" style="margin-bottom:12px">' +
       kpi('出单', kMoney(s.orderCnt)) + kpi('成交单', kMoney(s.fiOrderCnt)) +
       kpi('成交额', yuan(s.fiGmv || s.orderGmv)) + '</div>';
@@ -1065,7 +1068,7 @@
       '<span class="sub">' + signups.length + ' 条</span></div><div class="card-b tight">' +
       '<div class="mini-table">';
     signups.forEach((l) => {
-      const on = effKey[l.cpUnionId + '|' + l.activityId + '|' + (l.startDate || '') + '|' + (l.endDate || '')];
+      const on = isEff(l);
       h += '<div class="r" style="align-items:flex-start">' +
         '<span class="k" style="width:auto;flex:1">' + esc(l.cpUnionName || '—') +
         (l.official ? ' <span class="tag blue">官方</span>' : '') +
