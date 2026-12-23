@@ -192,6 +192,15 @@ main{padding-bottom:calc(var(--tab-h) + var(--sab) + 12px)}
   font-size:15px;font-weight:700;color:var(--ink);font-family:var(--mono);
   white-space:nowrap;letter-spacing:-.3px;
 }
+/* 大数旁边的小标签（ROI / 出单 …），避免「5.02」这种数看不出是什么 */
+.row .m .mv .ml{
+  font-style:normal;font-size:9.5px;font-weight:700;color:var(--muted2);
+  letter-spacing:.4px;margin-right:3px;vertical-align:1px;
+  font-family:var(--sans);
+}
+/* 一行里挂多个小标签（佣金 / 服务费 / 生效期 / 多团长） */
+.badgeRow{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
+.badgeRow .tag{font-family:var(--mono);font-weight:600}
 .row .m .ms{font-size:11px;color:var(--muted2);margin-top:1px;white-space:nowrap}
 .row .m .mv.up{color:var(--green)}
 .row .m .mv.dn{color:var(--red)}
@@ -359,6 +368,53 @@ main{padding-bottom:calc(var(--tab-h) + var(--sab) + 12px)}
 }
 .toast[hidden]{display:none}
 @keyframes toastin{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}
+
+/* ------------------------------------------------------------------ 搜索 */
+.searchbar{
+  display:flex;align-items:center;gap:8px;padding:0 11px;height:38px;
+  border-radius:var(--r-sm);background:var(--card);border:1px solid var(--hair);
+  margin-bottom:11px;
+}
+.searchbar svg{width:16px;height:16px;color:var(--muted2);flex:none}
+.searchbar input{
+  flex:1;min-width:0;border:0;outline:none;background:transparent;
+  font-family:var(--sans);font-size:14px;color:var(--ink);
+}
+.searchbar input::placeholder{color:var(--muted2)}
+.searchbar .ib-x{
+  flex:none;width:22px;height:22px;border-radius:50%;border:0;
+  background:var(--soft);color:var(--muted);font-size:14px;line-height:1;cursor:pointer;
+}
+.searchnote{margin:-4px 2px 8px;font-size:11.5px;color:var(--muted2)}
+
+/* ------------------------------------------------------------------ 日期选择 */
+.daterow{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.daterow label{
+  flex:none;width:40px;font-size:12.5px;color:var(--muted2);font-weight:600;
+}
+.daterow input{
+  flex:1;min-width:0;height:38px;padding:0 10px;border-radius:var(--r-sm);
+  border:1px solid var(--hair);background:var(--canvas);color:var(--ink);
+  font-family:var(--mono);font-size:13.5px;
+}
+.daterow input:focus{outline:none;border-color:var(--primary)}
+.quickrow{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.hint{font-size:11.5px;color:var(--muted2);line-height:1.7;margin:10px 0 0}
+
+/* 结论条：ROI 对照保本线/放量线的一句话结论 —— 这是「数据有没有意义」的关键 */
+.verdict{
+  padding:11px 14px;border-radius:var(--r-sm);margin-bottom:11px;
+  background:var(--card);border:1px solid var(--hair);
+}
+.verdict.bad{background:var(--redbg);border-color:var(--redbd)}
+.verdict.good{background:var(--greenbg);border-color:var(--greenbd)}
+.verdict .v-t{font-size:13px;font-weight:700;color:var(--ink);line-height:1.5}
+.verdict.bad .v-t{color:var(--red)}
+.verdict.good .v-t{color:var(--green)}
+.verdict .v-d{font-size:11.5px;color:var(--muted);margin-top:3px;line-height:1.65}
+.verdict .v-d b{font-family:var(--mono);color:var(--ink);font-weight:700}
+.verdict.bad .v-d b{color:var(--red)}
+.verdict.good .v-d b{color:var(--green)}
 
 /* ------------------------------------------------------------------ 杂项 */
 .mono{font-family:var(--mono);letter-spacing:-.3px}

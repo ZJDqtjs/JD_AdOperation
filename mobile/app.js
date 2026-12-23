@@ -20,12 +20,14 @@
   const S = {
     view: 'home',
     account: localStorage.getItem('m.acct') || 'all',
-    rangeKey: localStorage.getItem('m.range') || 'd7',
+    viewRanges: {},       // 每个页签各自记住选的区间（利润页选上月，切到广告页不受影响）
+    custom: null,         // 利润页自定义区间 {start, end}
     ranges: {},
     meta: null,
     data: {},
     busy: false,
-    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'gmv' },
+    sort: { ads: 'cost', profit: 'net', price: 'amt' },
+    q: { price: '' },     // 价格页搜索词
   };
 
   const VIEWS = {
@@ -241,38 +243,80 @@
     return body;
   }
 
-  /* ------------------------------------------------------------------ 区间 */
+  /* ------------------------------------------------------------------ 区间
+   * 每个页签有自己的区间选项：利润页要的是「上月/上上月/自定义」，
+   * 活动页要的是「今日实时」，其它页是常规的相对天数。
+   */
+  const CHIP_SETS = {
+    home: ['d1', 'd3', 'd7', 'd30', 'mtd'],
+    ads: ['d1', 'd3', 'd7', 'd30', 'mtd'],
+    profit: ['lm', 'lm2', 'mtd', 'd30', 'custom'],
+    price: ['d1', 'd3', 'd7', 'd30', 'mtd'],
+    // 活动页有「今日实时」：团长的实时数据是当天抓的，和广告/商品的分日口径不同
+    activity: ['rt', 'd1', 'd7', 'd30', 'mtd'],
+  };
+
+  function monthStartOf(d) { return d.slice(0, 8) + '01'; }
+  function monthEndOf(d) {
+    const x = parseDay(d);
+    x.setMonth(x.getMonth() + 1);
+    x.setDate(0);
+    return fmtDay(x);
+  }
+  // 上一个自然月的 1 号。
+  // 注意不能写成 monthEndOf(昨天)：12/22 的月末还是 12/31，会算成当月。
+  function prevMonthStart(day) {
+    const x = parseDay(day);
+    x.setDate(1);                 // 先落到 1 号，避免 29/30/31 号 setMonth 溢出
+    x.setMonth(x.getMonth() - 1);
+    return fmtDay(x);
+  }
+
   function buildRanges() {
-    const newest = (S.meta && S.meta.newest) || null;
-    const end = newest || todayStr();
-    const monthStart = end.slice(0, 8) + '01';
-    const today = todayStr();
-    const oneLabel = end === today ? '今日'
-      : (end === addDays(today, -1) ? '昨天' : md(end));
+    const newest = (S.meta && S.meta.newest) || todayStr();
+    const t = todayStr();
+    const oneLabel = newest === t ? '今日'
+      : (newest === addDays(t, -1) ? '昨天' : md(newest));
+    // 上月 / 上上月按自然月（到月末），这样正好对上桌面端按月存的那几张利润表
+    const lmStart = prevMonthStart(t);
+    const lm2Start = prevMonthStart(lmStart);
     S.ranges = {
-      d1: { start: end, end: end, label: oneLabel },
-      d3: { start: addDays(end, -2), end: end, label: '近3天' },
-      d7: { start: addDays(end, -6), end: end, label: '近7天' },
-      d30: { start: addDays(end, -29), end: end, label: '近30天' },
-      mtd: { start: monthStart, end: end, label: '本月' },
+      rt: { start: t, end: t, label: '今日实时' },
+      d1: { start: newest, end: newest, label: oneLabel },
+      d3: { start: addDays(newest, -2), end: newest, label: '近3天' },
+      d7: { start: addDays(newest, -6), end: newest, label: '近7天' },
+      d30: { start: addDays(newest, -29), end: newest, label: '近30天' },
+      mtd: { start: monthStartOf(newest), end: newest, label: '本月' },
+      lm: { start: lmStart, end: monthEndOf(lmStart), label: '上月' },
+      lm2: { start: lm2Start, end: monthEndOf(lm2Start), label: '上上月' },
     };
-    if (!S.ranges[S.rangeKey]) S.rangeKey = 'd7';
+    if (!S.viewRanges.profit) S.viewRanges.profit = 'mtd';
+    if (!S.viewRanges.activity) S.viewRanges.activity = 'rt';
+    // 默认区间：概览/广告/价格用近 7 天（一天的数据看不出趋势），活动用今日实时
+    const DEF = { home: 'd7', ads: 'd7', price: 'd7', profit: 'mtd', activity: 'rt' };
+    Object.keys(DEF).forEach((v) => {
+      if (!S.viewRanges[v]) S.viewRanges[v] = DEF[v];
+    });
     renderChips();
   }
 
   function renderChips() {
     const box = $('#rangeChips');
-    const keys = Object.keys(S.ranges);
+    const keys = CHIP_SETS[S.view] || CHIP_SETS.home;
+    const cur = S.viewRanges[S.view];
     box.innerHTML = keys.map((k) => {
       const r = S.ranges[k];
-      const on = k === S.rangeKey ? ' on' : '';
+      const label = k === 'custom' ? '自定义区间' : (r ? r.label : k);
+      const on = k === cur ? ' on' : '';
       return '<button class="chip' + on + '" type="button" data-range="' + k + '">' +
-        esc(r.label) + '</button>';
+        esc(label) + '</button>';
     }).join('');
   }
 
   function curRange() {
-    return S.ranges[S.rangeKey] || S.ranges.d7;
+    const key = S.viewRanges[S.view] || 'd7';
+    if (key === 'custom' && S.custom) return S.custom;
+    return S.ranges[key] || S.ranges.d7;
   }
 
   /* ------------------------------------------------------------------ 顶栏 */
@@ -322,6 +366,28 @@
       '" data-sort="' + key + '">' + label + '</button>';
   }
 
+  // 右下角那组数：大数是 ROI，小字是成交额。
+  // 之前写成「ROI 68,765」——标签写着 ROI、值却是成交额，看着就像写反了。
+  function roiCell(roi, amt, cls) {
+    return '<div class="m"><div class="mv">' +
+      '<i class="ml">ROI</i>' + (num(roi) || 0).toFixed(2) + '</div>' +
+      '<div class="ms">成交 ' + kMoney(amt) + '</div></div>';
+  }
+
+  // 保本线徽标：ROI 低于保本 = 花钱买亏，高于放量线 = 可以加投。
+  // 没有保本线，ROI 4.88 这个数字本身说明不了任何事。
+  function beBadge(roi, be, grow) {
+    if (!be) return '';
+    const r = num(roi) || 0;
+    if (r < be) {
+      return '<span class="tag red">低于保本 ' + be + '</span>';
+    }
+    if (grow && r >= grow) {
+      return '<span class="tag green">可放量 ' + grow + '+</span>';
+    }
+    return '<span class="tag grey">保本 ' + be + '</span>';
+  }
+
   /* ------------------------------------------------------------------ 渲染 */
   function kpi(label, value, delta, extra) {
     return '<div class="kpi"><div class="k">' + esc(label) + '</div><div class="v">' +
@@ -337,17 +403,6 @@
 
   // 区间条：把「这页数据到底是哪一段」摆到最上面。
   // 利润页会命中历史缓存，顶部 chips 选的区间和实际看到的数据经常不是一段。
-  function rangeBanner(actual, note) {
-    if (!actual || !actual.start || !actual.end) return '';
-    const want = curRange();
-    const same = want && actual.start === want.start && actual.end === want.end;
-    return '<div class="rangebar' + (same ? '' : ' warn') + '">' +
-      '<span class="rk">数据区间</span>' +
-      '<span class="rv">' + esc(md(actual.start)) + ' ~ ' + esc(md(actual.end)) + '</span>' +
-      (same ? '' : '<span class="rn">与顶部所选区间不同</span>') +
-      (note ? '<span class="rn">' + esc(note) + '</span>' : '') + '</div>';
-  }
-
   function errBox(msg, retry) {    return '<div class="card"><div class="empty err"><div class="ic">⚠</div>' +
       '<div class="t">加载失败</div><div class="s">' + esc(msg) + '</div>' +
       (retry ? '<button class="btn" type="button" data-act="retry">重试</button>' : '') +
@@ -378,9 +433,21 @@
     h += '<div class="kpis k4">';
     h += kpi('广告花费', yuan(a.cost), deltaHtml(dl.cost, true));
     h += kpi('广告成交额', yuan(a.amt), deltaHtml(dl.amt));
-    h += kpi('投产比 ROI', (num(a.roi) || 0).toFixed(2), deltaHtml(dl.roi));
+    h += kpi('投产比 ROI', (num(a.roi) || 0).toFixed(2), deltaHtml(dl.roi),
+      a.breakeven ? '保本 ' + a.breakeven + ' · 放量 ' + (a.growLine || '—') : '');
     h += kpi('广告订单', kMoney(a.ord), deltaHtml(dl.ord));
     h += '</div>';
+
+    // 保本线是 ROI 的参照：低于保本 = 整体在花钱买亏
+    if (a.breakeven) {
+      const r = num(a.roi) || 0;
+      const below = r < a.breakeven;
+      h += '<div class="verdict' + (below ? ' bad' : (a.growLine && r >= a.growLine ? ' good' : '')) + '">' +
+        '<div class="v-t">' + (below ? '低于保本线' : (a.growLine && r >= a.growLine ? '达到放量线' : '在保本线之上')) + '</div>' +
+        '<div class="v-d">本期 ROI <b>' + r.toFixed(2) + '</b> · 保本线 <b>' + a.breakeven +
+        '</b> · 放量线 <b>' + (a.growLine || '—') + '</b> · 加权毛利率 ' +
+        (num(a.margin) == null ? '—' : pctPlain(a.margin * 100, 1)) + '</div></div>';
+    }
 
     // 趋势
     h += '<div class="card"><div class="card-h"><h3>逐日走势</h3><span class="sub">' +
@@ -406,7 +473,8 @@
     h += '<div class="sec-title">本期速览</div><div class="kpis k3">';
     h += '<div class="kpi" data-tab="profit"><div class="k">净利</div><div class="v">' +
       (pr.available ? yuan(pr.net) : '—') + '</div><div class="d flat">' +
-      (pr.available ? '净利率 ' + pctPlain(pr.netRate, 1) : '暂无缓存') + '</div></div>';
+      (pr.available ? '净利率 ' + pctPlain(pr.netRate, 1) +
+        (pr.range ? ' · ' + md(pr.range.start) : '') : '暂无缓存') + '</div></div>';
     h += '<div class="kpi" data-tab="price"><div class="k">前台价</div><div class="v">' +
       (pc.available ? (num(pc.up) + '/' + num(pc.down)) : '—') + '</div><div class="d flat">' +
       (pc.available ? '涨 / 跌 SKU 数' : '暂无数据') + '</div></div>';
@@ -421,9 +489,7 @@
       a.accounts.forEach((acc) => {
         h += '<div class="row" style="cursor:default"><div class="grow"><div class="t">' +
           esc(acc.label) + '</div><div class="s">花费 ' + kMoney(acc.cost) + ' · 订单 ' +
-          kMoney(acc.ord) + '</div></div><div class="m"><div class="mv">' +
-          (num(acc.roi) || 0).toFixed(2) + '</div><div class="ms">ROI · 成交 ' +
-          kMoney(acc.amt) + '</div></div></div>';
+          kMoney(acc.ord) + '</div></div>' + roiCell(acc.roi, acc.amt) + '</div>';
       });
       h += '</div></div>';
     }
@@ -452,7 +518,8 @@
     h += '<div class="kpis">';
     h += kpi('花费', yuan(a.cost), deltaHtml(dl.cost, true));
     h += kpi('成交额', yuan(a.amt), deltaHtml(dl.amt));
-    h += kpi('ROI', (num(a.roi) || 0).toFixed(2), deltaHtml(dl.roi));
+    h += kpi('ROI', (num(a.roi) || 0).toFixed(2), deltaHtml(dl.roi),
+      a.breakeven ? '保本 ' + a.breakeven + ' · 放量 ' + (a.growLine || '—') : '');
     h += kpi('订单', kMoney(a.ord), deltaHtml(dl.ord));
     h += kpi('点击', kMoney(a.clk), deltaHtml(dl.clk));
     h += kpi('展现', kMoney(a.imp), deltaHtml(dl.imp));
@@ -464,6 +531,17 @@
     h += kpi('单笔成本', '¥' + (num(a.cpa) || 0).toFixed(2));
     h += '</div>';
 
+    if (a.breakeven) {
+      const r = num(a.roi) || 0;
+      const below = r < a.breakeven;
+      h += '<div class="verdict' + (below ? ' bad' : (a.growLine && r >= a.growLine ? ' good' : '')) + '">' +
+        '<div class="v-t">' + (below ? 'ROI 低于保本线，这一篮广告在花钱买亏'
+          : (a.growLine && r >= a.growLine ? 'ROI 已过放量线，可以加投' : 'ROI 在保本线之上')) + '</div>' +
+        '<div class="v-d">ROI <b>' + r.toFixed(2) + '</b> · 保本线 <b>' + a.breakeven +
+        '</b> · 放量线 <b>' + (a.growLine || '—') + '</b> · 加权毛利率 ' +
+        (num(a.margin) == null ? '—' : pctPlain(a.margin * 100, 1)) + '</div></div>';
+    }
+
     h += '<div class="card"><div class="card-h"><h3>逐日走势</h3><span class="sub">' +
       esc(md(d.range.start)) + ' ~ ' + esc(md(d.range.end)) + '</span></div>' +
       '<div class="card-b">' + trendChart(d.daily) + '</div></div>';
@@ -473,9 +551,7 @@
       a.accounts.forEach((acc) => {
         h += '<div class="row" style="cursor:default"><div class="grow"><div class="t">' +
           esc(acc.label) + '</div><div class="s">' + (acc.days || 0) + ' 天 · 花费 ' +
-          kMoney(acc.cost) + '</div></div><div class="m"><div class="mv">' +
-          (num(acc.roi) || 0).toFixed(2) + '</div><div class="ms">ROI · 成交 ' +
-          kMoney(acc.amt) + '</div></div></div>';
+          kMoney(acc.cost) + '</div></div>' + roiCell(acc.roi, acc.amt) + '</div>';
       });
       h += '</div></div>';
     }
@@ -498,7 +574,7 @@
     if (!plans.length) {
       h += '<div class="card"><div class="empty"><div class="s">该区间没有计划数据</div></div></div>';
     } else {
-      h += '<div class="card"><div class="list">';
+      h += '<div class="card"><div class="list" data-list="plans">';
       plans.forEach((p, i) => {
         const roi = num(p.roi) || 0;
         const cls = roi >= 5 ? 'green' : roi >= 2 ? 'amber' : 'red';
@@ -506,8 +582,7 @@
           (i + 1) + '</div><div class="grow"><div class="t">' + esc(short(p.name, 22)) + '</div>' +
           '<div class="s">花费 ' + kMoney(p.cost) + ' · 订单 ' + kMoney(p.ord) +
           ' · 转化 ' + pctPlain(p.cvr, 1) + '</div></div>' +
-          '<div class="m"><div class="mv">' + roi.toFixed(2) + '</div>' +
-          '<div class="ms"><span class="tag ' + cls + '">ROI ' + kMoney(p.amt) + '</span></div></div></div>';
+          roiCell(p.roi, p.amt) + '</div>';
       });
       h += '</div></div>';
     }
@@ -517,13 +592,17 @@
     if (!skus.length) {
       h += '<div class="card"><div class="empty"><div class="s">该区间没有商品数据</div></div></div>';
     } else {
-      h += '<div class="card"><div class="list">';
+      h += '<div class="card"><div class="list" data-list="skus">';
       skus.forEach((s, i) => {
         h += '<div class="row" style="cursor:default"><div class="idx' + (i < 3 ? ' top' : '') + '">' +
-          (i + 1) + '</div><div class="grow"><div class="t">' + esc(short(s.name, 22)) + '</div>' +
-          '<div class="s">花费 ' + kMoney(s.cost) + ' · 订单 ' + kMoney(s.ord) + '</div></div>' +
-          '<div class="m"><div class="mv">' + (num(s.roi) || 0).toFixed(2) + '</div>' +
-          '<div class="ms">ROI · 成交 ' + kMoney(s.amt) + '</div></div></div>';
+          (i + 1) + '</div><div class="grow"><div class="t">' +
+          esc(s.shortName || s.name || s.skuId) + '</div>' +
+          '<div class="s">' + esc(s.skuId) + ' · 花费 ' + kMoney(s.cost) +
+          ' · 订单 ' + kMoney(s.ord) + '</div>' +
+          '<div class="badgeRow">' + beBadge(s.roi, s.breakeven, s.growLine) +
+          (s.grossPerOrder != null ? '<span class="tag teal">单均毛利¥' +
+            num(s.grossPerOrder).toFixed(2) + '</span>' : '') + '</div>' +
+          '</div>' + roiCell(s.roi, s.amt) + '</div>';
       });
       h += '</div></div>';
     }
@@ -533,6 +612,9 @@
   /* ------------------------------------------------------------------ 利润 */
   function renderProfit(d) {
     let h = '';
+    const want = curRange();
+    const wantTxt = esc(md(want.start)) + ' ~ ' + esc(md(want.end));
+
     if (d.needRun) {
       const spans = ((S.meta && S.meta.profitSpans) || []).slice(-6).reverse();
       let alt = '';
@@ -546,19 +628,28 @@
         });
         alt += '</div></div>';
       }
-      h += rangeBanner(d.range, '这一段还没有利润缓存');
+      h += '<div class="rangebar warn"><span class="rk">所选区间</span>' +
+        '<span class="rv">' + wantTxt + '</span><span class="rn">这一段还没有利润缓存</span></div>';
       h += '<div class="card"><div class="empty"><div class="ic">◷</div>' +
         '<div class="t">这个区间还没有利润结果</div>' +
         '<div class="s">月度利润需要抓商智成交并按 SKU 合并算成本，' +
         '会启动浏览器跑一次（几分钟）。确定要现在算吗？</div>' +
-        '<button class="btn" type="button" data-act="run-profit">计算本期利润</button>' +
+        '<button class="btn" type="button" data-act="run-profit">计算 ' +
+        esc(md(want.start)) + ' ~ ' + esc(md(want.end)) + ' 的利润</button>' +
         '</div>' + alt + '</div>';
       $('#profitWrap').innerHTML = h;
       return;
     }
 
     const t = d.totals || {};
-    h += rangeBanner(d.range, '命中本地缓存');
+    const actual = d.range || {};
+    const partial = d.partial;
+    h += '<div class="rangebar' + (partial ? ' warn' : '') + '">' +
+      '<span class="rk">数据区间</span>' +
+      '<span class="rv">' + esc(md(actual.start)) + ' ~ ' + esc(md(actual.end)) + '</span>' +
+      (partial ? '<span class="rn">与所选区间不同</span>' : '') +
+      (d.stitched ? '<span class="rn">由 ' + (d.pieces || []).length + ' 段缓存拼接</span>' : '') +
+      '</div>';
     h += '<div class="kpis k3">';
     h += kpi('净利', yuan(t.net));
     h += kpi('净利率', pctPlain(t.netRate, 1));
@@ -601,7 +692,7 @@
     if (!rows.length) {
       h += '<div class="card"><div class="empty"><div class="s">没有明细</div></div></div>';
     } else {
-      h += '<div class="card"><div class="list">';
+      h += '<div class="card"><div class="list" data-list="profit">';
       rows.forEach((r, i) => {
         const net = num(r.net) || 0;
         const rate = num(r.netRate);
@@ -622,6 +713,31 @@
   }
 
   /* ------------------------------------------------------------------ 价格 */
+  function priceBadges(r) {
+    // 供货价 / 优惠券 / 秒杀 —— 手机上一眼要能判断「这个价还赚不赚、要不要调」
+    // 这里只摆**事实**：供货价（扣点前采购额）、券、秒杀。
+    // 真实毛利要把运费/包材/平台费都算进去，那个数在「广告」页的 SKU 行上
+    // （带保本线），别在这儿用「前台价 - 供货价」凑一个会误导人的毛利率。
+    const b = [];
+    const supply = num(r.supplyGross);
+    if (supply != null) b.push({ cls: 'grey', text: '供货¥' + supply.toFixed(0) });
+    if (r.coupon) b.push({ cls: 'amber', text: '券 ' + String(r.coupon).slice(0, 10) });
+    const sec = r.unionSeckill || {};
+    const psec = r.probeSeckill || {};
+    const secOn = sec.on || psec.on;
+    if (secOn) {
+      const sp = num(sec.price != null ? sec.price : psec.price);
+      b.push({ cls: 'red', text: '秒杀' + (sp != null ? '¥' + sp.toFixed(2) : '') });
+    }
+    return b;
+  }
+
+  function priceMatches(r, q) {
+    if (!q) return true;
+    const hay = [r.name, r.shortName, r.skuId, r.itemName].join(' ').toLowerCase();
+    return hay.indexOf(q.toLowerCase()) >= 0;
+  }
+
   function renderPrice(d) {
     let h = '';
     const s = d.summary || {};
@@ -633,16 +749,22 @@
     h += '</div>';
 
     const u = d.union || {}, p = d.probe || {};
-    if (u.available || p.available) {
-      h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
-        '<div class="r"><span class="k">商品页实测</span><span class="v">' +
-        (p.available ? p.count + ' 个 SKU' : '—') + '</span></div>' +
-        '<div class="r"><span class="k">联盟券后</span><span class="v">' +
-        (u.available ? u.count + ' 个 SKU' : '—') + '</span></div>' +
-        '<div class="r"><span class="k">更新于</span><span class="v">' +
-        esc(((p.updatedAt || u.updatedAt || '') + '').replace('T', ' ').slice(5, 16)) + '</span></div>' +
-        '</div></div></div>';
-    }
+    h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+      '<div class="r"><span class="k">商品页实测</span><span class="v">' +
+      (p.available ? p.count + ' 个 SKU' : '—') + '</span></div>' +
+      '<div class="r"><span class="k">联盟券后</span><span class="v">' +
+      (u.available ? u.count + ' 个 SKU' : '—') + '</span></div>' +
+      '<div class="r"><span class="k">更新于</span><span class="v">' +
+      esc(((p.updatedAt || u.updatedAt || '') + '').replace('T', ' ').slice(5, 16)) + '</span></div>' +
+      '</div></div></div>';
+
+    // 搜索：名称 / 短名 / SKU 号都能命中
+    h += '<div class="searchbar">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" id="priceSearch" placeholder="搜商品名 / SKU 号" value="' +
+      esc(S.q.price) + '" autocomplete="off">' +
+      (S.q.price ? '<button class="ib-x" type="button" data-act="clear-search" aria-label="清除">×</button>' : '') +
+      '</div>';
 
     h += '<div class="sec-title">SKU 前台价</div>' +
       '<div class="sortbar">' +
@@ -653,20 +775,31 @@
       sortChip('price:priceLatest', '按价格') + sortChip('price:swingPct', '按波动') +
       '</div>';
 
-    const rows = sortRows(d.rows || [], 'price:' + S.sort.price);
+    const all = d.rows || [];
+    const hits = all.filter((r) => priceMatches(r, S.q.price));
+    const rows = sortRows(hits, 'price:' + S.sort.price);
+    if (S.q.price) {
+      h += '<p class="searchnote">匹配 ' + hits.length + ' / ' + all.length + ' 个 SKU</p>';
+    }
     if (!rows.length) {
-      h += '<div class="card"><div class="empty"><div class="s">该区间没有价格数据</div></div></div>';
+      h += '<div class="card"><div class="empty"><div class="s">' +
+        (S.q.price ? '没有匹配「' + esc(S.q.price) + '」的 SKU' : '该区间没有价格数据') +
+        '</div></div></div>';
     } else {
-      h += '<div class="card"><div class="list">';
+      h += '<div class="card"><div class="list" data-list="price">';
       rows.forEach((r) => {
         const ch = num(r.changeDodPct);
         const cls = ch == null ? 'flat' : ch > 0.5 ? 'up' : ch < -0.5 ? 'dn' : 'flat';
         const sp = sparkSVG(r.spark, 58, 20, cls);
+        const badges = priceBadges(r);
         h += '<div class="row" data-price-row="' + esc(r.skuId) + '">' +
           (r.img ? '<img class="thumb" loading="lazy" src="' + esc(r.img) + '" alt="">' : '') +
-          '<div class="grow"><div class="t">' + esc(short(r.name, 18)) + '</div>' +
-          '<div class="s">均价 ' + (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) +
-          ' · 成交 ' + kMoney(r.amt) + '</div></div>' +
+          '<div class="grow"><div class="t">' + esc(r.shortName || r.name) + '</div>' +
+          '<div class="s">' + esc(r.skuId) + ' · 均价 ' +
+          (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) + '</div>' +
+          (badges.length ? '<div class="badgeRow">' + badges.map((b) =>
+            '<span class="tag ' + b.cls + '">' + esc(b.text) + '</span>').join('') + '</div>' : '') +
+          '</div>' +
           (sp ? '<div style="flex:none;width:58px">' + sp + '</div>' : '') +
           '<div class="m"><div class="mv ' + (cls === 'flat' ? '' : cls) + '">' +
           (num(r.priceLatest) == null ? '—' : '¥' + num(r.priceLatest).toFixed(2)) + '</div>' +
@@ -683,32 +816,92 @@
   function renderActivity(d) {
     let h = '';
     const rt = d.realtime || {};
-    if (rt.available) {
-      // 订单明细是 T+1 落的，GMV/费用可能是前一天的，标清楚日期
-      const oDay = rt.ordersDay && rt.ordersDay !== rt.day ? ' · ' + md(rt.ordersDay) : '';
-      h += '<div class="card"><div class="card-h"><h3>今日实时</h3>' +
-        '<span class="sub">' + esc(md(rt.day)) + '</span></div><div class="card-b">' +
-        '<div class="kpis k3">' +
+    const isRt = (d.range || {}).start === (d.range || {}).end;
+
+    // ── 总览
+    h += '<div class="card"><div class="card-h"><h3>' +
+      (isRt ? '今日实时' : '区间总览') + '</h3><span class="sub">' +
+      esc(md((d.range || {}).start)) + (isRt ? '' : ' ~ ' + esc(md((d.range || {}).end))) +
+      '</span></div><div class="card-b">';
+    if (isRt && rt.available) {
+      h += '<div class="kpis k3">' +
         kpi('订单', kMoney(rt.orders)) +
-        kpi('GMV' + oDay, yuan(rt.gmv)) +
-        kpi('费用' + oDay, yuan(rt.fee)) +
+        kpi('GMV' + (rt.ordersDay && rt.ordersDay !== rt.day ? '·' + md(rt.ordersDay) : ''), yuan(rt.gmv)) +
+        kpi('费用', yuan(rt.fee)) +
         '</div><div class="kpis k3" style="margin-top:9px">' +
-        kpi('团长', kMoney(rt.leaders)) +
-        kpi('点击', kMoney(rt.clicks)) +
-        kpi('活动数', kMoney(rt.activities)) +
-        '</div></div></div>';
+        kpi('团长', kMoney(rt.leaders)) + kpi('点击', kMoney(rt.clicks)) +
+        kpi('活动数', kMoney(rt.activities)) + '</div>';
     } else {
-      h += emptyBox('暂无今日实时数据', '团长活动的实时数据需要先在桌面端跑一次「今日实时」抓取。');
+      const skus = d.skus || [];
+      const totOrder = skus.reduce((a, s) => a + (num(s.fiOrderCnt) || num(s.orderCnt) || 0), 0);
+      const totGmv = skus.reduce((a, s) => a + (num(s.fiGmv) || num(s.orderGmv) || 0), 0);
+      const totFee = skus.reduce((a, s) => a + (num(s.fee) || 0), 0);
+      h += '<div class="kpis k3">' +
+        kpi('SKU 数', kMoney(skus.length)) +
+        kpi('成交单', kMoney(totOrder)) +
+        kpi('成交额', yuan(totGmv)) +
+        '</div><div class="kpis k3" style="margin-top:9px">' +
+        kpi('付费佣金', yuan(totFee)) +
+        kpi('团长', kMoney(d.leaderTotal)) +
+        kpi('报名数', kMoney(d.signupTotal)) +
+        '</div>';
+    }
+    h += '</div></div>';
+
+    // ── SKU 列表（主角）
+    const skus = d.skus || [];
+    h += '<div class="sec-title">SKU 效果</div>';
+    if (!skus.length) {
+      h += '<div class="card"><div class="empty"><div class="s">该区间没有 SKU 数据</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list" data-list="actskus">';
+      skus.forEach((s) => {
+        const leaders = s.leaders || [];
+        const names = leaders.map((l) => l.cpUnionName).filter(Boolean);
+        const uniq = [];
+        names.forEach((n) => { if (uniq.indexOf(n) < 0) uniq.push(n); });
+        const feeRate = leaders.length
+          ? leaders.map((l) => num(l.serviceFee)).filter((x) => x != null) : [];
+        const svc = feeRate.length ? Math.max.apply(null, feeRate) : null;
+        const cm = leaders.map((l) => num(l.commission)).filter((x) => x != null);
+        const comm = cm.length ? Math.max.apply(null, cm) : null;
+        const acts = [];
+        leaders.forEach((l) => {
+          if (l.activityName && acts.indexOf(l.activityName) < 0) acts.push(l.activityName);
+        });
+        const dates = [];
+        leaders.forEach((l) => {
+          const k = md(l.startDate) + '~' + md(l.endDate);
+          if (dates.indexOf(k) < 0 && l.startDate) dates.push(k);
+        });
+        h += '<div class="row" data-act-sku="' + esc(s.skuId) + '" data-act-acct="' + esc(s.account) + '">' +
+          '<div class="grow">' +
+          '<div class="t">' + esc(s.shortName || s.name || s.skuId) + '</div>' +
+          '<div class="s">' + esc(s.skuId) + ' · ' +
+          (uniq.length
+            ? (esc(uniq.slice(0, 2).join('、')) +
+               (uniq.length > 2 ? ' 等' + uniq.length + '个团长' : ''))
+            : '无报名记录') +
+          '</div>' +
+          '<div class="badgeRow">' +
+          (cm != null ? '<span class="tag blue">佣金' + cm + '%</span>' : '') +
+          (svc != null ? '<span class="tag teal">服务费' + svc + '%</span>' : '') +
+          (dates.length ? '<span class="tag grey">' + esc(dates[0]) + '</span>' : '') +
+          (uniq.length > 1 ? '<span class="tag amber">多团长</span>' : '') +
+          '</div>' +
+          '</div>' +
+          '<div class="m"><div class="mv">' + kMoney(s.fiOrderCnt || s.orderCnt) + '</div>' +
+          '<div class="ms">出单 · ¥' + kMoney(s.fiGmv || s.orderGmv) + '</div></div>' +
+          '</div>';
+      });
+      h += '</div></div>';
+      h += '<p class="note">出单为下单口径，成交额为支付口径；佣金/服务费取该 SKU 报名里的最高档。' +
+        '点一行看这个 SKU 的报名明细。</p>';
     }
 
-    h += '<div class="sec-title">团长效果</div>' +
-      '<div class="rtag" style="margin:-4px 2px 8px">' +
-      esc(md((d.range || {}).start)) + ' ~ ' + esc(md((d.range || {}).end)) +
-      ' 区间累计</div>';
-    if (!(d.leaders || []).length) {
-      h += '<div class="card"><div class="empty"><div class="s">该区间没有团长数据</div></div></div>';
-    } else {
-      h += '<div class="card"><div class="list">';
+    // ── 团长榜
+    if ((d.leaders || []).length) {
+      h += '<div class="sec-title">团长效果</div><div class="card"><div class="list">';
       d.leaders.forEach((l, i) => {
         const roi = num(l.roi) || 0;
         const cls = roi >= 8 ? 'green' : roi >= 4 ? 'amber' : 'red';
@@ -716,26 +909,30 @@
           (i + 1) + '</div><div class="grow"><div class="t">' + esc(l.name) + '</div>' +
           '<div class="s">GMV ' + kMoney(l.gmv) + ' · 费用 ' + kMoney(l.fee) +
           ' · 订单 ' + kMoney(l.orders) + '</div></div>' +
-          '<div class="m"><div class="mv">' + roi.toFixed(2) + '</div>' +
-          '<div class="ms"><span class="tag ' + cls + '">ROI</span></div></div></div>';
+          '<div class="m"><div class="mv"><i class="ml">ROI</i>' + roi.toFixed(2) + '</div>' +
+          '<div class="ms">GMV ' + kMoney(l.gmv) + '</div></div></div>';
       });
       h += '</div></div>';
     }
 
-    h += '<div class="sec-title">报名记录</div>';
-    if (!(d.signups || []).length) {
-      h += '<div class="card"><div class="empty"><div class="s">该区间没有报名记录</div></div></div>';
-    } else {
-      h += '<div class="card"><div class="list">';
+    // ── 报名记录（可点进 SKU）
+    if ((d.signups || []).length) {
+      h += '<div class="sec-title">报名记录</div><div class="card"><div class="list">';
       d.signups.forEach((r) => {
         const fee = num(r.commission);
         const sf = num(r.serviceFee);
-        h += '<div class="row" style="cursor:default"><div class="grow">' +
-          '<div class="t">' + esc(short(r.activityName, 18)) + '</div>' +
-          '<div class="s">' + esc(r.cpUnionName || '—') + ' · SKU ' + esc(r.skuId) +
-          ' · ' + esc(md(r.startDate)) + ' ~ ' + esc(md(r.endDate)) + '</div></div>' +
-          '<div class="m"><div class="mv">' + (fee == null ? '—' : fee + '%') + '</div>' +
-          '<div class="ms">佣金' + (sf == null ? '' : ' + 服务费 ' + sf + '%') + '</div></div></div>';
+        h += '<div class="row" data-act-sku="' + esc(r.skuId) + '" data-act-acct="' + esc(r.account) + '">' +
+          '<div class="grow">' +
+          '<div class="t">' + esc(short(r.activityName, 16)) + '</div>' +
+          '<div class="s">' + esc(r.cpUnionName || '—') + ' · SKU ' + esc(r.skuId) + '</div>' +
+          '<div class="badgeRow">' +
+          (fee != null ? '<span class="tag blue">佣金' + fee + '%</span>' : '') +
+          (sf != null ? '<span class="tag teal">服务费' + sf + '%</span>' : '') +
+          '<span class="tag grey">' + esc(md(r.startDate)) + '~' + esc(md(r.endDate)) + '</span>' +
+          '</div></div>' +
+          '<div class="m"><div class="mv" style="font-size:12px;color:var(--muted)">' +
+          esc(String(r.optTime || '').slice(5, 16)) + '</div>' +
+          '<div class="ms">报名时间</div></div></div>';
       });
       h += '</div></div>';
       if (d.signupTotal > (d.signups || []).length) {
@@ -811,6 +1008,58 @@
     openSheet(short(r.name, 16) || '商品详情', h);
   }
 
+  function skuSheet(skuId, account) {
+    const d = S.data.activity || {};
+    const skus = d.skus || [];
+    const s = skus.filter((x) => String(x.skuId) === String(skuId)
+      && (!account || x.account === account))[0];
+    if (!s) { toast('这个 SKU 不在当前区间里'); return; }
+    const leaders = s.leaders || [];
+    let h = '<div class="kpis k3" style="margin-bottom:12px">' +
+      kpi('出单', kMoney(s.orderCnt)) + kpi('成交单', kMoney(s.fiOrderCnt)) +
+      kpi('成交额', yuan(s.fiGmv || s.orderGmv)) + '</div>';
+    h += '<div class="card"><div class="card-h"><h3>报名明细</h3>' +
+      '<span class="sub">' + leaders.length + ' 条</span></div><div class="card-b tight">' +
+      '<div class="mini-table">';
+    leaders.forEach((l) => {
+      h += '<div class="r" style="align-items:flex-start">' +
+        '<span class="k" style="width:auto;flex:1">' + esc(l.cpUnionName || '—') +
+        (l.official ? ' <span class="tag blue">官方</span>' : '') + '</span>' +
+        '<span class="v" style="max-width:58%">' + esc(short(l.activityName, 12)) + '<br>' +
+        '<span style="color:var(--muted2);font-size:11px">' +
+        esc(md(l.startDate)) + ' ~ ' + esc(md(l.endDate)) + '</span></span>' +
+        '<span class="v" style="width:auto;text-align:right">' +
+        (l.commission != null ? '佣金 ' + l.commission + '%<br>' : '') +
+        (l.serviceFee != null ? '<span style="color:var(--muted2);font-size:11px">服务费 ' +
+          l.serviceFee + '%</span>' : '') + '</span></div>';
+    });
+    if (!leaders.length) {
+      h += '<div class="r"><span class="k">报名</span><span class="v">该区间无报名记录</span></div>';
+    }
+    h += '</div></div></div>';
+    const acts = s.acts || [];
+    if (acts.length) {
+      h += '<div class="card"><div class="card-h"><h3>活动维度订单</h3></div><div class="card-b tight">' +
+        '<div class="mini-table">';
+      acts.forEach((a) => {
+        h += '<div class="r"><span class="k" style="width:auto;flex:1">' +
+          esc(short(a.name, 12)) + '</span><span class="v">' +
+          kMoney(a.orders) + ' 单 · ¥' + kMoney(a.gmv) + '</span></div>';
+      });
+      h += '</div></div></div>';
+    }
+    h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+      '<div class="r"><span class="k">点击</span><span class="v">' + kMoney(s.clicks) + '</span></div>' +
+      '<div class="r"><span class="k">付费佣金</span><span class="v">¥' + kMoney(s.fee) + '</span></div>' +
+      '<div class="r"><span class="k">团长数</span><span class="v">' + (s.leaderCount || 0) + ' 个</span></div>' +
+      '<div class="r"><span class="k">数据源</span><span class="v">' +
+      ({ db: '数据看板 SKU 级', realtime: '今日实时', ord: '订单明细', signup: '仅报名' }[s.src] || s.src) +
+      '</span></div>' +
+      '<div class="r"><span class="k">SKU</span><span class="v">' + esc(s.skuId) + '</span></div>' +
+      '</div></div></div>';
+    openSheet(s.shortName || s.name || s.skuId, h);
+  }
+
   function profitSheet(r) {
     const rows = [
       ['成交金额', kMoney(r.szAmt)],
@@ -860,6 +1109,44 @@
     toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
   }
 
+  /* ------------------------------------------------------------------ 自定义区间 */
+  function openRangeSheet() {
+    const r = S.custom || curRange() || {};
+    const newest = (S.meta && S.meta.newest) || todayStr();
+    const h = '<div class="card"><div class="card-b">' +
+      '<div class="daterow"><label>开始</label>' +
+      '<input type="date" id="dtStart" value="' + esc(r.start || newest) + '" max="' + esc(newest) + '"></div>' +
+      '<div class="daterow"><label>结束</label>' +
+      '<input type="date" id="dtEnd" value="' + esc(r.end || newest) + '" max="' + esc(newest) + '"></div>' +
+      '<p class="hint">利润按区间存缓存，选一段已经算过的区间能直接看数；' +
+      '没算过的区间会提示要不要重新算。</p>' +
+      '<div class="quickrow">' +
+      '<button class="chip" type="button" data-preset="d7">近7天</button>' +
+      '<button class="chip" type="button" data-preset="d30">近30天</button>' +
+      '<button class="chip" type="button" data-preset="mtd">本月</button>' +
+      '<button class="chip" type="button" data-preset="lm">上月</button>' +
+      '<button class="chip" type="button" data-preset="lm2">上上月</button>' +
+      '</div></div></div>' +
+      '<div style="display:flex;gap:9px;margin-top:4px">' +
+      '<button class="btn ghost" style="flex:1" type="button" data-act="range-cancel">取消</button>' +
+      '<button class="btn" style="flex:1" type="button" data-act="range-apply">查看这个区间</button>' +
+      '</div>';
+    openSheet('自定义区间', h);
+  }
+
+  function applyCustomRange() {
+    const s = $('#dtStart') && $('#dtStart').value;
+    const e = $('#dtEnd') && $('#dtEnd').value;
+    if (!s || !e) { toast('请选择开始和结束日期'); return; }
+    if (s > e) { toast('开始日期不能晚于结束日期'); return; }
+    S.custom = { start: s, end: e, label: md(s) + '~' + md(e) };
+    S.viewRanges[S.view] = 'custom';
+    closeSheet();
+    renderChips();
+    S.data = {};
+    load(S.view, true);
+  }
+
   /* ------------------------------------------------------------------ 加载 */
   async function load(view, force) {
     const v = VIEWS[view];
@@ -895,6 +1182,7 @@
     $('#pageTitle').textContent = VIEWS[view].title;
     $$('.tab').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
     $$('.view').forEach((s) => { s.hidden = s.id !== 'view-' + view; });
+    renderChips();
     window.scrollTo(0, 0);
     load(view);
   }
@@ -908,9 +1196,9 @@
     $('#rangeChips').addEventListener('click', (e) => {
       const b = e.target.closest('[data-range]');
       if (!b) return;
-      S.rangeKey = b.dataset.range;
-      localStorage.setItem('m.range', S.rangeKey);
-      S.forceRange = null;
+      const key = b.dataset.range;
+      if (key === 'custom') { openRangeSheet(); return; }
+      S.viewRanges[S.view] = key;
       renderChips();
       // 利润页按「区间」走缓存，命中不了就提示去算；其余页重新拉
       S.data = {};
@@ -965,8 +1253,10 @@
       const pr = e.target.closest('[data-profit-range]');
       if (pr) {
         const p = pr.dataset.profitRange.split('_');
+        S.custom = { start: p[0], end: p[1], label: md(p[0]) + '~' + md(p[1]) };
+        S.viewRanges.profit = 'custom';
+        renderChips();
         S.data.profit = null;
-        S.forceRange = { start: p[0], end: p[1] };
         load('profit', true);
         return;
       }
@@ -984,6 +1274,16 @@
         if (r) priceSheet(r);
         return;
       }
+      const ak = e.target.closest('[data-act-sku]');
+      if (ak) {
+        skuSheet(ak.dataset.actSku, ak.dataset.actAcct);
+        return;
+      }
+      if (e.target.closest('[data-act="clear-search"]')) {
+        S.q.price = '';
+        if (S.data.price) renderPrice(S.data.price);
+        return;
+      }
       const sort = e.target.closest('[data-sort]');
       if (sort) {
         const p = sort.dataset.sort.split(':');
@@ -994,6 +1294,16 @@
         else if (v === 'price') renderPrice(S.data.price);
         return;
       }
+      const preset = e.target.closest('[data-preset]');
+      if (preset) {
+        const r = S.ranges[preset.dataset.preset];
+        if (!r) return;
+        $('#dtStart').value = r.start;
+        $('#dtEnd').value = r.end;
+        return;
+      }
+      if (e.target.closest('[data-act="range-cancel"]')) { closeSheet(); return; }
+      if (e.target.closest('[data-act="range-apply"]')) { applyCustomRange(); return; }
       const tab = e.target.closest('[data-tab]');
       if (tab && tab.dataset.tab) { setView(tab.dataset.tab); return; }
       if (e.target.closest('[data-act="retry"]')) { load(S.view, true); return; }
@@ -1028,11 +1338,25 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeSheet();
     });
+
+    // 价格页搜索：输入即过滤（前端过滤，不再打接口）
+    let searchTimer = null;
+    document.addEventListener('input', (e) => {
+      if (!e.target || e.target.id !== 'priceSearch') return;
+      const v = e.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        S.q.price = v.trim();
+        if (S.data.price) renderPrice(S.data.price);
+        const box = $('#priceSearch');
+        if (box) { box.focus(); box.setSelectionRange(v.length, v.length); }
+      }, 220);
+    });
   }
 
   /* ------------------------------------------------------------------ 利润计算 */
   async function runProfit() {
-    const r = S.forceRange || curRange();
+    const r = curRange();
     const btn = $('[data-act="run-profit"]');
     if (btn) { btn.disabled = true; btn.textContent = '已启动，后台计算中…'; }
     toast('正在启动利润计算（会跑浏览器抓数）…');
