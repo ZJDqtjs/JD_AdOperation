@@ -741,6 +741,167 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
     }
 
 
+# ================================================================ 常规推广
+# 全店推广(planType=1) + 单品计划(planType=12)：非团长的常规低佣金渠道。
+# 与桌面端 activity_ui 的「常规推广」页签同源同口径 —— 但**不并入**团长招商
+# 活动口径，也不参与团长 ROI / 优化规则，只作记录与筛选查看。
+_REG_TYPES = ("1", "12")
+_REG_LABELS = {"1": "全店推广", "12": "单品计划"}
+_REG_SUM_KEYS = ("clicks", "uv", "orderCnt", "orderGmv", "preCommAmount",
+                 "fiOrderCnt", "fiGmv", "payCommAmount")
+# 看板的完成金额字段叫 fiOrderGmv，这里统一成 fiGmv 跟订单明细口径对齐
+_REG_FIELD_ALIAS = {"fiOrderGmv": "fiGmv"}
+
+
+def _reg_metrics(rows) -> dict:
+    """按日行汇总，字段名与桌面端 _sum_metrics_rows 一致。"""
+    out = {k: 0.0 for k in _REG_SUM_KEYS}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        for k in _REG_SUM_KEYS:
+            out[k] += _f(row.get(k))
+        out["fiGmv"] += _f(row.get("fiOrderGmv"))
+    return out
+
+
+def _reg_ratios(m: dict) -> dict:
+    """三个比率，口径与桌面端一致。"""
+    return {
+        "cvr": round(m.get("orderCnt", 0) / m["clicks"] * 100, 2) if m.get("clicks") else 0.0,
+        "preCommRate": round(m.get("preCommAmount", 0) / m["orderGmv"] * 100, 2)
+        if m.get("orderGmv") else 0.0,
+        "payCommRate": round(m.get("payCommAmount", 0) / m.get("fiGmv", 0) * 100, 2)
+        if m.get("fiGmv") else 0.0,
+    }
+
+
+def _regular_payload(account: str, start: str, end: str, limit: int) -> dict:
+    """常规推广（全店推广 / 单品计划）的渠道拆分 + SKU 明细。
+
+    数据源（都是本地缓存，只读）：
+      - ``db_regular.json``  数据看板常规渠道的分日汇总 + 今日实时
+      - ``orders/``          订单明细里的 regular 段（SKU 级，全店/单品）
+    """
+    keys = _keys_of(account)
+    labels = {a["key"]: (a.get("label") or a["key"]) for a in settings.ad_accounts()}
+    today_iso = _today().isoformat()
+    is_today = (start == end == today_iso)
+
+    reg = activity.load_db_regular(keys, start, end)
+    reg_orders = (activity.load_regular_orders(keys, start, end)
+                  if not is_today else {"accounts": {}, "coverage": {}})
+
+    # ---- 渠道拆分（计划类型）
+    plan_days: dict = {pt: {} for pt in _REG_TYPES}
+    rt_plans: dict = {pt: {k: 0.0 for k in _REG_SUM_KEYS} for pt in _REG_TYPES}
+    rt_rows: list = []
+    rt_ready = False
+    rt_at = ""
+    sum_at = ""
+    for ak in keys:
+        adoc = reg.get(ak) or {}
+        fa = str(adoc.get("updatedAt") or "")
+        if fa > sum_at:
+            sum_at = fa
+        for pt in _REG_TYPES:
+            for day, row in ((adoc.get("plans") or {}).get(pt) or {}).items():
+                cur = plan_days[pt].setdefault(day, {k: 0.0 for k in _REG_SUM_KEYS})
+                for k in _REG_SUM_KEYS:
+                    cur[k] += _f((row or {}).get(k))
+                cur["fiGmv"] += _f((row or {}).get("fiOrderGmv"))
+        rt = adoc.get("realtime") or {}
+        if str(rt.get("date") or "") == today_iso:
+            rt_ready = True
+            fa = str(rt.get("fetchedAt") or "")
+            if fa > rt_at:
+                rt_at = fa
+            for pt in _REG_TYPES:
+                rp = (rt.get("plans") or {}).get(pt) or {}
+                for k in _REG_SUM_KEYS:
+                    rt_plans[pt][k] += _f(rp.get(k))
+                rt_plans[pt]["fiGmv"] += _f(rp.get("fiOrderGmv"))
+            for rr in rt.get("rows") or []:
+                rt_rows.append((ak, str(rr.get("planType") or ""), rr))
+
+    if is_today:
+        total_by_pt = {pt: dict(rt_plans[pt]) for pt in _REG_TYPES}
+    else:
+        total_by_pt = {pt: _reg_metrics(plan_days[pt].values()) for pt in _REG_TYPES}
+    total = _reg_metrics(total_by_pt.values())
+
+    channels = []
+    for pt in _REG_TYPES:
+        m = total_by_pt[pt]
+        channels.append({"pt": pt, "label": _REG_LABELS.get(pt, pt), **m,
+                         **_reg_ratios(m), "hasData": bool(m.get("clicks") or m.get("orderCnt"))})
+    channels.append({"pt": "all", "label": "合计", **total, **_reg_ratios(total),
+                     "hasData": bool(total.get("clicks") or total.get("orderCnt"))})
+
+    # ---- SKU 明细
+    sku_names: dict = {}
+    sku_imgs: dict = {}
+    try:
+        from . import activity_ui
+        meta = activity_ui._act_sku_meta(keys)
+        sku_names = meta.get("names") or {}
+        sku_imgs = meta.get("imgs") or {}
+    except Exception:  # noqa: BLE001
+        pass
+
+    sku_items: list = []
+    if is_today:
+        for ak, pt, rr in rt_rows:
+            sid = str(rr.get("skuId") or "").strip()
+            if not sid:
+                continue
+            sku_items.append({
+                "account": ak, "accountLabel": labels.get(ak, ak),
+                "skuId": sid, "pt": pt, "ptLabel": _REG_LABELS.get(pt, pt),
+                "name": str(rr.get("skuName") or sku_names.get(sid) or sid),
+                "img": sku_imgs.get(sid) or "",
+                "orders": int(_f(rr.get("orderCnt"))),
+                "qty": None,
+                "gmv": _r2(rr.get("orderGmv")),
+                "fee": None, "feeNA": True,
+            })
+    else:
+        for ak in keys:
+            adoc = (reg_orders.get("accounts") or {}).get(ak) or {}
+            for pt in _REG_TYPES:
+                for sid, info in (adoc.get(pt) or {}).items():
+                    orders = int(_f(info.get("orders")))
+                    if orders <= 0:
+                        continue
+                    sku_items.append({
+                        "account": ak, "accountLabel": labels.get(ak, ak),
+                        "skuId": str(sid), "pt": pt, "ptLabel": _REG_LABELS.get(pt, pt),
+                        "name": info.get("name") or sku_names.get(str(sid)) or str(sid),
+                        "img": sku_imgs.get(str(sid)) or "",
+                        "orders": orders,
+                        "qty": int(_f(info.get("qty"))),
+                        "gmv": _r2(info.get("gmv")),
+                        "fee": _r2(info.get("fee")),
+                        "feeNA": False,
+                    })
+    sku_items.sort(key=lambda e: (-(e.get("gmv") or 0), -(e.get("orders") or 0), e.get("name") or ""))
+
+    return {
+        "ok": True,
+        "range": {"start": start, "end": end},
+        "isToday": is_today,
+        "accounts": [{"key": k, "label": labels.get(k, k)} for k in keys],
+        "updatedAt": sum_at,
+        "rtFetchedAt": rt_at,
+        "rtReady": rt_ready,
+        "coverage": reg_orders.get("coverage") or {},
+        "channels": channels,
+        "total": {**total, **_reg_ratios(total)},
+        "skus": sku_items[:limit],
+        "skuTotal": len(sku_items),
+    }
+
+
 # ================================================================ 团长活动 · SKU 级
 _DB_SUM_KEYS = ("clicks", "uv", "orderCnt", "orderGmv", "preCommAmount",
                 "fiOrderCnt", "fiOrderGmv", "payCommAmount")
@@ -1466,6 +1627,14 @@ def register(app) -> None:
                         days: int = 7, limit: int = DEFAULT_LIMIT):
         s, e = _resolve_range(start, end, days)
         data = _activity_payload(account or "all", s, e, _clamp(limit))
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/regular")
+    def mobile_regular(account: str = "", start: str = "", end: str = "",
+                       days: int = 7, limit: int = DEFAULT_LIMIT):
+        """常规推广（全店推广 + 单品计划）：与桌面端「常规推广」页签同源同口径。"""
+        s, e = _resolve_range(start, end, days)
+        data = _regular_payload(account or "all", s, e, _clamp(limit))
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mobile/meta")

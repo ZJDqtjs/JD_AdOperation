@@ -21,12 +21,13 @@
     view: 'home',
     account: localStorage.getItem('m.acct') || 'all',
     viewRanges: {},       // 每个页签各自记住选的区间（利润页选上月，切到广告页不受影响）
+    actTab: 'leader',    // 活动页的子页签：团长活动 / 常规推广
     custom: null,         // 利润页自定义区间 {start, end}
     ranges: {},
     meta: null,
     data: {},
     busy: false,
-    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'fiOrderCnt' },
+    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'fiOrderCnt', reg: 'gmv' },
     q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
   };
 
@@ -51,6 +52,10 @@
   const yuan = (v, dec) => '¥' + money(v, dec);
   const kMoney = (v) => (num(v) == null ? '—' : num(v).toLocaleString('zh-CN',
     { minimumFractionDigits: 0, maximumFractionDigits: 0 }));
+  // 带 2 位小数的金额：佣金这类要跟桌面端对得上的数不能用整数四舍五入
+  const kMoney2 = (v) => (num(v) == null ? '—' : num(v).toLocaleString('zh-CN',
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  const yuan2 = (v) => (num(v) == null ? '—' : '¥' + kMoney2(v));
   const pct = (v, d) => {
     const n = num(v);
     if (n == null) return '—';
@@ -353,6 +358,11 @@
     'act:fiGmv': { field: 'fiGmv', dir: -1, label: '按完成金额' },
     'act:orderGmv': { field: 'orderGmv', dir: -1, label: '按下单金额' },
     'act:clicks': { field: 'clicks', dir: -1, label: '按点击' },
+    // 常规推广 SKU 明细
+    'reg:gmv': { field: 'gmv', dir: -1, label: '按下单金额' },
+    'reg:orders': { field: 'orders', dir: -1, label: '按下单量' },
+    'reg:fee': { field: 'fee', dir: -1, label: '按预估佣金' },
+    'reg:clicks': { field: 'clicks', dir: -1, label: '按点击' },
   };
 
   function sortRows(rows, key) {
@@ -855,9 +865,118 @@
     $('#priceWrap').innerHTML = h;
   }
 
+  /* ------------------------------------------------------------------ 常规推广
+   * 全店推广(planType=1) + 单品计划(planType=12)：非团长的常规低佣金渠道。
+   * 与桌面端「常规推广」页签同源同口径，但**不并入**团长招商活动口径，
+   * 也不参与团长 ROI / 优化规则 —— 页面上要标清楚，别和活动数据混看。
+   */
+  function renderRegular(d) {
+    let h = '';
+    const t = d.total || {};
+    const isToday = d.isToday === true;
+    const at = (isToday ? d.rtFetchedAt : d.updatedAt) || '';
+    const upd = at ? at.replace('T', ' ').slice(0, 16) : '';
+
+    h += '<div class="rangebar"><span class="rk">口径</span>' +
+      '<span class="rn">全店推广 + 单品计划，**不含**团长招商计划（planType=7）；' +
+      '仅作记录与筛选查看，不参与团长 ROI / 优化规则</span></div>';
+
+    h += '<div class="kpis k3">' +
+      kpi('点击量', kMoney(t.clicks)) +
+      kpi('下单订单量', kMoney(t.orderCnt)) +
+      kpi('下单金额', yuan2(t.orderGmv)) +
+      '</div><div class="kpis k3" style="margin-top:9px">' +
+      kpi('下单转化率', pctPlain(t.cvr, 1)) +
+      kpi('预估佣金', yuan2(t.preCommAmount)) +
+      kpi('佣金比例', pctPlain(t.preCommRate, 2)) +
+      '</div><div class="kpis k3" style="margin-top:9px">' +
+      kpi('完成订单量', kMoney(t.fiOrderCnt)) +
+      kpi('完成金额', yuan2(t.fiGmv)) +
+      kpi('付款佣金', yuan2(t.payCommAmount)) +
+      '</div>';
+    if (upd) {
+      h += '<p class="note">' + (isToday ? '实时数据' : '汇总数据') + '更新于 ' + esc(upd) +
+        (isToday ? '；预估佣金/佣金比例需次日结算' : '') + '</p>';
+    }
+
+    // ---- 渠道拆分
+    h += '<div class="sec-title">渠道拆分</div>';
+    (d.channels || []).forEach((c) => {
+      const isAll = c.pt === 'all';
+      h += '<div class="card"' + (isAll ? ' style="border-color:var(--primary)"' : '') + '>' +
+        '<div class="card-h"><h3>' + esc(c.label) + '</h3>' +
+        '<span class="sub">' + (isAll ? '不含团长招商计划' : 'planType=' + esc(c.pt)) + '</span></div>' +
+        '<div class="card-b"><div class="kpis k3">' +
+        kpi('点击量', kMoney(c.clicks)) +
+        kpi('下单订单量', kMoney(c.orderCnt)) +
+        kpi('下单金额', yuan2(c.orderGmv)) +
+        '</div><div class="mini-table" style="margin-top:8px">' +
+        '<div class="r"><span class="k">下单转化率</span><span class="v">' +
+        pctPlain(c.cvr, 1) + '</span></div>' +
+        '<div class="r"><span class="k">预估佣金</span><span class="v">' +
+        kMoney2(c.preCommAmount) + '</span></div>' +
+        '<div class="r"><span class="k">佣金比例</span><span class="v">' +
+        pctPlain(c.preCommRate, 2) + '</span></div>' +
+        '<div class="r"><span class="k">完成订单量</span><span class="v">' +
+        kMoney(c.fiOrderCnt) + '</span></div>' +
+        '<div class="r"><span class="k">完成金额</span><span class="v">' +
+        kMoney2(c.fiGmv) + '</span></div>' +
+        '</div></div></div>';
+    });
+
+    // ---- SKU 明细
+    h += '<div class="sec-title">SKU 明细（常规推广）</div>';
+    h += '<div class="sortbar">' +
+      sortChip('reg:gmv', '按下单金额') +
+      sortChip('reg:orders', '按下单量') +
+      sortChip('reg:fee', '按预估佣金') +
+      sortChip('reg:clicks', '按点击') +
+      '</div>';
+    const skus = d.skus || [];
+    if (!skus.length) {
+      h += '<div class="card"><div class="empty"><div class="s">' +
+        (isToday ? '今日实时常规推广数据待刷新，点右上角「刷新实时」' : '该区间暂无常规推广出单 SKU') +
+        '</div></div></div>';
+    } else {
+      h += '<div class="card"><div class="list" data-list="regskus">';
+      sortRows(skus, 'reg:' + (S.sort.reg || 'gmv')).forEach((s) => {
+        const feeNA = s.feeNA || s.fee == null;
+        h += '<div class="row">' +
+          (s.img ? '<img class="thumb" loading="lazy" src="' + esc(s.img) + '" alt="">' : '') +
+          '<div class="grow">' +
+          '<div class="t">' + esc(short(s.name, 20)) + '</div>' +
+          '<div class="s">SKU ' + esc(s.skuId) + ' · ' + esc(s.ptLabel || '') +
+          ' · ' + esc(s.accountLabel || '') + '</div>' +
+          '<div class="badgeRow">' +
+          '<span class="tag grey">下单 ' + kMoney(s.orders) + ' 单' +
+          (s.qty != null ? ' · ' + kMoney(s.qty) + ' 件' : '') + '</span>' +
+          (feeNA ? '' : '<span class="tag blue">预估佣金 ¥' +
+            kMoney2(s.fee) + '</span>') +
+          '</div></div>' +
+          '<div class="m"><div class="mv">¥' + kMoney(s.gmv) + '</div>' +
+          '<div class="ms">下单金额</div></div></div>';
+      });
+      h += '</div></div>';
+      if ((d.skuTotal || 0) > skus.length) {
+        h += '<p class="note">共 ' + d.skuTotal + ' 个 SKU，显示前 ' + skus.length +
+          ' 个，完整明细在桌面端「团长活动 → 常规推广」页查看。</p>';
+      }
+    }
+    return h;
+  }
+
   /* ------------------------------------------------------------------ 活动 */
   function renderActivity(d) {
-    let h = '';
+    // 活动页有「团长活动 / 常规推广」两个子页签（对应桌面端的页签）
+    let h = '<div class="segbar">' +
+      '<button class="seg' + (S.actTab === 'regular' ? '' : ' on') + '" type="button" ' +
+      'data-act-tab="leader">团长活动</button>' +
+      '<button class="seg' + (S.actTab === 'regular' ? ' on' : '') + '" type="button" ' +
+      'data-act-tab="regular">常规推广</button></div>';
+    if (S.actTab === 'regular') {
+      $('#activityWrap').innerHTML = h + renderRegular(d);
+      return;
+    }
     const rt = d.realtime || {};
     // 只有**今天**才显示今日实时面板。
     // 之前用「区间首尾相同」判断，切到「昨天」也是单日，于是今天的实时面板
@@ -1243,7 +1362,10 @@
     const r = (view === 'profit' && S.forceRange) ? S.forceRange : curRange();
     try {
       const params = { account: S.account, start: r.start, end: r.end, limit: 80 };
-      const d = await api(v.api, params);
+      // 活动页有「团长活动 / 常规推广」两个子页签，各自一个接口
+      const path = (view === 'activity' && S.actTab === 'regular')
+        ? '/mobile/regular' : v.api;
+      const d = await api(path, params);
       S.data[view] = d;
       S.data[view + 'Range'] = { start: r.start, end: r.end };
       if (view === 'home') renderHome(d);
@@ -1384,6 +1506,17 @@
         else if (v === 'profit') renderProfit(S.data.profit);
         else if (v === 'price') renderPrice(S.data.price);
         else if (v === 'activity') renderActivity(S.data.activity);
+        return;
+      }
+      // 活动页的子页签：团长活动 / 常规推广
+      const atab = e.target.closest('[data-act-tab]');
+      if (atab) {
+        const key = atab.dataset.actTab;
+        if (key !== S.actTab) {
+          S.actTab = key;
+          S.data.activity = null;
+          load('activity', true);
+        }
         return;
       }
       const preset = e.target.closest('[data-preset]');
