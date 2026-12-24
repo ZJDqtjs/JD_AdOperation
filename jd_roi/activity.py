@@ -803,6 +803,7 @@ def load_db_regular(keys: list, start: str, end: str) -> dict:
         out[key] = {
             "plans": plans,
             "realtime": doc.get("realtime") if isinstance(doc.get("realtime"), dict) else {},
+            "updatedAt": str(doc.get("updatedAt") or ""),
         }
     return out
 
@@ -2035,6 +2036,13 @@ def refresh_recent_perf(days: int = 2, accounts=None, log=lambda m: None,
                 rec["dbRegularRealtime"] = len(rt_reg.get("rows") or [])
             except Exception as exc:  # noqa: BLE001
                 rec["errors"].append(f"db_regular_realtime: {exc}")
+            try:
+                yday_reg = (today - dt.timedelta(days=1)).isoformat()
+                reg_start = (today - dt.timedelta(days=DB_SKU_WINDOW_DAYS - 1)).isoformat()
+                reg_res = sync_db_regular(page, key, reg_start, yday_reg)
+                rec["dbRegularDays"] = int(reg_res.get("days") or 0)
+            except Exception as exc:  # noqa: BLE001
+                rec["errors"].append(f"db_regular: {exc}")
             try:
                 yday = (today - dt.timedelta(days=1)).isoformat()
                 db_doc = _read(db_sku_path(key), {}) or {}

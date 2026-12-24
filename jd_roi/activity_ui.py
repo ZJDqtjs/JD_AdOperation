@@ -1903,8 +1903,13 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
     rt_plans: dict = {pt: {k: 0.0 for k in _DB_SUM_KEYS} for pt in _REG_TYPES}
     rt_rows: list = []
     rt_ready = False
+    rt_at = ""
+    sum_at = ""
     for ak in acc_keys:
         adoc = reg.get(ak) or {}
+        fa_sum = str(adoc.get("updatedAt") or "")
+        if fa_sum > sum_at:
+            sum_at = fa_sum
         for pt in _REG_TYPES:
             for day, row in ((adoc.get("plans") or {}).get(pt) or {}).items():
                 cur = plan_days[pt].setdefault(day, {k: 0.0 for k in _DB_SUM_KEYS})
@@ -1913,6 +1918,9 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
         rt = adoc.get("realtime") or {}
         if str(rt.get("date") or "") == today_iso:
             rt_ready = True
+            fa_rt = str(rt.get("fetchedAt") or "")
+            if fa_rt > rt_at:
+                rt_at = fa_rt
             for pt in _REG_TYPES:
                 rp = (rt.get("plans") or {}).get(pt) or {}
                 for k in _DB_SUM_KEYS:
@@ -2142,8 +2150,24 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
                      '点击右上角「刷新今日实时」后显示。</div>')
     elif not is_today and not any(plan_days[pt] for pt in _REG_TYPES):
         warn_html = ('<div class="warn">本地暂无常规推广缓存，点击右上角「增量同步」补齐'
-                     '（首次会拉取 90 天全店推广/单品计划 SKU 明细，约十几秒）。</div>')
-    return warn_html + kpis_html + split_card + sku_card + daily_card
+                     '（首次会拉取 90 天全店推广/单品计划汇总）。</div>')
+    acc_names = [labels.get(k, k) for k in acc_keys]
+    scope_txt = (f"全部账号（{' + '.join(acc_names)}）" if len(acc_names) > 1
+                 else (acc_names[0] if acc_names else "—"))
+    upd_parts = []
+    if rt_at:
+        upd_parts.append(f"今日实时 {rt_at[11:16]} 更新")
+    if sum_at:
+        upd_parts.append(f"日汇总 {sum_at[5:16].replace('T', ' ')} 更新")
+    upd_txt = (" · " + " · ".join(upd_parts)) if upd_parts else ""
+    scope_bar = (
+        '<div class="act-statbar">'
+        '<span>口径：<b>全店推广 + 单品计划</b>（不含团长招商计划 planType=7）</span>'
+        f'<span>当前账号：<b>{_e(scope_txt)}</b></span>'
+        '<span>数据看板「基础数据」= 本页 + 团长招商计划(planType=7)</span>'
+        f'<span style="margin-left:auto">{_e(upd_txt.lstrip(" · "))}</span>'
+        '</div>')
+    return warn_html + scope_bar + kpis_html + split_card + sku_card + daily_card
 
 
 def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
