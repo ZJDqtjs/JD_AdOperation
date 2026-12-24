@@ -1828,30 +1828,70 @@ def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
     tot = {"orders": 0, "qty": 0, "gmv": 0.0, "fee": 0.0, "cosFee": 0.0, "cpFee": 0.0}
     entries: list = []
     if order_cov:
-        for x in odata["days"]:
-            a = (x.get("acts") or {}).get(act_sel)
-            if not a:
+        # 同一账号同一 SKU 被同一团长重新报名时（旧活动到期日 = 新报名生效首日），
+        # 京东订单明细的 cpActId 仍挂旧活动，页面上新报名行会变成 0 单。
+        # 这里按「同日生效报名取佣金+服务费最高、费率相同取最新报名」的页面口径
+        # 改归到胜出的同团长生效力活动，和「商品效果」的生效活动保持一致。
+        all_signups = activity.load_signups(acc_keys)
+        sig_by_as: dict = {}
+        for r in all_signups:
+            if r.get("official"):
                 continue
+            ak_r = str(r.get("account") or "").strip()
+            sid_r = str(r.get("skuId") or "").strip()
+            if ak_r and sid_r and (r.get("startDate") or r.get("endDate")):
+                sig_by_as.setdefault((ak_r, sid_r), []).append(r)
+
+        def _act_union(aid: str) -> str:
+            info = items.get(aid) or {}
+            uid = str(info.get("cpUnionId") or "").strip()
+            if uid:
+                return uid
+            for r in all_signups:
+                if str(r.get("activityId") or "") == aid and r.get("cpUnionId"):
+                    return str(r["cpUnionId"]).strip()
+            return ""
+
+        def _resign_target(ak: str, sid: str, aid: str, day: str) -> str:
+            recs = sig_by_as.get((ak, sid)) or []
+            cur = [r for r in recs
+                   if str(r.get("activityId") or "") == aid and _rec_covers_day(r, day)]
+            uid = str((cur[0].get("cpUnionId") if cur else "") or "").strip() or _act_union(aid)
+            if not cur or not uid:
+                return aid
+            pool = [r for r in recs
+                    if str(r.get("cpUnionId") or "").strip() == uid and _rec_covers_day(r, day)]
+            if len(pool) <= 1:
+                return aid
+            return str(max(pool, key=_rec_rank).get("activityId") or aid)
+
+        for x in odata["days"]:
             acct_k = str(x.get("account") or "")
             day = str(x.get("date") or "")
-            day_fee = float(a.get("cosFee") or 0) + float(a.get("cpFee") or 0)
-            tot["orders"] += int(a.get("orders") or 0)
-            tot["qty"] += int(a.get("qty") or 0)
-            tot["gmv"] += float(a.get("gmv") or 0)
-            tot["fee"] += day_fee
-            tot["cosFee"] += float(a.get("cosFee") or 0)
-            tot["cpFee"] += float(a.get("cpFee") or 0)
-            for sid, sk in (a.get("skus") or {}).items():
-                sid = str(sid)
-                o_cos = float(sk.get("cosFee") or 0)
-                o_cp = float(sk.get("cpFee") or 0)
-                entries.append({
-                    "account": acct_k, "day": day, "skuId": sid,
-                    "name": sk.get("name") or sku_names.get(sid) or sid,
-                    "orders": int(sk.get("orders") or 0), "qty": int(sk.get("qty") or 0),
-                    "gmv": float(sk.get("gmv") or 0), "cosFee": o_cos, "cpFee": o_cp,
-                    "fee": o_cos + o_cp,
-                })
+            for aid, a in (x.get("acts") or {}).items():
+                aid = str(aid)
+                for sid, sk in (a.get("skus") or {}).items():
+                    sid = str(sid)
+                    if _resign_target(acct_k, sid, aid, day) != act_sel:
+                        continue
+                    o_cos = float(sk.get("cosFee") or 0)
+                    o_cp = float(sk.get("cpFee") or 0)
+                    o_ord = int(sk.get("orders") or 0)
+                    o_qty = int(sk.get("qty") or 0)
+                    o_gmv = float(sk.get("gmv") or 0)
+                    entries.append({
+                        "account": acct_k, "day": day, "skuId": sid,
+                        "name": sk.get("name") or sku_names.get(sid) or sid,
+                        "orders": o_ord, "qty": o_qty,
+                        "gmv": o_gmv, "cosFee": o_cos, "cpFee": o_cp,
+                        "fee": o_cos + o_cp,
+                    })
+                    tot["orders"] += o_ord
+                    tot["qty"] += o_qty
+                    tot["gmv"] += o_gmv
+                    tot["cosFee"] += o_cos
+                    tot["cpFee"] += o_cp
+                    tot["fee"] += o_cos + o_cp
 
     # 按「账号 × SKU × 生效时间」归集
     slot_map: dict = {}
@@ -1946,7 +1986,7 @@ def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
             f'<span class="sub">佣 {_amoney(e["cosFee"])} · 服 {_amoney(e["cpFee"])}</span></td>'
             f'<td class="n"><b>{_an(e["gmv"] / e["fee"], 2) if e["fee"] else "—"}</b></td></tr>')
     body = "".join(trs) or '<tr><td colspan="9" class="l hint" style="padding:16px">该区间暂无订单明细记录</td></tr>'
-    cov_note = (f"订单明细按活动 ID 精确归集（{start} ~ {end}，覆盖 {order_cov} 天；可直接通过顶部吸顶栏切换区间）"
+    cov_note = (f"订单明细按活动归集（{start} ~ {end}，覆盖 {order_cov} 天；同日同团长重报归最新生效报名；可直接通过顶部吸顶栏切换区间）"
                 if order_cov else
                 f"当前区间 {start} ~ {end} 暂无订单明细缓存（今日订单次日结算，可切「昨天 / 近 7 天 / 近 15 天」查看）")
 
@@ -2275,7 +2315,7 @@ def render_page(params: dict, dash_css: str) -> str:
     <summary>数据口径与智能缓存说明</summary>
     <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
     <p><b>商品效果（SKU 级）</b>：不再使用京东团长诊断按 SPU 汇总的 skuAnalysis，改为读取「京东数据看板 → 计划数据 → 团长招商计划（planType=7）」的 SKU 级明细（targetCompare 按天缓存，今日实时取 qualityGoodsTop）；不再把同 SPU 下的多个报名 SKU 合并成一行，点击量/下单订单量/下单订单金额/预估费用/ROI 均按实际 SKU 展示，完成数据（完成单量/完成金额/付款佣金）显示在对应单元格下方。生效团长/活动按天裁定：只展示所选日期落在报名生效区间内的记录；同一天同一 SKU 被多个团长活动覆盖时，取「商品佣金 + 团长服务费」最高的一条（费率相同取报名操作时间最新），生效时间按所选区间内实际生效的日期段展示。看板日明细未同步时自动回退到本地订单明细（按活动 × SKU，与看板「下单」口径一致，点击量/完成数据为空）。今日实时接口暂不返回 SKU 级预估费用，需次日结算。</p>
-    <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细每单的 <code>cpActId</code> 精确归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）。</p>
+    <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）；同一 SKU 同日被同一团长重新报名时，京东会把订单 <code>cpActId</code> 仍挂在旧活动上，这里按「生效报名取佣金+服务费最高、费率相同取最新报名」改归到胜出的同团长活动，与「商品效果」的生效活动保持一致。</p>
     <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号仅约 3~5 秒）。白天自动轮询默认关闭，推荐手动按需点击刷新，降低额外访问频次（如需定时自动刷新，可在「抓取账号」弹窗中开启，默认每 {rt_min} 分钟一次）。</p>
   </details>
 
