@@ -3472,6 +3472,11 @@ function maobao(){
       if(d.accountLabel){ $('mbMeta').textContent = d.accountLabel + ' · ' + s + ' ~ ' + e; }
       var groups=d.groups||[], tot=d.total||{};
       var estimate=0; groups.forEach(function(g){ estimate += (g.shortfall||0); });
+      var basisTxt=(d.basis&&d.basis.billNo)
+        ? '<span>校准基准 <b>返利单 '+esc(d.basis.billNo)+'（'+esc(String(d.basis.start||'').slice(0,7))+'，后续月份按此测）</b></span>' : '';
+      var scopeNote=(d.actual ? '本月返利单已下传：预估按本月反推，用于对账；后续月份按 '
+          : '本月返利单未下传：按 ')+(d.basis&&d.basis.start?esc(String(d.basis.start).slice(0,7)):'锁定')
+          +' 基准预估。';
       var hasRules = !!(d.rules && Object.keys(d.rules).length);
       var estCard = hasRules
         ? '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
@@ -3480,9 +3485,8 @@ function maobao(){
           + '<span>预估补差 <b style="color:var(--redink)">¥'+fmt(estimate,'money')+'</b></span>'
           + '<span>收入系数 <b>'+fmt(d.defaultFactor)+'</b>（默认，逐 SKU 见表）</span>'
           + '<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span>'
-          + '<span>范围 <b>仅入仓品</b></span></div>'
-          + '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估；商智成交额多为券前/含补贴价，返利单收入是券后实付，'
-          + '预估可能低于实际。收到返利单后到独立页导入即可校准。</div></div>'
+          + '<span>范围 <b>仅入仓品</b></span>' + basisTxt + '</div>'
+          + '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估。' + scopeNote + '</div></div>'
         : '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
           + '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'
           + '<div class="hint" style="margin:0">该账号没有登记毛保线，只测算京东毛利，不判定补差。</div></div>';
@@ -3761,6 +3765,14 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
     estimate = sum(float(g.get("shortfall") or 0) for g in groups)
     actual = diag.get("actual")
     factor = diag.get("defaultFactor") or 1.0
+    basis = diag.get("basis") or {}
+    basis_txt = (f'<span>校准基准 <b>返利单 {_e(basis.get("billNo"))}'
+                 f'（{_e(str(basis.get("start") or "")[:7])}，后续月份按此测）</b></span>'
+                 if basis else '')
+    bm = str(basis.get("start") or "")[:7] if basis else ""
+    scope_note = (f"本月返利单已下传：预估按本月收入/件数/单价反推，用于对账；后续月份按 {bm} 基准预估。"
+                  if actual else
+                  f"本月返利单未下传：按 {bm or '锁定'} 基准（返利单 {basis.get('billNo') or '—'}）预估，收到本月返利单后会自动校准。")
 
     warn = ""
     if not diag.get("rules"):
@@ -3863,9 +3875,9 @@ def _mb_html(diag: dict, acc_label: str, start: str, end: str, saved_at: str = "
         f'<span>预估补差 <b style="color:var(--redink)">¥{_mb_num(estimate)}</b></span>'
         f'<span>收入系数 <b>{_mb_num(factor)}</b>（默认，逐 SKU 见表）</span>'
         f'<span>成本口径 <b>扣点前供货价 / 返利单结算单价（已校准）</b></span>'
-        '<span>范围 <b>仅入仓品</b></span></div>'
-        '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估；商智成交额通常是券前/含补贴价，返利单收入是券后实际销售金额；'
-        '本页为<b>预警预估</b>，金额可能低于次月实际。导入返利单后自动校准，下月预估会更准。</div></div>')
+        '<span>范围 <b>仅入仓品</b></span>' + basis_txt + '</div>'
+        '<div class="hint" style="margin:8px 0 0">天麻/芦笋等非入仓品不进入仓毛保预估。'
+        + _e(scope_note) + '</div></div>')
     no_rule_card = (
         '<div class="card" style="margin-top:0;border-left:4px solid var(--amber)">'
         '<h2 style="margin:0 0 8px;font-size:16px">毛保预估</h2>'

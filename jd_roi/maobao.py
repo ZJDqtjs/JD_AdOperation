@@ -135,6 +135,10 @@ def _bills_path() -> Path:
     return settings.DATA_DIR / "maobao_bills.json"
 
 
+def _calib_meta_path() -> Path:
+    return settings.DATA_DIR / "maobao_calib_meta.json"
+
+
 def _read_json(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -150,6 +154,19 @@ def _write_json(path: Path, data: dict) -> None:
 def load_calib() -> dict:
     """{accountKey: {skuId: 收入/商智成交额}}"""
     return _read_json(_calib_path())
+
+
+def load_calib_meta() -> dict:
+    """{accountKey: {billNo, start, end, pinned, source}}：当前校准基准返利单。"""
+    return _read_json(_calib_meta_path())
+
+
+def save_calib_meta(meta: dict) -> None:
+    _write_json(_calib_meta_path(), meta)
+
+
+def calib_basis(account_key) -> dict | None:
+    return load_calib_meta().get(str(account_key or ""))
 
 
 def calib_factor(account_key, sku_id, fallback: float) -> float:
@@ -184,9 +201,8 @@ def rows_sig(rows: list[dict] | None) -> str:
     return hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
 
 
-def calibrate_from_items(account_key: str, items: list[dict],
-                         rows: list[dict] | None) -> None:
-    """用返利单的 SKU 收入/件数/成本 校准当前利润行。"""
+def build_calib(items: list[dict], rows: list[dict] | None) -> dict:
+    """按返利单 items 与当前利润行算出逐 SKU 的 rev/qty/cost 系数。"""
     sale_by_sku: dict[str, float] = {}
     qty_by_sku: dict[str, float] = {}
     for r in rows or []:
@@ -200,8 +216,7 @@ def calibrate_from_items(account_key: str, items: list[dict],
             qty_by_sku[sid] = qty_by_sku.get(sid, 0) + q
             if f > 0:
                 sale_by_sku[sid] = sale_by_sku.get(sid, 0) + q * f
-    calib = load_calib()
-    bucket = calib.setdefault(str(account_key), {})
+    out: dict[str, dict] = {}
     for it in items or []:
         sale = sale_by_sku.get(it.get("skuId")) or 0
         if sale <= 0:
@@ -210,16 +225,34 @@ def calibrate_from_items(account_key: str, items: list[dict],
         q0 = qty_by_sku.get(it.get("skuId")) or 0
         bq = float(it.get("qty") or 0)
         qty_ratio = (bq / q0) if q0 > 0 and bq > 0 else 1.0
-        # 正常区间直接收；商智只覆盖到一小部分（例如纳豆 101/650 件）时，
-        # 允许收入系数与件数系数同步放大，避免把「少件」误判成「价格异常」。
         bulk = (ratio > CALIB_MAX and qty_ratio > 1.4
                 and 0.75 <= ratio / qty_ratio <= 1.25)
         if CALIB_MIN <= ratio <= CALIB_MAX or bulk:
-            entry = {"rev": round(ratio, 4)}
+            entry = {"rev": round(ratio, 6)}
             if q0 > 0 and bq > 0:
-                entry["qty"] = round(qty_ratio, 4)
-                entry["cost"] = round(float(it.get("cost") or 0) / bq, 2)
-            bucket[it.get("skuId")] = entry
+                entry["qty"] = round(qty_ratio, 6)
+                entry["cost"] = round(float(it.get("cost") or 0) / bq, 4)
+            out[str(it.get("skuId"))] = entry
+    return out
+
+
+def calibrate_from_items(account_key: str, items: list[dict],
+                         rows: list[dict] | None, bill_no: str = "",
+                         replace: bool = False) -> None:
+    """用返利单的 SKU 收入/件数/成本 校准当前利润行。
+
+    校准基准锁定（pinned）到另一张返利单时，不覆盖当前校准——例如把
+    2026-10 的 243849664 锁定为「正常月」基准后，11 月/12 月的预估都
+    继续用 10 月系数，不会被双11 的 250860006 冲掉。
+    """
+    meta = load_calib_meta().get(str(account_key or ""))
+    if meta and meta.get("pinned") and bill_no and meta.get("billNo") != bill_no:
+        return
+    calib = load_calib()
+    if replace:
+        calib[str(account_key)] = {}
+    bucket = calib.setdefault(str(account_key), {})
+    bucket.update(build_calib(items, rows))
     _write_json(_calib_path(), calib)
 
 
@@ -229,10 +262,16 @@ def ensure_calibration(account_key: str, rows: list[dict] | None,
     bill = load_bill(account_key, start, end)
     if not bill:
         return
+    meta = load_calib_meta().get(str(account_key or ""))
+    if meta and meta.get("pinned") and meta.get("billNo") != bill.get("billNo"):
+        return
     sig = rows_sig(rows)
     if bill.get("rowsSig") == sig:
         return
-    calibrate_from_items(account_key, bill.get("items") or [], rows)
+    calibrate_from_items(account_key, bill.get("items") or [], rows,
+                         bill_no=bill.get("billNo") or "",
+                         replace=bool(meta and meta.get("pinned")
+                                      and meta.get("billNo") == bill.get("billNo")))
     bill["rowsSig"] = sig
     bills = _read_json(_bills_path())
     bills[bill_key(account_key, start, end)] = bill
@@ -241,7 +280,8 @@ def ensure_calibration(account_key: str, rows: list[dict] | None,
 
 def import_bill(path: str | Path, rows: list[dict] | None = None,
                 account_key: str = "", rate: float | None = None,
-                costs: dict | None = None) -> dict:
+                costs: dict | None = None,
+                set_active: bool = True, pinned: bool = False) -> dict:
     """读取返利单明细 xlsx，汇总收入/成本；有利润行时顺便校准收入系数。
 
     返利单的「业务时间」决定它归属的区间，返回 total.start/end。
@@ -312,8 +352,19 @@ def import_bill(path: str | Path, rows: list[dict] | None = None,
 
     # 校准：收入 / 件数 / 结算单价
     if rows and account_key:
-        calibrate_from_items(account_key, items, rows)
+        bno = out["billNo"]
+        calibrate_from_items(account_key, items, rows, bill_no=bno,
+                             replace=bool(set_active))
         out["rowsSig"] = rows_sig(rows)
+        if set_active:
+            meta = load_calib_meta()
+            cur = meta.get(str(account_key))
+            if pinned or not (cur and cur.get("pinned") and cur.get("billNo") != bno):
+                meta[str(account_key)] = {
+                    "billNo": bno, "start": dmin, "end": dmax,
+                    "pinned": bool(pinned), "source": Path(path).name,
+                }
+                save_calib_meta(meta)
 
     bills = _read_json(_bills_path())
     bills[bill_key(str(account_key), dmin, dmax)] = out
@@ -360,8 +411,20 @@ def diagnose(rows: list[dict], account_key: str | None = None,
     skus = (costs or {}).get("skus") or {}
     calib = load_calib().get(key) or {}
     actual = load_bill(key, start, end)
-    bill_scope = {x["skuId"]: x for x in ((actual or {}).get("items") or [])}
-    bill_rate = ((actual or {}).get("total") or {}).get("threshold")
+    if actual:
+        # 本月返利单已下传：本月预估直接用本月的收入/件数/成本反推，避免拿
+        # 10 月基准去套 11 月（双11）时把预估抬高；后续无单月份才用锁定基准。
+        calib = build_calib(actual.get("items") or [], rows)
+    basis_meta = calib_basis(key)
+    basis_bill = None
+    if basis_meta and basis_meta.get("start") and basis_meta.get("end"):
+        basis_bill = load_bill(key, basis_meta["start"], basis_meta["end"])
+    # 本月返利单已下传就用本的；还没下传（如 12 月）就用锁定的基准返利单
+    # （2026-10 的 243849664）的 SKU 清单和点位，后续月份统一按 10 月系数测。
+    scope_bill = actual or basis_bill
+    is_basis_scope = bool(scope_bill and not actual)
+    bill_scope = {x["skuId"]: x for x in ((scope_bill or {}).get("items") or [])}
+    bill_rate = ((scope_bill or {}).get("total") or {}).get("threshold")
     groups = {
         "frozen": {"temp": "frozen", "label": TEMP_LABEL["frozen"], "qty": 0,
                    "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []},
@@ -373,7 +436,9 @@ def diagnose(rows: list[dict], account_key: str | None = None,
         # 不能按「冷冻 18%」那张单算；否则它的 3,466 元溢出会被漏掉。
         rules = dict(rules)
         rules["bill"] = float(bill_rate or 0.10)
-        groups["bill"] = {"temp": "bill", "label": "返利单 10% 范围", "qty": 0,
+        bill_label = (f"按 {basis_meta['start'][:7]} 返利单范围"
+                      if is_basis_scope and basis_meta else "返利单 10% 范围")
+        groups["bill"] = {"temp": "bill", "label": bill_label, "qty": 0,
                           "sale": 0.0, "revenue": 0.0, "cost": 0.0, "profit": 0.0, "items": []}
     skipped: list[dict] = []
     non_warehouse: list[dict] = []
@@ -513,4 +578,5 @@ def diagnose(rows: list[dict], account_key: str | None = None,
             "factors": {k: (v.get("rev", default_factor) if isinstance(v, dict) else v)
                         for k, v in calib.items()},
             "defaultFactor": default_factor, "actual": actual,
+            "basis": basis_meta, "scopeBasis": is_basis_scope,
             "estimated": True}
