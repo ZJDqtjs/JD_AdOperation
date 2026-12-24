@@ -64,20 +64,33 @@ _EFF_LV = {
 }
 
 
-def _act_sku_names(keys: list) -> dict:
+def _act_sku_meta(keys: list) -> dict:
+    """商品短名/全名/缩略图：取近 30 天商智商品日数据（最近日期优先）。"""
     names: dict = {}
+    imgs: dict = {}
     for key in keys:
         try:
-            days = ds.days_for(key, "sz_product")[-7:]
+            days = ds.days_for(key, "sz_product")[-30:]
         except Exception:  # noqa: BLE001
             days = []
         for day in reversed(days):
             payload = ds.load_day(key, day, "sz_product") or {}
             for r in payload.get("rows") or []:
                 sid = str(r.get("sku_id") or "").strip()
-                if sid and sid != "合计" and r.get("name"):
+                if not sid or sid == "合计":
+                    continue
+                if r.get("name"):
                     names.setdefault(sid, str(r.get("name")))
-    return names
+                img = str(r.get("img_src") or "").strip()
+                if img:
+                    if img.startswith("//"):
+                        img = "https:" + img
+                    imgs.setdefault(sid, img)
+    return {"names": names, "imgs": imgs}
+
+
+def _act_sku_names(keys: list) -> dict:
+    return _act_sku_meta(keys)["names"]
 
 
 def _act_status(start: str, end: str) -> tuple:
@@ -181,6 +194,21 @@ def _sku_link(sid: str, label: str | None = None, cls: str = "skulink",
     return (f'<a class="{cls}" href="https://item.jd.com/{_e(s)}.html" '
             f'target="_blank" rel="noopener noreferrer" '
             f'onclick="event.stopPropagation()" title="{_e(title)}">{txt}</a>')
+
+
+def _prod_cell(sid: str, name: str, img: str = "") -> str:
+    """商品单元：缩略图 + 精简短名称（title 保留全名），下方 SKU。"""
+    s = str(sid or "").strip()
+    full = str(name or s).strip()
+    disp = report2._short_name(full) or full or s
+    img_html = (f'<img src="{_e(img)}" loading="lazy" alt="" '
+                'onerror="this.style.visibility=\'hidden\'">'
+                if img else '<img alt="" style="visibility:hidden">')
+    nm = _sku_link(s, label=disp, cls="nmlink", title=f"打开京东商品页：{full}")
+    sid_lnk = _sku_link(s)
+    return (f'<div class="prod">{img_html}<div>'
+            f'<div class="nm" title="{_e(full)}">{nm}</div>'
+            f'<div class="sid">SKU {sid_lnk}</div></div></div>')
 
 
 ACTIVITY_CSS = """
@@ -1058,7 +1086,8 @@ def _compute(params: dict) -> dict:
     signups = activity.load_signups(acc_keys, since=since)
     acts = activity.load_activities(acc_keys)
     items, unions = acts.get("items") or {}, acts.get("unions") or {}
-    sku_names = _act_sku_names(acc_keys)
+    sku_meta = _act_sku_meta(acc_keys)
+    sku_names, sku_imgs = sku_meta["names"], sku_meta["imgs"]
 
     # 团长下拉选项
     union_opts: dict = {}
@@ -1159,13 +1188,14 @@ def _compute(params: dict) -> dict:
     if tab == "diag":
         body_html = _render_diag_tab(
             acc_keys=acc_keys, labels=labels, unions=unions, signups=signups,
-            sku_names=sku_names, union_sel=union_sel,
+            sku_names=sku_names, sku_imgs=sku_imgs, union_sel=union_sel,
             start=start, end=end, single_day=single_day, is_today=is_today,
             today_iso=today_iso, yday_iso=yday_iso, kq=kq, kacc=kacc,
         )
     elif tab == "regular":
         body_html = _render_regular_tab(
             acc_keys=acc_keys, labels=labels, sku_names=sku_names,
+            sku_imgs=sku_imgs,
             start=start, end=end, single_day=single_day, is_today=is_today,
             today_iso=today_iso, yday_iso=yday_iso, rq=rq, rch=rch,
         )
@@ -1173,7 +1203,7 @@ def _compute(params: dict) -> dict:
         body_html = _render_signups_tab(
             acc_keys=acc_keys, labels=labels, items=items, unions=unions,
             signups=signups, filtered=filtered, act_groups=act_groups,
-            sku_names=sku_names, act_sel=act_sel, sku_sel=sku_sel,
+            sku_names=sku_names, sku_imgs=sku_imgs, act_sel=act_sel, sku_sel=sku_sel,
             start=start, end=end, since=since, kw=kw, union_sel=union_sel,
             sq=sq,
         )
@@ -1227,7 +1257,7 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
                      sku_names: dict, union_sel: str,
                      start: str, end: str, single_day: bool, is_today: bool,
                      today_iso: str, yday_iso: str,
-                     kq: str = "", kacc: str = "") -> str:
+                     kq: str = "", kacc: str = "", sku_imgs: dict | None = None) -> str:
     perf = activity.load_perf(acc_keys, start, end)
     days = perf.get("days") or []
     tot = {"click": 0.0, "order": 0.0, "gmv": 0.0, "fee": 0.0, "promoters": 0}
@@ -1719,6 +1749,7 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             "fee": fee, "fi_order": fi_order, "fi_gmv": fi_gmv,
             "pay_comm": pay_comm, "src": src, "search": s_txt,
             "prom_cell": prom_cell, "eff_html": eff_html,
+            "img": (sku_imgs or {}).get(sid) or "",
             "name_lnk": _sku_link(sid, label=disp_name, cls="nmlink",
                                   title=f"打开京东商品页：{disp_name}"),
             "sid_lnk": _sku_link(sid),
@@ -1743,8 +1774,7 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             f' data-clicks="{(e["clicks"] or 0):.0f}"'
             f' data-orders="{e["order_cnt"]:.0f}" data-gmv="{e["order_gmv"]:.2f}"'
             f' data-fee="{(fee or 0):.2f}">'
-            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{e["name_lnk"]}</span>'
-            f'<span class="sub">SKU {e["sid_lnk"]}</span></td>'
+            f'<td class="l sku">{_prod_cell(e["skuId"], e["name"], e.get("img") or "")}</td>'
             f'<td class="l promcell" style="max-width:210px">{e["prom_cell"]}</td>'
             f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
             f'<td class="l eff">{e["eff_html"]}</td>'
@@ -1893,7 +1923,8 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
 
 def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
                         start: str, end: str, single_day: bool, is_today: bool,
-                        today_iso: str, yday_iso: str, rq: str = "", rch: str = "") -> str:
+                        today_iso: str, yday_iso: str, rq: str = "", rch: str = "",
+                        sku_imgs: dict | None = None) -> str:
     """常规推广（全店推广 planType=1 + 单品计划 planType=12）：仅缓存、记录、筛选查看，
     不并入团长招商活动口径。"""
     reg = activity.load_db_regular(acc_keys, start, end)
@@ -2006,6 +2037,7 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
             sku_items.append({
                 "ak": ak, "pt": pt, "sid": sid,
                 "name": str(rr.get("skuName") or sku_names.get(sid) or sid),
+                "img": (sku_imgs or {}).get(sid) or "",
                 "orders": int(_db_num(rr.get("orderCnt"))),
                 "qty": None, "gmv": _db_num(rr.get("orderGmv")),
                 "fee": None, "fee_na": True,
@@ -2022,6 +2054,7 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
                     sku_items.append({
                         "ak": ak, "pt": pt, "sid": str(sid),
                         "name": info.get("name") or sku_names.get(str(sid)) or str(sid),
+                        "img": (sku_imgs or {}).get(str(sid)) or "",
                         "orders": orders, "qty": int(_db_num(info.get("qty"))),
                         "gmv": _db_num(info.get("gmv")), "fee": _db_num(info.get("fee")),
                         "fee_na": False,
@@ -2046,8 +2079,7 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
             f' data-acc="{_e(e["accountLabel"])}" data-search="{_e(search_txt)}"'
             f' data-orders="{e["orders"]:.0f}" data-gmv="{e["gmv"]:.2f}"'
             f' data-fee="{(0 if fee_na else e["fee"]):.2f}">'
-            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{name_lnk}</span>'
-            f'<span class="sub">SKU {sid_lnk}</span></td>'
+            f'<td class="l sku">{_prod_cell(e["sid"], e["name"], e.get("img") or "")}</td>'
             f'<td class="l"><span class="acctag">{_e(ch_label)}</span></td>'
             f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
             f'<td class="n">{_an(e["orders"])}</td>'
@@ -2172,7 +2204,8 @@ def _render_regular_tab(acc_keys: list, labels: dict, sku_names: dict,
 
 def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
                             items: dict, unions: dict, signups: list,
-                            sku_names: dict, start: str, end: str) -> str:
+                            sku_names: dict, start: str, end: str,
+                            sku_imgs: dict | None = None) -> str:
     act_all = [r for r in signups if str(r.get("activityId")) == act_sel]
     act_info = items.get(act_sel) or {}
     act_title = act_info.get("title") or (act_all[0].get("activityName") if act_all else "") or act_sel
@@ -2334,8 +2367,7 @@ def _render_activity_detail(act_sel: str, acc_keys: list, labels: dict,
             f' data-s-gmv="{e["gmv"]:.2f}"'
             f' data-s-fee="{e["fee"]:.2f}"'
             f' data-s-roi="{roi_num:.4f}">'
-            f'<td class="l sku"><span class="nm" title="{_e(e["name"])}">{nm_lnk}</span>'
-            f'<span class="sub">SKU {id_lnk}</span></td>'
+            f'<td class="l sku">{_prod_cell(e["skuId"], e["name"], (sku_imgs or {}).get(str(e["skuId"])) or "")}</td>'
             f'<td class="l acc"><span class="acctag">{_e(e["accountLabel"])}</span></td>'
             f'<td class="l eff">{_fmt_period(e["start"], e["end"])}</td>'
             f'<td class="n fee">{_e(_fmt_rate_range(e["commissions"]))}'
@@ -2431,7 +2463,7 @@ def _render_signups_tab(acc_keys: list, labels: dict, items: dict, unions: dict,
                         signups: list, filtered: list, act_groups: list,
                         sku_names: dict, act_sel: str, sku_sel: str,
                         start: str, end: str, since: str, kw: str, union_sel: str,
-                        sq: str = "") -> str:
+                        sq: str = "", sku_imgs: dict | None = None) -> str:
     n_sku = len({r.get("skuId") for r, _ in filtered})
     n_union = len({r.get("cpUnionId") for r, _ in filtered if r.get("cpUnionId")})
     n_on = sum(1 for g in act_groups
@@ -2443,6 +2475,7 @@ def _render_signups_tab(acc_keys: list, labels: dict, items: dict, unions: dict,
         detail_html = _render_activity_detail(
             act_sel=act_sel, acc_keys=acc_keys, labels=labels, items=items,
             unions=unions, signups=signups, sku_names=sku_names, start=start, end=end,
+            sku_imgs=sku_imgs,
         )
 
     statbar = (
