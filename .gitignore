@@ -103,3 +103,6 @@ account_b_plan_review.html
 .trae-html-share-packages/
 # 手动/定时导出的报表（月度利润 xlsx、月中复盘 html 等）
 /reports/
+
+# 每日广告日报 HTML（含真实经营数据，不入库）
+/log/
