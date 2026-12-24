@@ -661,6 +661,200 @@ def load_db_sku(keys: list, start: str, end: str) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- 数据看板 · 常规推广（全店/单品，仅记录查看）
+# 数据看板「基础数据」= 全店推广(planType=1) + 团长招商计划(planType=7) + 单品计划(planType=12)。
+# 这里把非团长的常规低佣金渠道（1/12）单独缓存到 db_regular.json，只供「常规推广」页签记录/筛选查看，
+# 不并入团长招商活动口径，也不参与团长 ROI / 优化规则。
+DB_REGULAR_PLAN_TYPES = (1, 12)
+DB_REGULAR_LABELS = {1: "全店推广", 12: "单品计划"}
+
+
+def db_regular_path(key: str) -> Path:
+    return acct_dir(key) / "db_regular.json"
+
+
+def _dbv(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _db_row_any(row: dict) -> bool:
+    return any(_dbv(row.get(k)) for k in ("clicks", "uv", "orderCnt", "orderGmv",
+                                          "preCommAmount", "fiOrderCnt", "fiOrderGmv",
+                                          "payCommAmount"))
+
+
+def _parse_batch_json(res) -> dict | None:
+    if not isinstance(res, dict) or res.get("status") != 200:
+        return None
+    try:
+        d = json.loads(res.get("text") or "{}")
+    except Exception:  # noqa: BLE001
+        return None
+    if d.get("code") not in (1, 0):
+        return None
+    return d
+
+
+def fetch_db_plan_days_batch(page, plan_types, start: str, end: str) -> dict:
+    """按计划类型拉取分日汇总（targetCompare 不带 skuId）。"""
+    url = "https://atoms-api.jd.com/union/dataBoard/targetCompare?requestFrom=0"
+    reqs = [{"url": url, "payload": {
+        "startDate": start, "endDate": end, "planType": pt,
+        "planId": None, "realTime": False,
+    }} for pt in plan_types]
+    res_list = page.evaluate(_JS_POST_BATCH, reqs) if reqs else []
+    out: dict = {}
+    for pt, res in zip(plan_types, res_list or []):
+        d = _parse_batch_json(res) or {}
+        days = {}
+        for row in d.get("data") or []:
+            day = str(row.get("date") or "").strip()
+            if day:
+                days[day] = _db_trim_day(row)
+        out[str(pt)] = days
+    return out
+
+
+def sync_db_regular(page, key: str, start: str, end: str, verbose=None) -> dict:
+    """同步常规推广（全店推广/单品计划）分日汇总到 db_regular.json。
+
+    SKU 级明细不再逐 SKU 调数据看板（会触发 -3010 频率限制），
+    而是复用订单明细抓取时同步落盘的 orders/<day>.json["regular"]。
+    """
+    plans = fetch_db_plan_days_batch(page, DB_REGULAR_PLAN_TYPES, start, end)
+    path = db_regular_path(key)
+    with _write_lock:
+        doc = _read(path, {}) or {}
+        summary = {str(pt): dict((doc.get("summary") or {}).get(str(pt)) or {})
+                   for pt in DB_REGULAR_PLAN_TYPES}
+        for pt, days in plans.items():
+            cur = summary.setdefault(pt, {})
+            cur.update(days)
+            keep = sorted(cur.keys())[-DB_SKU_WINDOW_DAYS:]
+            summary[pt] = {d: cur[d] for d in keep}
+        doc.update({
+            "schema": DB_SKU_SCHEMA,
+            "updatedAt": settings.now_iso(),
+            "daysStart": min(str(doc.get("daysStart") or start), start),
+            "daysEnd": end,
+            "summary": summary,
+        })
+        doc.pop("skus", None)
+        _write(path, doc)
+    return {"plans": len(plans), "days": sum(len(v or {}) for v in plans.values())}
+
+
+def fetch_db_regular_realtime(page, day: str) -> dict:
+    """常规推广今日实时：各计划类型汇总 + 各渠道 TOP 商品（SKU 级）。"""
+    od_url = "https://atoms-api.jd.com/union/dataBoard/orderData?requestFrom=0"
+    top_url = "https://atoms-api.jd.com/union/dataBoard/qualityGoodsTop?requestFrom=0"
+    reqs = []
+    for pt in DB_REGULAR_PLAN_TYPES:
+        reqs.append({"url": od_url, "payload": {
+            "startDate": day, "endDate": day, "planType": pt,
+            "planId": None, "realTime": True,
+        }})
+    for pt in DB_REGULAR_PLAN_TYPES:
+        reqs.append({"url": top_url, "payload": {
+            "startDate": day, "endDate": day, "planType": pt,
+            "planId": None, "realTime": True, "sort": 2,
+        }})
+    res_list = page.evaluate(_JS_POST_BATCH, reqs)
+    if not isinstance(res_list, list) or len(res_list) != len(reqs):
+        raise RuntimeError(f"常规推广实时返回异常: {str(res_list)[:160]}")
+    plans: dict = {}
+    for pt, res in zip(DB_REGULAR_PLAN_TYPES, res_list[:2]):
+        d = _parse_batch_json(res) or {}
+        plans[str(pt)] = _db_trim_day(d.get("data") or {})
+    keys = ("skuId", "skuName", "clicks", "orderCnt", "orderGmv",
+            "fiOrderCnt", "fiOrderGmv")
+    rows = []
+    for pt, res in zip(DB_REGULAR_PLAN_TYPES, res_list[2:]):
+        d = _parse_batch_json(res) or {}
+        for r in (d.get("data") or [])[:20]:
+            row = {k: r.get(k) for k in keys if k in r}
+            row["planType"] = pt
+            rows.append(row)
+    return {"date": day, "fetchedAt": settings.now_iso(), "plans": plans, "rows": rows}
+
+
+def save_db_regular_realtime(key: str, data: dict) -> None:
+    path = db_regular_path(key)
+    with _write_lock:
+        doc = _read(path, {}) or {}
+        doc.update({"schema": DB_SKU_SCHEMA, "realtime": data})
+        _write(path, doc)
+
+
+def load_db_regular(keys: list, start: str, end: str) -> dict:
+    """读取常规推广缓存（仅记录查看）：区间内计划类型汇总日数据 + 今日实时。"""
+    out: dict = {}
+    for key in keys:
+        doc = _read(db_regular_path(key), {}) or {}
+        plans: dict = {}
+        for pt, dmap in (doc.get("summary") or {}).items():
+            days = {str(d): row for d, row in (dmap or {}).items()
+                    if start <= str(d) <= end}
+            if days:
+                plans[str(pt)] = days
+        out[key] = {
+            "plans": plans,
+            "realtime": doc.get("realtime") if isinstance(doc.get("realtime"), dict) else {},
+        }
+    return out
+
+
+def load_regular_orders(keys: list, start: str, end: str) -> dict:
+    """从本地订单明细缓存汇总常规推广（全店/单品）SKU 级数据（按下单日）。
+
+    返回 {key: {planType: {skuId: {name, orders, qty, gmv, fee, days: set, planName}}}}，
+    另附 coverage 用于提示区间内哪些天还没有常规渠道明细。
+    """
+    expected = list(_days(start, end))
+    out: dict = {"accounts": {}, "coverage": {}}
+    for key in keys:
+        acc_out: dict = {}
+        covered: set = set()
+        for day in expected:
+            p = acct_dir(key) / "orders" / f"{day}.json"
+            if not p.exists():
+                continue
+            d = _read(p, None) or {}
+            if not isinstance(d, dict):
+                continue
+            reg = d.get("regular")
+            if not isinstance(reg, dict):
+                continue
+            covered.add(day)
+            for pt, smap in reg.items():
+                pt = str(pt)
+                if pt not in ("1", "12"):
+                    continue
+                for sid, sk in (smap or {}).items():
+                    sid = str(sid)
+                    e = acc_out.setdefault(pt, {}).setdefault(sid, {
+                        "name": str((sk or {}).get("name") or ""),
+                        "planName": str((sk or {}).get("planName") or ""),
+                        "orders": 0, "qty": 0, "gmv": 0.0, "fee": 0.0, "days": set(),
+                    })
+                    e["orders"] += int(_dbv((sk or {}).get("orders")))
+                    e["qty"] += int(_dbv((sk or {}).get("qty")))
+                    e["gmv"] += _dbv((sk or {}).get("gmv"))
+                    e["fee"] += (_dbv((sk or {}).get("cosFee"))
+                                 + _dbv((sk or {}).get("cpFee"))
+                                 + _dbv((sk or {}).get("platformFee")))
+                    e["days"].add(day)
+                    nm = str((sk or {}).get("name") or "").strip()
+                    if nm and not e["name"]:
+                        e["name"] = nm
+        out["accounts"][key] = acc_out
+        out["coverage"][key] = {"covered": sorted(covered), "expected": expected}
+    return out
+
+
 # ---------------------------------------------------------------- 订单明细（活动维度）
 # 团长诊断只按团长/商品汇总，没有活动维度；订单明细里每单带 cpActId，
 # 按它汇总才能拿到「这个活动自己的订单/GMV/佣金」，这是活动视图的数据来源。
@@ -733,13 +927,18 @@ def fetch_order_day(page, day: str, max_pages: int = 30) -> dict:
         page_no += 1
         time.sleep(random.uniform(0.8, 1.5))
     acts: dict = {}
+    regular: dict = {}
     for r in rows:
         try:
             if int(r.get("isValid") or 0) != 1:
                 continue
-            aid = str(int(r.get("cpActId") or 0))
-            if aid == "0":
+            aid_num = int(r.get("cpActId") or 0)
+            ptype = str(r.get("planType") or "").strip()
+            # 非团长常规渠道：全店推广(1) / 单品计划(12)，cpActId=0
+            is_regular = (aid_num == 0 and ptype in ("1", "12"))
+            if aid_num == 0 and not is_regular:
                 continue
+            aid = str(aid_num)
             sid = str(r.get("skuId") or "")
             qty = int(r.get("skuCount") or 0)
             cosfee = float(r.get("cosFee") or 0)
@@ -750,6 +949,19 @@ def fetch_order_day(page, day: str, max_pages: int = 30) -> dict:
             else:
                 gmv = float(r.get("skuPrice") or 0) * max(qty, 1)
         except (TypeError, ValueError):
+            continue
+        if is_regular:
+            sk = regular.setdefault(ptype, {}).setdefault(sid, {
+                "name": str(r.get("skuName") or sid), "orders": 0, "qty": 0,
+                "gmv": 0.0, "cosFee": 0.0, "cpFee": 0.0, "platformFee": 0.0,
+                "planName": str(r.get("planName") or ""),
+            })
+            sk["orders"] += 1
+            sk["qty"] += qty
+            sk["gmv"] += gmv
+            sk["cosFee"] += cosfee
+            sk["cpFee"] += cpfee
+            sk["platformFee"] += pfee
             continue
         name = str(r.get("cpActName") or r.get("actName") or r.get("planName") or aid)
         e = acts.setdefault(aid, {"actName": name, "orders": 0, "qty": 0, "gmv": 0.0,
@@ -775,8 +987,13 @@ def fetch_order_day(page, day: str, max_pages: int = 30) -> dict:
         for sk in a["skus"].values():
             for k in ("gmv", "cosFee", "cpFee", "platformFee"):
                 sk[k] = round(float(sk[k]), 2)
+    for smap in regular.values():
+        for sk in smap.values():
+            for k in ("gmv", "cosFee", "cpFee", "platformFee"):
+                sk[k] = round(float(sk[k]), 2)
     return {"date": day, "schema": ORDER_SCHEMA, "fetchedAt": settings.now_iso(),
-            "total": len(rows), "expected": total or None, "complete": complete, "acts": acts}
+            "total": len(rows), "expected": total or None, "complete": complete,
+            "acts": acts, "regular": regular}
 
 
 # ---------------------------------------------------------------- CPS 按天（完成日）
@@ -1647,11 +1864,24 @@ def run(accounts=None, start: str | None = None, end: str | None = None,
                                 rec["errors"].extend(dbres["errors"][:2])
                             log(f"[{label}] 数据看板 SKU 级日指标 {rec['dbSkus']} 个（{db_start}~{yday}）")
                         try:
+                            _RUNNING["progress"] = f"{head}常规推广（全店/单品）分日汇总…"
+                            reg = sync_db_regular(page, key, db_start, yday, verbose=log)
+                            rec["dbRegularDays"] = int(reg.get("days") or 0)
+                            log(f"[{label}] 常规推广分日汇总记录 {rec['dbRegularDays']} 天")
+                        except Exception as exc:  # noqa: BLE001
+                            rec["errors"].append(f"db_regular: {exc}")
+                        try:
                             rt = fetch_db_realtime_top(page, today.isoformat())
                             save_db_realtime(key, rt)
                             rec["dbRealtime"] = len(rt.get("rows") or [])
                         except Exception as exc:  # noqa: BLE001
                             rec["errors"].append(f"db_realtime: {exc}")
+                        try:
+                            rt_reg = fetch_db_regular_realtime(page, today.isoformat())
+                            save_db_regular_realtime(key, rt_reg)
+                            rec["dbRegularRealtime"] = len(rt_reg.get("rows") or [])
+                        except Exception as exc:  # noqa: BLE001
+                            rec["errors"].append(f"db_regular_realtime: {exc}")
                     except Exception as exc:  # noqa: BLE001
                         rec["errors"].append(f"db_sku: {exc}")
                 _save_state(key, {"lastRun": settings.now_iso(), "start": log_start, "end": end,
@@ -1799,6 +2029,12 @@ def refresh_recent_perf(days: int = 2, accounts=None, log=lambda m: None,
                 rec["dbRealtime"] = len(rt.get("rows") or [])
             except Exception as exc:  # noqa: BLE001
                 rec["errors"].append(f"db_realtime: {exc}")
+            try:
+                rt_reg = fetch_db_regular_realtime(page, today.isoformat())
+                save_db_regular_realtime(key, rt_reg)
+                rec["dbRegularRealtime"] = len(rt_reg.get("rows") or [])
+            except Exception as exc:  # noqa: BLE001
+                rec["errors"].append(f"db_regular_realtime: {exc}")
             try:
                 yday = (today - dt.timedelta(days=1)).isoformat()
                 db_doc = _read(db_sku_path(key), {}) or {}
