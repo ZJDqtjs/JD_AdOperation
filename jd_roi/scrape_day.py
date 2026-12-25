@@ -596,9 +596,10 @@ def fetch_kw_day(page, day: str, account_id: int) -> dict:
 class SzFetcher:
     """商智动态签名头存活很短：失败就重开页面重新捕获。"""
 
-    def __init__(self, context, kind: str):
+    def __init__(self, context, kind: str, account: str | None = None):
         self.context = context
         self.kind = kind
+        self.account = account
         self.page = None
         self.sess = None
 
@@ -610,7 +611,8 @@ class SzFetcher:
                 pass
         page = self.context.new_page()
         # rt（当天实时）用的也是商品明细页，只是参数换成 todayRealtime
-        s = SzSession(page, "flow" if self.kind == "flow" else "product")
+        s = SzSession(page, "flow" if self.kind == "flow" else "product",
+                      account=self.account)
         s.capture(wait_ms=settings.SZ_CAPTURE_WAIT)
         self.page, self.sess = page, s
         return s
@@ -968,8 +970,11 @@ def scrape(accounts=None, start: str | None = None, end: str | None = None,
                         if not force and day not in sz_recent and _has_good_day(key, day, kind):
                             continue
                         if kind not in sz:
-                            sz[kind] = SzFetcher(context, {
-                                "sz_flow": "flow", "sz_product_rt": "rt"}.get(kind, "product"))
+                            kindname = {"sz_flow": "flow", "sz_product_rt": "rt"}.get(kind, "product")
+                            try:
+                                sz[kind] = SzFetcher(context, kindname, account=key)
+                            except TypeError:      # 兼容测试里的旧桩（只接 ctx, kind）
+                                sz[kind] = SzFetcher(context, kindname)
                         try:
                             payload = sz[kind].fetch(day)
                             # 三次都失败时 fetch() 会返回空 rows/core；此时绝不能覆盖已有的好数据

@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
-from . import config, store
+from . import config, settings, store
 from .browser import launch_profile
 
 SZ = "https://szgateway.jd.com/api"
@@ -51,12 +52,60 @@ def _leaves(nodes, out):
             out.append(n["value"])
 
 
+def _merge_uniq(dst: list, vals) -> None:
+    for v in vals or []:
+        if v and v not in dst:
+            dst.append(v)
+
+
+def _dims_cache_path() -> Path:
+    return Path(settings.DATA_DIR) / "sz_dims.json"
+
+
+def load_known_dims(account: str | None) -> dict:
+    """该账号历史上见过的商智品牌/类目维度（按账号存，防某次页面只返回半截）。"""
+    if not account:
+        return {"brands": [], "cates": []}
+    try:
+        raw = json.loads(_dims_cache_path().read_text(encoding="utf-8")) or {}
+        v = raw.get(str(account)) or {}
+        return {"brands": list(v.get("brands") or []),
+                "cates": list(v.get("cates") or [])}
+    except Exception:  # noqa: BLE001
+        return {"brands": [], "cates": []}
+
+
+def remember_dims(account: str | None, brands: list, cates: list) -> None:
+    if not account:
+        return
+    try:
+        p = _dims_cache_path()
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            raw = {}
+        cur = raw.get(str(account)) or {}
+        nb, nc = [], []
+        _merge_uniq(nb, cur.get("brands") or [])
+        _merge_uniq(nb, brands or [])
+        _merge_uniq(nc, cur.get("cates") or [])
+        _merge_uniq(nc, cates or [])
+        raw[str(account)] = {"brands": nb, "cates": nc}
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class SzSession:
     """持有页面、动态头与维度。"""
 
-    def __init__(self, page: "object", kind: str = "product"):
+    def __init__(self, page: "object", kind: str = "product", account: str | None = None):
         self.page = page
         self.kind = kind
+        self.account = str(account or "") or None
         self.headers: dict = {}
         self.brands: list = []
         self.cates: list = []
@@ -81,13 +130,17 @@ class SzSession:
 
         def on_response(resp):
             try:
-                if "getDims.ajax" in resp.url and not self.brands:
+                if "getDims.ajax" in resp.url:
                     d = json.loads(resp.text())
                     for dim in (d.get("body") or {}).get("data") or []:
                         if dim.get("dimCode") == "bsBrand":
-                            self.brands = [v["value"] for v in dim.get("dimVals") or [] if v.get("value")]
+                            _merge_uniq(self.brands,
+                                        [v["value"] for v in dim.get("dimVals") or []
+                                         if v.get("value")])
                         if dim.get("dimCode") == "bsCate":
-                            _leaves(dim.get("dimVals"), self.cates)
+                            got: list = []
+                            _leaves(dim.get("dimVals"), got)
+                            _merge_uniq(self.cates, got)
             except Exception:
                 pass
 
@@ -95,6 +148,14 @@ class SzSession:
         self.page.on("response", on_response)
         self.page.goto(self.page_url, wait_until="domcontentloaded", timeout=90000)
         self.page.wait_for_timeout(wait_ms)
+        if self.account:
+            # 和该账号历史上见过的维度取并集：某次 getDims 只回了半个类目树时，
+            # 也不会漏掉整个类目下的 SKU（雨润禾纳豆 473 件就是这么丢的）
+            known = load_known_dims(self.account)
+            _merge_uniq(self.brands, known.get("brands") or [])
+            _merge_uniq(self.cates, known.get("cates") or [])
+            if self.brands or self.cates:
+                remember_dims(self.account, self.brands, self.cates)
 
     def post(self, url: str, payload: dict) -> dict:
         res = self.page.evaluate(_JS_POST, {

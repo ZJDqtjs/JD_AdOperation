@@ -24,6 +24,7 @@ SUITES = [
     ("商智按 SKU 跨账号归集（成交跟着 SKU 走，不相加）", "tests/test_merge_sz.py"),
     ("「全部账号」总览合并（花费相加、成交/毛利只取一份）", "tests/test_profit_all.py"),
     ("利润双视图（全部商品/仅投放 SKU：拼接、总览、重算、导出）", "tests/test_profit_scope.py"),
+    ("商智维度缓存（按账号并集，防半个类目树整类漏抓）", "tests/test_sz_dims.py"),
     ("花费一览「全部账号」合并（花费相加、CPS 比率不瞎合并）", "tests/test_paycomm_all.py"),
     ("缓存管理（清单/删除/「全部账号」部分命中先出表）", "tests/test_cache_manage.py"),
     ("行业大盘（缓存/本店 vs 行业/地域词缺口/AI 摘要/页签）", "tests/test_industry.py"),

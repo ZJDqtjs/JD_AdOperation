@@ -170,9 +170,9 @@ def sz_rows_local(account: str, start: str, end: str) -> list[dict] | None:
 
 
 # ================================================================ 取数
-def fetch_sz_rows(page, start: str, end: str) -> list[dict]:
+def fetch_sz_rows(page, start: str, end: str, account: str | None = None) -> list[dict]:
     """商智商品明细（一次区间请求），返回原始行（含 $summary 汇总行，调用方过滤）。"""
-    sz = scrape_sz.SzSession(page, "product")
+    sz = scrape_sz.SzSession(page, "product", account=account)
     sz.capture()
     days = (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days + 1
     cs = (dt.date.fromisoformat(start) - dt.timedelta(days=days)).isoformat()
@@ -1346,7 +1346,7 @@ class ProfitRunner:
                             if sz_rows is None:
                                 self._set(message=f"正在取商智成交件数（{acc_label}，"
                                                   f"{start} ~ {end}）…")
-                                sz_rows = fetch_sz_rows(page, start, end)
+                                sz_rows = fetch_sz_rows(page, start, end, account=account)
                             self._set(message=f"{acc_label} 商智返回 {len(sz_rows)} 行，检查花费缓存…")
                             # 花费缓存缺失就地补齐：同一个浏览器、同一个账号、同一个区间，
                             # 抓完写进「花费一览」同一套缓存文件，不用再让用户去别的页面手动补。
