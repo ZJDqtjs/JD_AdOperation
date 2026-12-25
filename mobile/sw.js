@@ -6,7 +6,7 @@
  *   - 静态资源 cache-first + 后台更新。
  * 改版记得把 VERSION 加 1，否则老壳会一直发下去。
  * ========================================================================== */
-const VERSION = 'm5';
+const VERSION = 'm6';
 const SHELL_CACHE = 'jdroi-shell-' + VERSION;
 const DATA_CACHE = 'jdroi-data-' + VERSION;
 
@@ -26,23 +26,35 @@ const SHELL = [
 const FRESH_FILES = ['index.html', 'app.css', 'app.js', 'manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(
-    caches.open(SHELL_CACHE)
-      // 单个资源 404 不该让整个安装失败
-      .then((c) => Promise.allSettled(SHELL.map((u) => c.add(u))))
-      .then(() => self.skipWaiting())
-  );
+  e.waitUntil((async () => {
+    const c = await caches.open(SHELL_CACHE);
+    // 关键：必须绕过浏览器 HTTP 缓存（cache: 'reload'）去拿线上文件。
+    // 之前用 c.add(u) 走默认缓存模式，手机里旧的 app.js 还在「启发式缓存」
+    // 有效期内，就会原样被重新收进新版本的 SW 缓存，版本号怎么升都没用。
+    await Promise.allSettled(SHELL.map(async (u) => {
+      try {
+        const res = await fetch(u, { cache: 'reload' });
+        if (res && res.ok) await c.put(new Request(u), res);
+      } catch (_) { /* 单个资源 404 不该让整个安装失败 */ }
+    }));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (e) => {
-  e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys.filter((k) => k !== SHELL_CACHE && k !== DATA_CACHE)
-            .map((k) => caches.delete(k))
-      ))
-      .then(() => self.clients.claim())
-  );
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys.filter((k) => k !== SHELL_CACHE && k !== DATA_CACHE)
+          .map((k) => caches.delete(k))
+    );
+    await self.clients.claim();
+    // 已打开的旧页面强制重载一次，让新壳立刻生效（只在 SW 升级时发生一次）
+    try {
+      const cs = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      cs.forEach((c) => { c.navigate(c.url).catch(() => {}); });
+    } catch (_) { /* 忽略 */ }
+  })());
 });
 
 self.addEventListener('fetch', (e) => {
@@ -81,7 +93,9 @@ self.addEventListener('fetch', (e) => {
   const isFresh = FRESH_FILES.indexOf(fname) >= 0;
   if (isFresh) {
     e.respondWith(
-      fetch(req)
+      // no-cache：每次都向服务器校验（有 etag，没改只回 304），
+      // 绕过旧 HTTP 缓存条目，保证「刷新即最新」
+      fetch(req, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
@@ -89,7 +103,7 @@ self.addEventListener('fetch', (e) => {
           }
           return res;
         })
-        .catch(() => caches.match(req))
+        .catch(() => caches.match(req).then((hit) => hit || Response.error()))
     );
     return;
   }

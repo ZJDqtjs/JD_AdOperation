@@ -32,9 +32,11 @@
   };
 
   // 构建标记：每次改动前端都顺手 +1，页面上能看到当前是哪个版本。
-  // 遇到「我刷新了但没变化」时，先看这里 —— 如果还是旧号，说明浏览器
-  // 拿的是本地缓存（Service Worker / HTTP 缓存），不是服务端没更新。
-  const BUILD = 'b20261225-3';
+  // 遇到「我刷新了但没变化」时，先看这里 —— 如果还是旧号，说明手机
+  // 拿的是本地缓存，不是服务端没更新。
+  // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
+  // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
+  const BUILD = 'b20261225-4';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -1466,11 +1468,11 @@
       openSheet('切换账号', h);
     });
 
-    // 刷新
+    // 刷新：先比一次版本，服务端换了新壳就整页重载；否则只刷新数据
     $('#refreshBtn').addEventListener('click', () => {
       const b = $('#refreshBtn');
       b.classList.add('spin');
-      refreshAll();
+      checkVersion().then((reloading) => { if (!reloading) refreshAll(); });
       setTimeout(() => b.classList.remove('spin'), 900);
       toast('正在刷新…');
     });
@@ -1671,7 +1673,7 @@
       if (PTR.y >= PTR.trigger) {
         ptrStartLoading();
         $('#refreshBtn').classList.add('spin');
-        refreshAll().then(() => {
+        checkVersion().then((reloading) => (reloading ? null : refreshAll())).then(() => {
           $('#refreshBtn').classList.remove('spin');
           ptrHide();
         });
@@ -1805,12 +1807,15 @@
   }
 
   /* ------------------------------------------------------------------ 启动 */
-  async function boot() {
-    bind();
-    // ── 版本自检：服务端版本和本地不一致，就说明手机上是旧壳，强制重载。
-    // 之前「改了前端、刷新、甚至重启容器，手机上还是老样子」就是这么来的：
-    // 浏览器本地缓存（HTTP 启发式缓存 / Service Worker）把旧文件留着，
-    // 根本不回头问服务器。这里启动时问一次，版本不对就换新。
+  // ── 版本自检：服务端版本和本地不一致，就说明手机上是旧壳，强制重载。
+  // 之前「改了前端、刷新、甚至重启容器，手机上还是老样子」就是这么来的：
+  // 本地缓存（HTTP 启发式缓存 / Service Worker）把旧文件留着，不回头问服务器。
+  // 注意 Capacitor 的 WebView 是常驻的，页面不会自己重新加载 ——
+  // 所以除了启动时，回到前台、下拉刷新、点刷新按钮都要再查一次。
+  let _verChecking = false;
+  async function checkVersion() {
+    if (_verChecking) return false;
+    _verChecking = true;
     try {
       const vr = await fetch(API + '/mobile/version', { cache: 'no-store' });
       const v = await vr.json();
@@ -1821,16 +1826,33 @@
         if (sessionStorage.getItem(key) !== v.build) {
           sessionStorage.setItem(key, v.build);
           if (navigator.serviceWorker && navigator.serviceWorker.getRegistration) {
-            const reg = await navigator.serviceWorker.getRegistration();
-            if (reg) reg.update();
+            try {
+              const reg = await navigator.serviceWorker.getRegistration();
+              if (reg) reg.update();
+            } catch (e) { /* 忽略 */ }
           }
           location.reload();
-          return;
+          return true;
         }
+      } else if (v && v.build === BUILD) {
+        // 已经是最新版本，清掉防死循环标记，下次发布还能自动换新
+        sessionStorage.removeItem('m.reloadedFor');
       }
     } catch (e) {
       // 问不到版本号就用本地这份继续跑（离线/网络问题）
+    } finally {
+      _verChecking = false;
     }
+    return false;
+  }
+
+  async function boot() {
+    bind();
+    if (await checkVersion()) return;
+    // 从后台切回前台（Capacitor WebView 常驻）也查一次版本
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) checkVersion();
+    });
     // 下拉刷新指示器要贴在顶栏下沿，顶栏高度随区间 chips 变化，量一次更新
     const hdr = $('#top');
     const syncHdr = () => {
