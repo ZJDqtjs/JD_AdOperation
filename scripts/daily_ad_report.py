@@ -59,92 +59,106 @@ SHORT = {
     "9247597464": "快车关键词·雪莲果",
 }
 
-# 结论/建议的补充说明（人工复核时维护，键为 campaignId）
+# 结论/建议的补充说明（人工复核时维护，键为 campaignId）—— 最后更新 2026-12-25
 NOTES = {
-    "9620962729": ("预算打满 110%，7天 ROI 3.72 > 保本 3.02；主要利润来源。今日 16:00 ROI 3.11（T+0 未结算）。",
-                   "若 12/25 结算后 ROI 仍 ≥ 3.7，建议加预算 200→240（需确认）。"),
-    "9620962728": ("7天 ROI 4.45 < 保本 4.84（单均净利 -0.60）；用户 12/24 14:21 已手动改 ROI 3.8→3.7 并开启稳赚计划，不覆盖。",
-                   "尊重用户手动设置，观察 2–3 天（至 12/27）。"),
-    "7793241954": ("7天 ROI 3.36 < 保本 3.66，利用率 80.5%，连续两期微亏。",
-                   "观察 2 天；若仍 < 3.66 按规则降预算 10–20%（需确认）。"),
-    "10321475402": ("7天 ROI 1.27 严重低于保本；词「香菇」花 235 元 ROI 0.83、「香菇干货」93.9 元 ROI 0.84；近 3 日仅今日 1 单。",
-                    "P0：降预算并降词价/删废词；否「香菇干货特级京东自营野生」「蘑菇」。"),
-    "10321635855": ("7天 ROI 2.72 < 保本；「智能匹配关键词」29.2 元 68 点击 0 单拖累；核心词「虫草花」ROI 3.36。",
-                    "P0：降预算并降词价 10–15%，压智能匹配出价。"),
-    "11733730420": ("新建 12/22；12/23 已删 4 个商品定向。12/23 词花费 78.5 元 0 单；12/24 16:00 已花 62.4 元、13 点击、0 单，CPC 4.80。",
-                    "12/25 观察期到：仍 0 单建议暂停或目标 ROI 上调/清词。"),
-    "10322173858": ("7天 ROI 2.56 < 保本；「智能匹配关键词」76.2 元 ROI 1.83；核心词「鸡油菌」18.7 元 ROI 6.40。",
-                    "量小且低于保本：暂不调，观察；勿再上调目标 ROI（历史教训）。"),
-    "9620962730": ("12/23 用户重启并改名，黑名单 羊肚菌50g/100g；今日 16.2 元 / 2 单 / 716 元（单日小样本）。",
-                   "新改造计划，观察至 12/26，不覆盖用户设置。"),
-    "9620962731": ("12/23 用户重启并改名（原松茸50g），黑名单松茸系列；今日 4.2 元 0 单。",
-                   "冷启动观察至 12/26，不动。"),
-    "11744875592": ("12/23 用户新建（年货礼盒），今日 14:20 用户手动改 ROI 7.4→3.2；今日 0.1 元 0 单。",
+    "9620962729": ("7天 1,406.5 / ROI 3.68 vs 保本 3.59，util 109% 打满；用户 12/25 14:38 将目标 ROI 3.6→3.3 并开启稳赚（目标 3.3 已低于保本 3.59，提示风险但不覆盖）。",
+                   "不覆盖用户手改；观察稳赚期表现，若结算 ROI 跌破 3.59 建议与用户沟通回升至 ≥3.6。"),
+    "9620962728": ("7天 867.4 / ROI 4.49 < 保本 5.08（单均净利 -0.85），util 86.3%；用户 12/24 14:21 改 ROI 3.7+稳赚。",
+                   "尊重用户手改，观察至 12/27。"),
+    "7793241954": ("7天 937.7 / ROI 3.29 < 保本 3.65，util 42.2%；12/24 花 84.3 / ROI 1.89。",
+                   "观察 2 天；仍 <3.65 建议降预算/收缩（需确认）。"),
+    "10321475402": ("7天 400.4 / ROI 1.37；今日 15:28 已删 5 个亏钱词（香菇/香菇干货/野生/蘑菇/干香菇京东自营干货）并把预算 70→50，剩 8 个长尾词；今日截至 16:00 花 10.03 / 0 单。",
+                    "刚调整，观察 2–3 天；仍 0 单建议暂停/重构（需确认）。"),
+    "10321635855": ("7天 296.3 / ROI 3.35 > 保本 3.27（前一期 2.72 改善）；12/24 花 44.5 / ROI 5.11；智能匹配 31.5 元 73 点击 0 单拖累。",
+                    "暂不调；观察，优先压智能匹配出价/否词（需确认）。"),
+    "11733730420": ("今日 15:28 已暂停；12/22–12/24 累计 263 元、0 单；7天 263 元 0 单。",
+                    "已暂停不动；重试前先查价格/主图/评价/库存，再用 30 元/天小计划只留「红菇京东自营」。"),
+    "10322173858": ("7天 90.6 / ROI 2.42 < 保本；智能匹配 64.8 元 ROI 1.54；核心词「鸡油菌」20.3 元 ROI 5.91 好词。",
+                    "量小低效，观察；可考虑暂停或只保留核心词（需确认），勿再上调目标 ROI。"),
+    "9620962730": ("7天 56.9 / ROI 20.63 >> 保本 1.68（礼盒高毛利），util 57.4%；今日截至 16:00 已花 74.2 / 1 单 258 / ROI 3.48（可能撞预算）。",
+                   "表现好；若 12/26 仍撞预算可加预算 80→100（需确认）。"),
+    "9620962731": ("7天 20.3 / 0 单，util 20.2%；今日 37.8 / 0 单；12/23 重启后仍在冷启动。",
+                   "冷启动观察至 12/26（3 天期满），仍 0 单再处理。"),
+    "11744875592": ("7天 3.9 / 0 单，util 3.2%；今日 0.3；12/23 新建，12/24 用户改 ROI 7.4→3.2。",
                     "冷启动观察至 12/27，不动。"),
-    "9470932701": ("7天花费 1,514（最大），ROI 3.02 < 保本 3.27；预算打满 108.5%。今日 16:20 已把目标 ROI 3.7→3.9（+0.2）控速提效。",
-                   "观察 2–3 天；词「菌菇干货」「南北干货」低效，建议否词/降价；关键词计划无 SKU 黑名单入口。"),
-    "9470837449": ("7天 ROI 3.68 > 保本 3.27，利用率 84%；SKU 352807 ROI 3.94 vs 保本 2.53，表现好。",
-                   "保持；建议否「生花生」「鲜花生」「七彩花生京东自营」，对「黑花生/黑皮花生」补精准词。"),
-    "9469655411": ("7天 ROI 7.60（远超保本 4.80），但利用率仅 21%；目标 8.0 > 实际 7.60 系统不给量。今日 16:20 已降 8.0→7.8（-0.2）。",
-                   "观察 2–3 天是否放量；仍花不出去再降 0.2 或补词。"),
-    "11077615195": ("7天 ROI 4.19 > 保本 3.27，利用率 15.7%；目标 4.4 > 实际 4.19。今日 16:20 已降 4.4→4.2（-0.2）。",
-                    "观察 2–3 天放量效果。"),
-    "9510352556": ("用户 12/23 12:28 手动暂停（稳赚失效）；7天 ROI 1.97 < 保本 4.32。",
+    "9470932701": ("7天 1,510.5 / ROI 3.42 > 保本 3.27（昨日 3.7→3.9 后改善），util 108.3% 打满；12/24 花 216.5 / 28单 / ROI 5.84；今日 70.5 / 3单 / 1.27（T+0）。",
+                   "维持 3.9 观察；建议否/降价「菌菇干货」233.8 元 ROI 1.81、「南北干货」85.1 元 ROI 0.52、「蘑菇」20.1 元 0 单（需确认）。"),
+    "9470837449": ("7天 821.9 / ROI 3.64 > 保本 3.27；12/24 仅花 38.0（util 17.2%），目标 4.2 > 7天实际 3.64 系统不给量；今日 16:08 已降 4.2→4.0（-0.2）。",
+                   "观察 2–3 天量能；建议否「生花生」「鲜花生」「七彩花生京东自营」，补精准长尾（需确认）。"),
+    "9469655411": ("用户 12/24 17:39 将目标 ROI 由 7.8 改为 5.2（覆盖昨日自动 7.8），不覆盖；7天 491.0 / ROI 7.62 >> 保本 4.42，util 26.6%；今日截至 16:00 花 20.0 / 4单 / 6.49 / 9.1%。",
+                   "以用户 5.2 为准，观察 12/25–12/27 放量效果。"),
+    "11077615195": ("7天 220.9 / ROI 4.23 > 保本 3.27，util 23.7%；12/24 花 35.5 / 6单 / ROI 3.77；目标 4.2（昨日 4.4→4.2）。",
+                    "继续观察 2–3 天；仍 <50% 再评估（需过观察期）。"),
+    "9510352556": ("用户 12/23 12:28 暂停；7天 ROI 1.99 < 保本 4.32。",
                    "已暂停，不动。"),
-    "9470701670": ("7天 ROI 2.41 < 保本，利用率 9%；「玉米京东自营」31.6 元 ROI 1.77、「花糯玉米」18.8 元 0 单。",
-                   "P0：低效小计划，建议清理废词/降预算或暂停（需确认）。"),
-    "9470879140": ("7天 ROI 4.89 > 保本 3.27，利用率 22.6%；今日已花 48.4 元 5 单 ROI 3.95。今日 16:20 已降 4.2→4.0（-0.2）放量。",
-                   "观察 2–3 天量能与 ROI。"),
-    "11077620276": ("7天 ROI 3.22 < 保本 5.00，利用率仅 1%；目标 4.5 介于实际与保本之间，连续多日几乎不花钱。",
-                    "不建议降 ROI 放亏；建议暂停或重新评估该品转化（需确认）。"),
-    "9470911454": ("7天 72.4 元仅 1 单 ROI 0.41；「智能匹配关键词」14.2 元 0 单、多词 0 单。",
-                   "P0：建议暂停或重构选词（需确认）。"),
-    "9470758276": ("7天 ROI 2.17 < 保本，利用率 0.5%；消耗极小。",
-                   "小额低效：建议暂停或清词（需确认）。"),
-    "9559632547": ("7天 ROI 5.07 > 保本 3.27，利用率仅 4%；今日 17.6 元 2 单。今日 16:20 已降 4.2→4.0（-0.2）放量。",
-                   "观察 2–3 天量能与 ROI。"),
+    "9470701670": ("7天 90.2 / ROI 2.20 < 保本 3.27，util 10.9%；今日 6.7 / 1单 / 4.19（小样本）。",
+                   "低效：建议清词/降预算或暂停（需确认）。"),
+    "9470879140": ("7天 180.1 / ROI 4.86 > 保本 3.27，util 67.3%（昨日 4.2→4.0 后放量：12/24 花 67.3 / 9单 / ROI 4.72）。",
+                   "昨日微调有效，维持 4.0 观察。"),
+    "11077620276": ("7天 57.7 / ROI 1.99 < 保本 4.78，util 2.8%；今日 1.7 / 0 单。",
+                    "建议暂停或重做转化（需确认）；不建议降 ROI 放亏。"),
+    "9470911454": ("7天 72.0 / ROI 0.41 < 保本，util 0.5%；几乎不出量。",
+                   "建议暂停或重构（需确认）。"),
+    "9470758276": ("7天 63.9 / ROI 2.33 < 保本，util 2.9%；今日 4.7 / 1单 / 6.32（小样本）。",
+                   "低效小额：建议暂停/清词（需确认）。"),
+    "9559632547": ("7天 63.0 / ROI 4.35 > 保本 3.27，util 13.8%（昨日 4.2→4.0 后 12/24 花 20.7 / 2单 / ROI 2.65）。",
+                   "继续观察 2–3 天量能与 ROI。"),
     "11334922801": ("用户 12/20 暂停。", "已暂停，不动。"),
-    "11765817021": ("用户 12/24 10:33 新建（全站智能），预算 150、目标 3.8、开启稳赚，已拉黑黑花生 3 个 SKU；今日 2.07 元 1 单。",
+    "11765817021": ("12/24 新建，7天 29.3 / ROI 3.11（略低于保本 3.27），util 19.5%；今日 11.4 / 1单 / 1.99（T+0）。",
                     "冷启动观察至 12/27，不动。"),
-    "11765790769": ("用户 12/24 10:32 新建（全站智能），预算 150、目标 4.5；今日 1.49 元 0 单。",
+    "11765790769": ("12/24 新建，7天 5.9 / ROI 3.69 / 1 单，util 3.9%；今日 3.0 / 1单 / 7.24。",
                     "冷启动观察至 12/27，不动。"),
-    "9247597464": ("7天 0 花费；预算 100、目标 4.3、5 个词。", "长期无花费，建议检查/暂停（需确认）。"),
+    "9247597464": ("用户 12/24 17:39 暂停；7天 0 花费。", "已暂停，不动。"),
 }
 
-ACCT_CONCLUSION = {
-    "acct2": [
-        "7 天（12/17–12/23）花费 ¥4,170.7、广告成交 ¥13,570.1、ROI 3.25，低于加权保本 3.58，整体净失血；日均花费 ¥595.8。",
-        "结构性问题在关键词计划：4 个关键词计划 7 天合计花费 ¥995、成交 ¥1,573、ROI 1.58，全部低于保本；其中香菇500g（ROI 1.27）、红菇100g（0 单，12/22–12/24 已花约 ¥242）最需处理。",
-        "全站智能·鹿茸菇200g 是主力利润盘（7 天 ¥1,363 / ROI 3.72 > 保本 3.02，预算利用率 110% 打满），但今日 16:00 实时 ROI 3.11（T+0 未结算），暂不加预算。",
-        "用户 12/23–12/24 连续动作：重启羊肚菌礼盒/九拼礼盒（加 SKU 黑名单）、新建年货礼盒、今日 14:20–14:21 改年货礼盒 ROI 7.4→3.2、香菇组合 ROI 3.8→3.7 并开稳赚——均属用户手改，不覆盖，进入观察期。",
-        "今日实时（16:00）：花费 ¥399.5 / 成交 ¥1,420.3 / ROI 3.55 / 16 单；12/23 结算更新为花费 ¥690.5 / 成交 ¥1,533.5 / ROI 2.22 / 32 单。",
+DAY_CONCLUSION = {
+    ("2026-12-25", "acct2"): [
+        "用户手改（今日 oplog）：14:38 将全站智能·鹿茸菇200g 目标 ROI 3.6→3.3 并开启稳赚计划（3.3 已低于当前保本 3.59，仅提示不覆盖）；15:28 完成香菇500g 删 5 个亏钱词 + 预算 70→50、红菇100g 暂停（详见 §4.13 与 oplog）。",
+        "昨日（12/24）全天现查：花费 ¥724.7 / 成交 ¥2,971.0 / ROI 4.10 / 38 单；全店推广 12/24 花 84.3 / ROI 1.89 偏弱。",
     ],
-    "acct1": [
-        "7 天（12/17–12/23）花费 ¥3,775.1、广告成交 ¥14,576.2、ROI 3.86，高于加权保本 3.57，整体微利；日均花费 ¥539.3。",
-        "主力：关键词·鹿茸菇 7 天 ¥1,514 / ROI 3.02（低于保本 3.27，预算打满 108.5%）——今日 16:20 已把目标 ROI 3.7→3.9 控速；关键词·花生/总 ¥813 / ROI 3.68 过保本；全站智能·独头蒜 ¥549 / ROI 7.60 但利用率仅 21%。",
-        "已执行 5 项 ROI ±0.2 微调（均在 16:20 写入并复读成功）：独头蒜 8.0→7.8、包浆豆腐 4.4→4.2、玉米段 4.2→4.0、牛奶芋头 4.2→4.0、鹿茸菇 3.7→3.9；观察 2–3 天对比前后量效。",
-        "低效小计划：花糯玉米（ROI 2.41）、羊肚菌（0.41）、拇指玉米（2.17）均低于保本；黑牛肝全站智能 ROI 3.22 < 保本 5.00、利用率 1%，均建议下次确认后收缩/暂停。",
-        "用户 12/24 上午新建全站智能「马蹄」（10:32）与「新鲜七彩花生」（10:33，已拉黑 3 个黑花生 SKU、开启稳赚）；冰糖橙 12/23 已由用户暂停——新计划冷静期不动。",
-        "今日实时（16:00）：花费 ¥317.0 / 成交 ¥1,199.8 / ROI 3.79 / 31 单；12/23 结算更新为花费 ¥529.2 / 成交 ¥1,791.1 / ROI 3.38 / 43 单。",
+    ("2026-12-25", "acct1"): [
+        "用户手改：12/24 17:39 将独头蒜目标 ROI 由 7.8 改为 5.2（覆盖昨日自动 7.8）并暂停雪莲果；今日无新增手改，以用户设置为准。",
+        "今日 16:08 对 快车关键词·花生/总 执行唯一自动微调：目标 ROI 4.2→4.0（-0.2，util 17.2%、目标 4.2 > 7天实际 3.64），写后复读通过；同时 4 条默认创意标题落库为商品标题（接口副作用）。",
+        "昨日 5 项 ROI 微调复核：鹿茸菇 ROI 由 3.02→3.42 且 12/24 单日 5.84；玉米段放量明显（util 22.6%→67.3%、ROI 4.86）；牛奶芋头/包浆豆腐量小幅上升；独头蒜已被用户改为 5.2。",
+        "昨日（12/24）全天现查：花费 ¥481.1 / 成交 ¥2,357.7 / ROI 4.90 / 62 单。",
     ],
+}
+
+DAY_NO_ACTION = {
+    ("2026-12-25", "acct2"): "今日无 Agent 自动写入：用户 14:38 改鹿茸菇 ROI 3.6→3.3+稳赚；15:28 香菇500g 清词+预算 70→50、红菇暂停；均进入观察期，不覆盖。",
+    ("2026-12-24", "acct2"): "无。用户 12/23–12/24 刚做过计划改造与 ROI 调整，今日进入观察期；红菇新计划仍在 3 天观察期（12/25 到期）。",
 }
 
 PENDING = {
     "acct2": [
-        ("快车关键词·香菇500g", "P0", "7天 ROI 1.27 < 保本 3.27；词「香菇」235 元 ROI 0.83、「香菇干货」93.9 元 ROI 0.84", "预算 70→50，核心词出价降 15–50%；否词「香菇干货特级京东自营野生」「蘑菇」"),
-        ("快车关键词·虫草花500g", "P0", "7天 ROI 2.72 < 保本；智能匹配 29.2 元 68 点击 0 单", "预算 70→50，词价降 10–15%，压智能匹配出价"),
-        ("快车关键词投产比·红菇100g", "P1", "12/22–12/24 累计花费约 242 元、0 单；12/24 16:00 已花 62.4 元、CPC 4.80", "12/25 观察期满仍 0 单则暂停或清词/上调目标 ROI"),
-        ("全站智能·鹿茸菇200g", "P2", "预算打满 110%，7天 ROI 3.72 > 保本 3.02", "若 12/25 仍 ≥3.7，可加预算 200→240（需确认）"),
-        ("全站智能·香菇组合(6品)", "观察", "7天 ROI 4.45 < 保本 4.84；用户 12/24 14:21 已改 ROI 3.7 + 开稳赚", "观察至 12/27，不覆盖用户手改"),
+        ("全站智能·鹿茸菇200g", "风险", "用户 12/25 14:38 改 ROI 3.6→3.3 并开稳赚；3.3 低于当前保本 3.59；7天 ROI 3.68，util 109%", "不覆盖；若结算 ROI 跌破 3.59，建议与用户沟通回升至 ≥3.6，关注稳赚保障"),
+        ("快车关键词·香菇500g", "观察", "15:28 已删 5 个亏钱词、预算 70→50，剩 8 个长尾词；7天 400.4 / ROI 1.37", "刚调整，观察 2–3 天；仍 0 单建议暂停/重构（需确认）"),
+        ("快车关键词投产比·红菇100g", "观察", "15:28 已暂停；12/22–12/24 累计 263 元 0 单", "保持暂停；重试前先检查价格/主图/评价/库存"),
+        ("全店推广计划", "P1", "7天 937.7 / ROI 3.29 < 保本 3.65，util 42.2%；12/24 花 84.3 / ROI 1.89", "观察 2 天；仍 <3.65 建议降预算/收缩（需确认）"),
+        ("全站智能·香菇组合(6品)", "观察", "7天 867.4 / ROI 4.49 < 保本 5.08，util 86.3%；用户 12/24 14:21 改 ROI 3.7+稳赚", "观察至 12/27，不覆盖用户手改"),
+        ("快车关键词投产比·鸡油菌", "P2", "7天 90.6 / ROI 2.42 < 保本；智能匹配 64.8 元 ROI 1.54，核心词鸡油菌 ROI 5.91", "量小低效，可暂停或只留核心词（需确认），勿上调目标 ROI"),
+        ("全站智能·羊肚菌礼盒", "P2", "7天 56.9 / ROI 20.63 >> 保本 1.68，util 57.4%；今日 16:00 已花 74.2 / 1单", "表现好，可考虑加预算 80→100（需确认）"),
+        ("全站智能·九拼礼盒", "观察", "7天 20.3 / 0 单；今日 37.8 / 0 单；12/23 重启", "冷启动观察至 12/26 冷静期满"),
     ],
     "acct1": [
-        ("快车关键词·鹿茸菇", "P1", "7天 ¥1,514 / ROI 3.02 < 保本 3.27；「菌菇干货」177.6 元 ROI 1.97、「南北干货」107.2 元 ROI 0.41", "已调目标 ROI 3.7→3.9；建议否/降价「菌菇干货」「南北干货」「蘑菇」等，观察 2–3 天"),
-        ("快车关键词·花生/总", "P2", "7天 ROI 3.68 > 保本，SKU 352807 ROI 3.94 vs 保本 2.53", "保持；否词「生花生」「鲜花生」「七彩花生京东自营」，补精准长尾"),
-        ("快车关键词·花糯玉米/羊肚菌/拇指玉米", "P0", "7天 ROI 分别 2.41 / 0.41 / 2.17，均低于保本；花费均 ≤140 元", "建议暂停或清词重构（需确认）"),
-        ("全站智能·黑牛肝", "P1", "7天 ¥85 / ROI 3.22 < 保本 5.00，利用率 1%", "不建议降 ROI 放亏；建议暂停或重做转化（需确认）"),
-        ("全站智能·独头蒜/包浆豆腐", "观察", "今日 16:20 已各降 0.2 目标 ROI（8.0→7.8、4.4→4.2）", "观察 2–3 天量能与 ROI；仍花不出去可再 -0.2 或补词"),
-        ("全站智能·马蹄/新鲜七彩花生", "观察", "今日 10:32/10:33 新建，预算各 150", "冷启动观察至 12/27，不动"),
+        ("快车关键词·花生/总", "观察", "今日 16:08 已降目标 ROI 4.2→4.0；7天 821.9 / ROI 3.64 > 保本 3.27；12/24 仅花 38.0 util 17.2%", "观察 2–3 天量能；建议否「生花生」「鲜花生」「七彩花生京东自营」，补精准长尾（需确认）"),
+        ("全站智能·独头蒜", "观察", "用户 12/24 17:39 改目标 ROI 7.8→5.2；7天 491.0 / ROI 7.62 >> 保本 4.42，util 26.6%", "以用户 5.2 为准，观察 12/25–12/27 放量效果"),
+        ("快车关键词·鹿茸菇", "P1", "7天 1,510.5 / ROI 3.42 > 保本 3.27，util 108.3%；「菌菇干货」233.8 元 ROI 1.81、「南北干货」85.1 元 ROI 0.52", "维持 3.9 观察；建议否/降价低效词（需确认）"),
+        ("快车关键词·包浆豆腐/玉米段/牛奶芋头", "观察", "昨日各降 0.2；玉米段 util 22.6→67.3% 放量有效、ROI 4.86；包浆豆腐 15.7→23.7%；牛奶芋头 4→13.8%", "继续观察 2–3 天，暂不二次调整"),
+        ("快车关键词·花糯玉米/羊肚菌/拇指玉米", "P0", "7天 ROI 2.20 / 0.41 / 2.33，均低于保本；花费 ≤90 元", "建议暂停或清词重构（需确认）"),
+        ("全站智能·黑牛肝", "P1", "7天 57.7 / ROI 1.99 < 保本 4.78，util 2.8%", "建议暂停或重做转化（需确认）；不建议降 ROI 放亏"),
+        ("全站智能·新鲜七彩花生/马蹄", "观察", "12/24 新建，预算各 150；7天 ROI 3.11 / 3.69，util 19.5% / 3.9%", "冷启动观察至 12/27，不动"),
+        ("快车关键词·雪莲果", "已暂停", "用户 12/24 17:39 暂停", "不动"),
     ],
+}
+
+PREV_REVIEW = {
+    "9470932701": "12/24 花 216.5 / 28 单 / ROI 5.84；7天 ROI 3.02→3.42 已过保本 3.27，维持 3.9 观察。",
+    "9470879140": "12/24 花 67.3 / 9 单 / ROI 4.72（前日 23 元）；7天 util 22.6%→67.3%，放量有效，维持 4.0。",
+    "9559632547": "12/24 花 20.7 / 2 单 / ROI 2.65；7天 ROI 4.35 > 保本 3.27，util 4%→13.8%，量增但 ROI 下滑，继续观察。",
+    "9469655411": "12/24 花 58.6 / 9 单 / ROI 5.02，util 21.2%→26.6%（略增）；但用户 12/24 17:39 已改为 5.2，以用户为准。",
+    "11077615195": "12/24 花 35.5 / 6 单 / ROI 3.77；7天 ROI 4.23 > 保本 3.27，util 15.7%→23.7%，量略增，继续观察。",
+    "9470837449": "今日新调，12/24 花 38.0 / 3 单 / ROI 3.97（util 17.2%），观察 12/25–12/27 是否放量。",
 }
 
 
@@ -283,6 +297,153 @@ def render_keywords(cid, kw_map, be=None):
             f'<tbody>{"".join(rows)}</tbody></table>')
 
 
+def make_conclusions(date_str, acc, start, end, total_cost, total_amt, total_ord, total_roi,
+                     be_w, active, budget_sum, rows_plans, today_ext, yest_ext, acc_jobs):
+    out = []
+    rel = "低于" if total_roi < be_w else "高于"
+    out.append(f"7 天（{start[5:]}–{end[5:]}）花费 ¥{total_cost:,.1f}、广告成交 ¥{total_amt:,.1f}、ROI {total_roi:.2f}，{rel}加权保本 {be_w:.2f}；日均花费 ¥{total_cost/7:.1f}；在投 {len(active)} 个，预算合计 ¥{budget_sum:.0f}。")
+    kp = [x for x in rows_plans if x["review"] and "关键词" in x["type"] and x["cost"] > 0]
+    if kp:
+        kc = sum(x["cost"] for x in kp)
+        ka = sum(x["amt"] for x in kp)
+        kr = (ka / kc) if kc else 0
+        bad = [f"{x['name']}（ROI {x['roi']:.2f} vs 保本 {x['be']:.2f}）"
+               for x in sorted(kp, key=lambda x: x["roi"]) if x["roi"] < x["be"]]
+        out.append(f"关键词计划 7 天合计花费 ¥{kc:,.1f} / 成交 ¥{ka:,.1f} / ROI {kr:.2f}；低于保本：{'、'.join(bad[:4]) if bad else '无'}。")
+    top = sorted([x for x in rows_plans if x["review"] and x["cost"] >= 50], key=lambda x: -x["cost"])[:2]
+    for x in top:
+        out.append(f"主力「{x['name']}」7 天 ¥{x['cost']:,.1f} / ROI {x['roi']:.2f}（保本 {x['be']:.2f}，利用率 {x['util']:.1f}%，{x['status']}）。")
+    if acc_jobs:
+        desc = "；".join(f"{j.get('label')} {j.get('old')}→{j.get('new')}" for j in acc_jobs)
+        out.append(f"今日自动调整（ROI ±0.2）：{desc}（写后复读通过，见下表）。")
+    prev_label = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%m/%d")
+    out.append(f"今日 16:00 实时：花费 ¥{fmt_money(today_ext.get('cost'))} / 成交 ¥{fmt_money(today_ext.get('totalOrderSum'))} / ROI {today_ext.get('totalOrderROI','—')} / {today_ext.get('totalOrderCnt','—')} 单；{prev_label} 现查：¥{fmt_money(yest_ext.get('cost'))} / ¥{fmt_money(yest_ext.get('totalOrderSum'))} / ROI {yest_ext.get('totalOrderROI','—')} / {yest_ext.get('totalOrderCnt','—')} 单（T+0/前日结算口径，仅作方向）。")
+    out.extend(DAY_CONCLUSION.get((date_str, acc), []))
+    return out
+
+
+def build_sku_diff(data_dir, date_str, acc, acc_raw):
+    hist_dir = data_dir / "sku_history"
+    files = sorted(hist_dir.glob("????-??-??.json")) if hist_dir.exists() else []
+    prev_files = [p for p in files if p.stem < date_str]
+    prev = load_json(prev_files[-1], {}) if prev_files else {}
+    curr_file = hist_dir / f"{date_str}.json"
+    curr_hist = load_json(curr_file, {}) if curr_file.exists() else {}
+    prev_date = prev.get("date") or (prev_files[-1].stem if prev_files else "—")
+    prev_acc = (prev.get("accounts") or {}).get(acc, {})
+    prev_plan_map = (prev_acc.get("spu_plan_skus") or {}).get("map") or {}
+    prev_spu_map = (prev_acc.get("spu_skus") or {}).get("map") or {}
+    curr_acc = (curr_hist.get("accounts") or {}).get(acc, {})
+    curr_spu_map = (curr_acc.get("spu_skus") or {}).get("map") or {}
+
+    plans = [p for p in (acc_raw.get("plans") or []) if p.get("campaignType") == 153]
+    rows, changes = [], []
+    for p in plans:
+        cid = str(p.get("campaignId"))
+        name = SHORT.get(cid, str(p.get("campaignName") or cid)[:24])
+        bl = (p.get("skublack") or {}).get("data") or {}
+        eff = bl.get("effectiveSkuList") or []
+        black = bl.get("blackSkuList") or []
+        eset = {s.get("skuId") for s in eff}
+        bset = {s.get("skuId") for s in black}
+        active = eset - bset
+        st = str(p.get("status"))
+        status = {"1": "暂停", "2": "在投", "3": "预算用完"}.get(st, st)
+        prev_entry = prev_plan_map.get(cid) or {}
+        prev_set = set(prev_entry.get("skus") or [])
+        if st == "1":
+            diff, cls = "已暂停（不比对）", "muted"
+        elif prev_entry and active == prev_set:
+            diff, cls = "无变动", "good"
+        elif not prev_entry:
+            diff, cls = "新增计划", "warn"
+            changes.append(f"{name}：新计划，生效 SKU {len(active)} 个")
+        else:
+            added = sorted(active - prev_set)
+            removed = sorted(prev_set - active)
+            names = {s.get("skuId"): s.get("skuName") for s in eff}
+            spu = prev_entry.get("spu")
+            pnames = ((prev_spu_map.get(str(spu)) or {}).get("names") or {})
+            pieces = []
+            if added:
+                pieces.append("新增 " + "；".join(f"{names.get(i, i)}（{i}）" for i in added))
+            if removed:
+                pieces.append("消失/下架 " + "；".join(f"{pnames.get(i, i)}（{i}）" for i in removed))
+            diff = "；".join(pieces) if pieces else "无变动"
+            cls = "bad" if pieces else "good"
+            if pieces:
+                changes.append(f"{name}：{diff}")
+        rows.append((name, cid, status, len(active), len(bset), diff, cls))
+
+    spu_notes = []
+    if prev_spu_map and curr_spu_map:
+        for spu in sorted(set(prev_spu_map) - set(curr_spu_map)):
+            spu_notes.append(f"SPU {spu} 从快照消失（可能下架/删除）")
+        for spu in sorted(set(curr_spu_map) - set(prev_spu_map)):
+            v = curr_spu_map.get(spu) or {}
+            nm = next(iter((v.get("names") or {}).values()), "")
+            spu_notes.append(f"新增 SPU {spu}（{str(nm)[:24]}…，成员 {len(v.get('skus') or [])} 个）")
+        for spu in sorted(set(prev_spu_map) & set(curr_spu_map)):
+            a = set((prev_spu_map.get(spu) or {}).get("skus") or [])
+            b = set((curr_spu_map.get(spu) or {}).get("skus") or [])
+            if a != b:
+                names = (curr_spu_map.get(spu) or {}).get("names") or {}
+                if b - a:
+                    spu_notes.append(f"SPU {spu} 新上架：{'、'.join(str(names.get(i, i)) for i in sorted(b - a))}")
+                if a - b:
+                    spu_notes.append(f"SPU {spu} 消失/下架：{'、'.join(str(i) for i in sorted(a - b))}")
+
+    swa_rows = 0
+    for day in [date_str, (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")]:
+        fp = data_dir / "daily" / acc / day / "swa_campaign.json.gz"
+        if fp.exists():
+            swa_rows = len(load_gz(fp).get("rows") or [])
+            break
+
+    summary = f"对比上一份快照 <b>{esc(prev_date)}</b>："
+    if changes:
+        summary += '<span class="bad">全站智能发现生效 SKU 变动</span> —— ' + esc("；".join(changes))
+    else:
+        summary += '<span class="good">全站智能在投计划生效 SKU 无变动</span>（无新增/消失/下架）'
+    if spu_notes:
+        summary += "；SPU 层面：" + esc("；".join(spu_notes[:8]))
+    else:
+        summary += "；SPU 成员 SKU 无变动"
+    summary += "；全站营销：" + (f"近两天有 {swa_rows} 条计划记录，需按 swa_skus 核对" if swa_rows else "该账号无全站营销计划（swa_campaign rows=0），无 SKU 变动") + "。"
+    body = "".join(
+        f'<tr><td>{esc(n)}<div class="psub">{esc(c)}</div></td><td>{esc(st)}</td>'
+        f'<td class="num">{act}</td><td class="num">{blc}</td><td class="{cls}">{esc(diff)}</td></tr>'
+        for n, c, st, act, blc, diff, cls in rows)
+    table = f'<table class="sub"><thead><tr><th>全站智能计划</th><th>状态</th><th class="num">生效SKU</th><th class="num">黑名单SKU</th><th>与 {esc(prev_date)} 对比</th></tr></thead><tbody>{body}</tbody></table>'
+    return f'<div class="opdet" style="margin-bottom:8px">{summary}</div><div class="tablewrap">{table}</div><div class="muted" style="margin-top:6px">口径：生效 SKU = effectiveSkuList − blackSkuList；暂停计划平台返回空/不比对。全站营销 SWA 在两账号均无计划。</div>'
+
+
+def build_prev_review(date_str, acc, prev_actions, plan_review, live_today, acc_raw):
+    jobs = [j for j in (prev_actions.get("jobs") or [])
+            if str(j.get("campaignId")) in plan_review or str(j.get("campaignId")) in live_today]
+    if not jobs:
+        return ""
+    yest_rows = {str(r.get("campaignId")): r for r in ((acc_raw.get("yest") or {}).get("rows") or [])}
+    prev_label = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%m/%d")
+    rows = []
+    for j in jobs:
+        cid = str(j.get("campaignId"))
+        lr = yest_rows.get(cid) or {}
+        p = plan_review.get(cid) or {}
+        cost = float(lr.get("cost") or 0)
+        amt = float(lr.get("totalOrderSum") or 0)
+        ords = int(float(lr.get("totalOrderCnt") or 0))
+        roi = (amt / cost) if cost else 0
+        note = PREV_REVIEW.get(cid, "")
+        rows.append(
+            f'<tr><td>{esc(SHORT.get(cid, j.get("label")))}<div class="psub">{esc(cid)}</div></td>'
+            f'<td>{esc(j.get("old"))} → <b>{esc(j.get("new"))}</b></td>'
+            f'<td class="num">¥{cost:.1f} / {ords}单 / ROI {roi:.2f}</td>'
+            f'<td class="num">{float(p.get("roi") or 0):.2f} / {float(p.get("breakeven") or 0):.2f} / {float(p.get("budgetUtil") or 0):.1f}%</td>'
+            f'<td>{esc(note)}</td></tr>')
+    return f'<h3>昨日（{prev_label}）自动调整复核 <span class="muted">（{prev_label} 全天现查结算 + 今日 7 天窗口）</span></h3>\n<div class="tablewrap"><table class="pending"><thead><tr><th>计划/单元</th><th>昨日调整</th><th class="num">{prev_label} 花费/单/ROI</th><th class="num">7天 ROI / 保本 / util</th><th>复核结论</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+
+
 def build_report(date_str: str, data_dir: Path, log_dir: Path):
     review = load_json(data_dir / "daily_review.json", {}) or {}
     rng = review.get("range") or {}
@@ -300,6 +461,8 @@ def build_report(date_str: str, data_dir: Path, log_dir: Path):
     raw = load_json(data_dir / "tmp" / f"daily_{mmdd}_raw.json", {}) or {}
     extra = load_json(data_dir / "tmp" / f"daily_{mmdd}_extra.json", {}) or {}
     actions = load_json(data_dir / "tmp" / f"daily_{mmdd}_actions.json", {}) or {}
+    prev_mmdd = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%m%d")
+    prev_actions = load_json(data_dir / "tmp" / f"daily_{prev_mmdd}_actions.json", {}) or {}
 
     plans_by_acc = {}
     for p in (review.get("plans") or []):
@@ -394,7 +557,9 @@ def build_report(date_str: str, data_dir: Path, log_dir: Path):
             act = x["action"]
             if act:
                 target = f'{act.get("new")} <span class="muted">(原 {act.get("old")})</span>'
-                note = (f'16:20 已微调 ROI：{act.get("old")}→{act.get("new")}（{act.get("reason")}）；复读 {act.get("after", {}).get("tcpaBid")} 校验通过。', note[1])
+                tstr = str(actions.get("time") or "")
+                hhmm = tstr[-8:-3] if len(tstr) >= 8 else ""
+                note = (f'{hhmm} 已微调 ROI：{act.get("old")}→{act.get("new")}（{act.get("reason")}）；复读 {act.get("after", {}).get("tcpaBid")} 校验通过。', note[1])
             lr = x["live_row"] or {}
             today_cost = float(lr.get("cost") or 0)
             today_amt = float(lr.get("totalOrderSum") or 0)
@@ -454,18 +619,24 @@ def build_report(date_str: str, data_dir: Path, log_dir: Path):
             det = re.sub(r"\s+", " ", det.replace("<<<LOG_SEPARATION>>>", "；")).strip("； ")
             obj = html.unescape(str(o.get("actionObject") or ""))
             cont = html.unescape(str(o.get("operationContent") or ""))
-            user_ops.append(f'<li><span class="time">{esc(str(o.get("optTime") or "")[11:19])}</span> '
+            _ot = str(o.get("optTime") or "")
+            _ts = _ot[5:16] if _ot[:10] != date_str else _ot[11:19]
+            user_ops.append(f'<li><span class="time">{esc(_ts)}</span> '
                             f'<b>{esc(obj[:32])}</b> · {esc(cont)}'
                             f'<div class="opdet">{esc(det[:220])}</div></li>')
         user_ops_html = f'<ul class="oplist">{"".join(user_ops)}</ul>' if user_ops else '<div class="muted">今日暂未抓到用户手改记录</div>'
 
-        # 今日动作（按账号，直接以动作快照中的 cid 与当前账号对齐）
-        acc_actions = []
-        # 结论
-        concl = "".join(f"<li>{esc(c)}</li>" for c in ACCT_CONCLUSION.get(acc, []))
+        # 今日动作（按账号，以动作快照中的 cid 对齐）
+        acc_jobs = [j for j in (actions.get("jobs") or [])
+                    if str(j.get("campaignId")) in plan_review or str(j.get("campaignId")) in live_today]
+        concl = "".join(f"<li>{esc(c)}</li>" for c in make_conclusions(
+            date_str, acc, start, end, total_cost, total_amt, total_ord, total_roi, be_w,
+            active, budget_sum, rows_plans, today_ext, yest_ext, acc_jobs))
         pending_rows = "".join(
             f'<tr><td>{esc(a)}</td><td><span class="prio p-{esc(b)}">{esc(b)}</span></td><td>{esc(c)}</td><td>{esc(d)}</td></tr>'
             for a, b, c, d in PENDING.get(acc, []))
+        sku_diff_html = build_sku_diff(data_dir, date_str, acc, acc_raw)
+        prev_review_html = build_prev_review(date_str, acc, prev_actions, plan_review, live_today, acc_raw)
 
         acc_section = f"""
         <section class="card" id="{acc}">
@@ -498,8 +669,11 @@ def build_report(date_str: str, data_dir: Path, log_dir: Path):
           </table>
           </div>
 
-          <h3>今日用户手动改动（oplog）</h3>
+          <h3>近期用户手动改动（oplog：昨晚至今日）</h3>
           {user_ops_html}
+
+          <h3>SKU 变动检查（全站智能 / 全站营销，§4.20）</h3>
+          {sku_diff_html}
 
           <h3>待确认建议（未自动执行）</h3>
           <div class="tablewrap"><table class="pending">
@@ -518,28 +692,28 @@ def build_report(date_str: str, data_dir: Path, log_dir: Path):
           </table></div>
         </section>"""
 
-        # action table for this account (acct1 only today, generic from actions)
+        # 今日 Agent 自动调整表
         act_html = ""
-        if acc == "acct1" and (actions.get("jobs")):
+        if acc_jobs:
             act_rows = []
-            for j in (actions.get("jobs") or []):
+            for j in acc_jobs:
                 act_rows.append(
                     f'<tr><td>{esc(j.get("label"))}<div class="psub">{esc(j.get("campaignId"))}</div></td>'
                     f'<td>{esc("全站智能" if j.get("kind") == "smart" else "快车关键词")}</td>'
                     f'<td class="num">{esc(j.get("old"))}</td><td class="num"><b>{esc(j.get("new"))}</b></td>'
                     f'<td>{esc(j.get("reason"))}</td>'
                     f'<td><span class="tag {"good" if j.get("verified") else "bad"}">{"复读通过 " + str((j.get("after") or {}).get("tcpaBid")) if j.get("verified") else "未通过"}</span></td></tr>')
-            act_html = f"""
-          <h3>今日 Agent 自动调整（16:20，均已写后复读）</h3>
-          <div class="tablewrap"><table class="pending">
-            <thead><tr><th>计划/单元</th><th>类型</th><th class="num">修改前</th><th class="num">修改后</th><th>理由</th><th>校验</th></tr></thead>
-            <tbody>{''.join(act_rows)}</tbody>
-          </table></div>"""
+            tstr = str(actions.get("time") or "")
+            hhmm = tstr[-8:-3] if len(tstr) >= 8 else ""
+            act_html = '<h3>今日 Agent 自动调整（' + esc(hhmm) + '，均已写后复读）</h3>' + (
+                '<div class="tablewrap"><table class="pending"><thead><tr><th>计划/单元</th><th>类型</th>'
+                '<th class="num">修改前</th><th class="num">修改后</th><th>理由</th><th>校验</th></tr></thead>'
+                '<tbody>' + "".join(act_rows) + '</tbody></table></div>')
         else:
-            if acc == "acct2":
-                act_html = '<h3>今日 Agent 自动调整</h3><div class="muted">无。用户 12/23–12/24 刚做过计划改造与 ROI 调整，今日进入观察期；红菇新计划仍在 3 天观察期（12/25 到期）。</div>'
-        acc_section = acc_section.replace('<h3>今日用户手动改动（oplog）</h3>',
-                                          act_html + '\n          <h3>今日用户手动改动（oplog）</h3>')
+            no_note = DAY_NO_ACTION.get((date_str, acc), "")
+            act_html = '<h3>今日 Agent 自动调整</h3><div class="muted">无。' + esc(no_note) + '</div>'
+        acc_section = acc_section.replace('<h3>近期用户手动改动（oplog：昨晚至今日）</h3>',
+                                          act_html + "\n          " + prev_review_html + "\n          <h3>近期用户手动改动（oplog：昨晚至今日）</h3>")
         sections.append(acc_section)
 
     # 用户手改汇总（acct2 + acct1）
@@ -647,12 +821,13 @@ footer{{color:var(--muted);font-size:12px;margin-top:22px;line-height:1.8}}
   <ul class="concl">
     <li><b>7 天指标</b>：来自 <code>/data/daily_review.json</code>（{start}–{end}），花费/成交/订单为京准通计划级 15 天归因口径；ROI = 成交 ÷ 花费；加权保本 = Σ(计划保本×计划花费)/Σ花费。</li>
     <li><b>今日实时</b>：{date_str} 16:00 左右用京准通 <code>campaign/list</code> 实时读取；T+0 归因未结算，只作方向判断，不作最终结论。</li>
-    <li><b>利用率</b>：7 天日均花费 ÷ 日预算（&gt;95%=预算打满/加预算才有量；&lt;50%=系统不给量，先查目标 ROI / 冷启动 / 词库，不要先加预算）。</li>
+    <li><b>利用率</b>：取京准通计划行 <code>costProgress</code>（最近一天预算消耗进度，用来判断是否打满/系统不给量）；7 天日均花费另列。&gt;95%=预算打满/加预算才有量；&lt;50%=系统不给量，先查目标 ROI / 冷启动 / 词库，不要先加预算。</li>
     <li><b>关键词</b>：由 <code>/data/daily/&lt;acc&gt;/&lt;day&gt;/kw.json.gz</code> 聚合 7 天；标签规则：低效=花费≥10 且 ROI&lt;3.27；高效=订单≥2 且 ROI≥4；0 单=花费≥5 且 0 单。</li>
     <li><b>SKU 保本</b>：前台件单价 ÷ 单件贡献；成本来自 ERP（<code>/data/costs_cache.json</code>，{start}–{end}），部分 SKU 为区间无成交/全量兜底（见「成本区间」列），仅作参考。</li>
-    <li><b>今日自动调整</b>：仅执行授权的 ROI ±0.2 微调（acct1 共 5 项）；写前快照、写后复读校验。其余如降预算/暂停/删词/否词等建议只列在「待确认建议」，不自动执行。</li>
-    <li><b>试量关键词计划</b>：今日未新建。acct2 全站智能中仅「香菇组合」低于保本（4.45 &lt; 4.84），但用户 12/24 14:21 刚改 ROI 并开启稳赚，处于观察期；acct1「黑牛肝」ROI 3.22 &lt; 保本 5.00 且实际 ROI 远低于保本，新建关键词计划按目标 ROI 约束无法盈利，宜先暂停/重做转化（需确认）。后续遇到“非观察期、ROI 低于保本且成本支撑目标 ROI”的全站智能计划，再按授权新建 50 元试量关键词计划（不选商品定向，跑 2 天）。</li>
-    <li><b>副作用记录</b>：关键词单元 ROI 接口 <code>/dspad/msa/adgroup/item/keyword/update</code> 回传 <code>adgroup/get</code> 全量数据时，会把计划内默认创意标题落库为商品标题（oplog）——本次 3 个关键词计划发生，属平台自动补全标题，非计划设置改变；已记录到操作手册。</li>
+    <li><b>今日自动调整</b>：仅执行授权的 ROI ±0.2 微调（acct1 今日 1 项：快车关键词·花生/总 4.2→4.0）；写前快照、写后复读校验。其余如降预算/暂停/删词/否词等建议只列在「待确认建议」，不自动执行；用户/其他会话手改见各自 oplog，不覆盖。</li>
+    <li><b>试量关键词计划</b>：今日未新建。acct2 香菇组合 ROI 4.49 &lt; 保本 5.08 但用户 12/24 刚改 ROI+稳赚（观察期）；acct1 黑牛肝 7 天 ROI 1.99 &lt; 保本 4.78 且实际远低于保本，新建关键词计划无法设置盈利目标；继续列建议。后续遇到非观察期、ROI&lt;保本且成本模型支持目标 ROI 的全站智能计划，再按授权新建 50 元试量关键词计划（不选商品定向、跑 2 天）。</li>
+    <li><b>副作用记录</b>：关键词单元 ROI 接口 <code>/dspad/msa/adgroup/item/keyword/update</code> 回传 <code>adgroup/get</code> 全量数据时，会把计划内默认创意标题落库为商品标题（12/24 3 个计划 6 条；今日花生/总 4 条），不影响 ROI 设置，已记录到操作手册。</li>
+    <li><b>SKU 变动检查（§4.20）</b>：已对全站智能逐计划比对 effectiveSkuList − blackSkuList 与上一份 <code>sku_history</code> 快照；全站营销两账号均无计划（SWA 仅 main 有）。如发现商品上下架/新增消失，在「SKU 变动检查」段落单列。</li>
   </ul>
 </section>
 
