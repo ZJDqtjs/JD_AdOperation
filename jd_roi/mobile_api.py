@@ -400,6 +400,31 @@ def _ad_skus(keys: list[str], start: str, end: str, limit: int,
 
 
 # ================================================================ 价格
+def _latest_price_day(keys: list) -> str:
+    """最近一天真正有成交价数据的日期（今天实时还没抓、昨天 T+1 还没出数时回退用）。"""
+    best = ""
+    for k in keys:
+        try:
+            snap = pricewatch.latest_snapshot(k) or {}
+        except Exception:  # noqa: BLE001
+            snap = {}
+        day = str(snap.get("day") or "")
+        if day > best:
+            best = day
+    if best:
+        return best
+    for k in keys:
+        try:
+            for day in reversed(ds.days_for(k, "sz_product")[-15:]):
+                if ds.payload_rows(ds.load_day(k, day, "sz_product")) > 0:
+                    if day > best:
+                        best = day
+                    break
+        except Exception:  # noqa: BLE001
+            continue
+    return best
+
+
 def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
     """SKU 前台价（逐日价 + 涨跌 + 商品页实测价 / 联盟券后价）。
 
@@ -523,6 +548,7 @@ def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
 
     up = sum(1 for r in rows if _f(r.get("changeDodPct")) > 0.5)
     down = sum(1 for r in rows if _f(r.get("changeDodPct")) < -0.5)
+    latest_day = _latest_price_day(keys if acc == "all" else [acc])
     return {
         "ok": True,
         "account": acc,
@@ -530,6 +556,7 @@ def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
         "start": start, "end": end,
         "days": days,
         "staleCutoff": stale_cutoff,
+        "latestDataDay": latest_day,
         "realtimeDay": data.get("realtimeDay"),
         "totals": data.get("totals") or {},
         "probe": probe,

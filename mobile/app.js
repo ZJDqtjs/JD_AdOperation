@@ -37,7 +37,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261225-7';
+  const BUILD = 'b20261225-8';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -814,6 +814,17 @@
     h += kpi('今日下跌', kMoney(s.down));
     h += '</div>';
 
+    if (d.fallback) {
+      const why = d.fallback.requested === todayStr()
+        ? '今天的实时价格还没生成（每天 08:00 后自动抓取）'
+        : '这一天的商智商品明细还没出数（每天早上 08:00 后自动补抓）';
+      const shown = md(d.fallback.shown);
+      const span = d.start !== d.end
+        ? '近 ' + (d.days || []).length + ' 天（最近有价 ' + shown + '）'
+        : '最近有数据的一天 ' + shown;
+      h += '<p class="note">' + why + '，先显示' + esc(span) + '。</p>';
+    }
+
     const u = d.union || {}, p = d.probe || {};
     h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
       '<div class="r"><span class="k">商品页实测</span><span class="v">' +
@@ -1417,9 +1428,37 @@
       // 活动页有「团长活动 / 常规推广」两个子页签，各自一个接口
       const path = (view === 'activity' && S.actTab === 'regular')
         ? '/mobile/regular' : v.api;
-      const d = await api(path, params);
+      let d = await api(path, params);
+      // 价格页默认「今天」看的是商智实时快照；每天 08:00 前还没抓，昨天 T+1 也可能
+      // 要等早上补抓。单日查到空表时自动回退到最近有数据的一天，别让页面空着。
+      if (view === 'price' && r.start === r.end && !(d.rows || []).length
+          && (r.start === todayStr() || r.start === addDays(todayStr(), -1))) {
+        const cands = [];
+        if (d.latestDataDay && d.latestDataDay < r.start) {
+          cands.push({ start: d.latestDataDay, end: d.latestDataDay });
+        }
+        ['d3', 'd7', 'd30'].forEach((k) => {
+          const x = S.ranges[k];
+          if (x && x.start < r.start) cands.push(x);
+        });
+        for (const c of cands) {
+          try {
+            const fb = await api(path, { account: S.account,
+              start: c.start, end: c.end, limit: params.limit });
+            if (fb && fb.ok && (fb.rows || []).length) {
+              const latest = (fb.rows || []).reduce(
+                (m, x) => (x.latestDay && x.latestDay > m ? x.latestDay : m), '');
+              fb.fallback = { requested: r.start, shown: latest || fb.end };
+              d = fb;
+              break;
+            }
+          } catch (e2) { /* 试下一个候选 */ }
+        }
+      }
       S.data[view] = d;
-      S.data[view + 'Range'] = { start: r.start, end: r.end };
+      S.data[view + 'Range'] = d.fallback
+        ? { start: d.fallback.shown, end: d.fallback.shown }
+        : { start: r.start, end: r.end };
       if (view === 'home') renderHome(d);
       else if (view === 'ads') renderAds(d);
       else if (view === 'profit') renderProfit(d);
