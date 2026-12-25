@@ -147,6 +147,26 @@ def _sum_db_days(days: dict) -> dict:
     return out
 
 
+def _db_unsettled_accounts(db_days_map: dict, acc_keys: list, start: str, end: str,
+                           yday_iso: str) -> set:
+    """找出「数据看板昨天还没结算」的账号。
+
+    数据看板 targetCompare 对未结算的昨天（次日凌晨同步时）会返回全 0 行，
+    直到早上 ~09:40 补抓才有数。某账号昨天所有 SKU 的看板行全为 0 时按未结算
+    处理，商品效果回退到本地订单明细，不要把全 0 当成真实 0。
+    """
+    out: set = set()
+    if not (start <= yday_iso <= end):
+        return out
+    for ak in acc_keys:
+        rows = [(((info or {}).get("days") or {}).get(yday_iso))
+                for info in ((db_days_map.get(ak) or {}).values())]
+        rows = [r for r in rows if isinstance(r, dict)]
+        if rows and not any(_db_num(r.get(k)) for r in rows for k in _DB_SUM_KEYS):
+            out.add(ak)
+    return out
+
+
 def _rec_covers_day(r: dict, day: str) -> bool:
     s0 = str(r.get("startDate") or "")
     e0 = str(r.get("endDate") or "")
@@ -1530,6 +1550,7 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
     db_doc = activity.load_db_sku(acc_keys, start, end)
     db_days_map = db_doc.get("days") or {}
     db_rt_map = db_doc.get("realtime") or {}
+    db_unsettled = _db_unsettled_accounts(db_days_map, acc_keys, start, end, yday_iso)
     rt_ready = any(str((db_rt_map.get(k) or {}).get("date") or "") == today_iso
                    for k in acc_keys)
 
@@ -1639,10 +1660,14 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
             fi_order = int(_db_num(rtrow.get("fiOrderCnt")))
             fi_gmv = _db_num(rtrow.get("fiOrderGmv"))
         else:
-            db_ok = (dbm is not None and (
-                any(dbm.get(k) for k in _DB_SUM_KEYS)
-                or (expected_days and int(dbm.get("_n") or 0) >= expected_days)))
-            if db_ok:
+            # 数据看板 targetCompare 在次日凌晨对未结算的昨天会返回全 0 行（早上 ~09:40
+            # 补抓才有数）。「有行但全 0」不能当成已结算的 0：本地订单明细有数时优先
+            # 回退订单明细，否则整张商品效果表会显示成 0 / 0 / 0.00 / —。
+            db_has_data = dbm is not None and any(dbm.get(k) for k in _DB_SUM_KEYS)
+            ord_has_data = bool(ordm and (ordm["orders"] or ordm["gmv"]))
+            db_rows_ok = (dbm is not None and expected_days
+                          and int(dbm.get("_n") or 0) >= expected_days)
+            if db_has_data and not (ak in db_unsettled and ord_has_data):
                 src = "db"
                 clicks = int(_db_num(dbm.get("clicks")))
                 order_cnt = int(_db_num(dbm.get("orderCnt")))
@@ -1651,11 +1676,21 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
                 fi_order = int(_db_num(dbm.get("fiOrderCnt")))
                 fi_gmv = _db_num(dbm.get("fiOrderGmv"))
                 pay_comm = _db_num(dbm.get("payCommAmount"))
-            elif ordm and (ordm["orders"] or ordm["gmv"]):
+            elif ord_has_data:
                 src = "ord"
                 order_cnt = int(ordm["orders"])
                 order_gmv = float(ordm["gmv"])
                 fee = float(ordm["fee"])
+            elif db_rows_ok:
+                # 订单明细也没有、看板行齐全且全 0：区间内确实没出单，按 0 展示
+                src = "db"
+                clicks = int(_db_num(dbm.get("clicks")))
+                order_cnt = int(_db_num(dbm.get("orderCnt")))
+                order_gmv = _db_num(dbm.get("orderGmv"))
+                fee = _db_num(dbm.get("preCommAmount"))
+                fi_order = int(_db_num(dbm.get("fiOrderCnt")))
+                fi_gmv = _db_num(dbm.get("fiOrderGmv"))
+                pay_comm = _db_num(dbm.get("payCommAmount"))
             else:
                 src = "none"
                 order_cnt = 0
@@ -1795,9 +1830,9 @@ def _render_diag_tab(acc_keys: list, labels: dict, unions: dict, signups: list,
     elif "db" in sku_srcs:
         src_note = "SKU 级明细（京东数据看板·团长招商计划；同日多团长重叠取佣金+服务费最高）"
         if "ord" in sku_srcs or "none" in sku_srcs:
-            src_note += " · 部分 SKU 看板日明细待「增量同步」补齐"
+            src_note += " · 部分 SKU 看板日明细未结算，已按本地订单明细兜底"
     elif "ord" in sku_srcs:
-        src_note = "SKU 级明细（本地订单明细；点击量/完成数据待「增量同步」补齐）"
+        src_note = "SKU 级明细（本地订单明细兜底；京东看板昨日数据次日约 09:40 结算补齐，点击量/完成数据暂缺）"
     else:
         src_note = "SKU 级明细（京东数据看板·团长招商计划；同日多团长重叠取佣金+服务费最高）"
     if sku_trs:
@@ -2709,7 +2744,7 @@ def render_page(params: dict, dash_css: str) -> str:
   <details class="act-foot-note">
     <summary>数据口径与智能缓存说明</summary>
     <p><b>团长诊断（含今日实时）</b>：同源京东联盟「团长招商活动 → 团长诊断」，支持今日实时与历史按天累加；单日视图展示京东原生环比、团长等级、官方标签与调动推客数。</p>
-    <p><b>商品效果（SKU 级）</b>：不再使用京东团长诊断按 SPU 汇总的 skuAnalysis，改为读取「京东数据看板 → 计划数据 → 团长招商计划（planType=7）」的 SKU 级明细（targetCompare 按天缓存，今日实时取 qualityGoodsTop）；不再把同 SPU 下的多个报名 SKU 合并成一行，点击量/下单订单量/下单订单金额/预估费用/ROI 均按实际 SKU 展示，完成数据（完成单量/完成金额/付款佣金）显示在对应单元格下方。生效团长/活动按天裁定：只展示所选日期落在报名生效区间内的记录；同一天同一 SKU 被多个团长活动覆盖时，取「商品佣金 + 团长服务费」最高的一条（费率相同取报名操作时间最新），生效时间按所选区间内实际生效的日期段展示。看板日明细未同步时自动回退到本地订单明细（按活动 × SKU，与看板「下单」口径一致，点击量/完成数据为空）。今日实时接口暂不返回 SKU 级预估费用，需次日结算。</p>
+    <p><b>商品效果（SKU 级）</b>：不再使用京东团长诊断按 SPU 汇总的 skuAnalysis，改为读取「京东数据看板 → 计划数据 → 团长招商计划（planType=7）」的 SKU 级明细（targetCompare 按天缓存，今日实时取 qualityGoodsTop）；不再把同 SPU 下的多个报名 SKU 合并成一行，点击量/下单订单量/下单订单金额/预估费用/ROI 均按实际 SKU 展示，完成数据（完成单量/完成金额/付款佣金）显示在对应单元格下方。生效团长/活动按天裁定：只展示所选日期落在报名生效区间内的记录；同一天同一 SKU 被多个团长活动覆盖时，取「商品佣金 + 团长服务费」最高的一条（费率相同取报名操作时间最新），生效时间按所选区间内实际生效的日期段展示。看板日明细未同步时自动回退到本地订单明细（按活动 × SKU，与看板「下单」口径一致，点击量/完成数据为空）；看板 targetCompare 的 D-1 数据次日约 09:40 才结算，凌晨同步到的全 0 行不会被当成真实 0，而是自动按本地订单明细兜底。</p>
     <p><b>活动精确明细</b>：在「报名活动」Tab 点击任意活动行，按订单明细归集有效订单（计佣成交额 <code>cosPrice</code>，与 CPS 数据看板同口径）；同一 SKU 同日被同一团长重新报名时，京东会把订单 <code>cpActId</code> 仍挂在旧活动上，这里按「生效报名取佣金+服务费最高、费率相同取最新报名」改归到胜出的同团长活动，与「商品效果」的生效活动保持一致。</p>
     <p><b>常规推广（全店推广 / 单品计划）</b>：数据看板「基础数据」= 全店推广(planType=1) + 团长招商计划(planType=7) + 单品计划(planType=12)。「常规推广」Tab 单独缓存并展示非团长的常规低佣金渠道（全店推广约 3%+、单品计划约 3% 左右，按 SKU 日明细缓存在 <code>db_regular.json</code>），仅用于记录与筛选查看，不并入团长招商活动口径，也不参与团长 ROI / 优化规则。</p>
     <p><b>并发加速与抓取账号配置</b>：「刷新今日实时」按配置的抓取账号并发执行、直达团长页且 3 个接口同时请求（2 个账号仅约 3~5 秒）。白天自动轮询默认关闭，推荐手动按需点击刷新，降低额外访问频次（如需定时自动刷新，可在「抓取账号」弹窗中开启，默认每 {rt_min} 分钟一次）。</p>

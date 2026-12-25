@@ -686,6 +686,15 @@ def _db_row_any(row: dict) -> bool:
                                           "payCommAmount"))
 
 
+def _db_day_has_data(doc: dict, day: str) -> bool:
+    """看板 SKU 日缓存里某天是否有任意非 0 指标。"""
+    for info in (doc.get("skus") or {}).values():
+        row = ((info or {}).get("days") or {}).get(day)
+        if isinstance(row, dict) and _db_row_any(row):
+            return True
+    return False
+
+
 def _parse_batch_json(res) -> dict | None:
     if not isinstance(res, dict) or res.get("status") != 200:
         return None
@@ -2048,6 +2057,12 @@ def refresh_recent_perf(days: int = 2, accounts=None, log=lambda m: None,
                 db_doc = _read(db_sku_path(key), {}) or {}
                 db_stable = (str(db_doc.get("daysEnd") or "") >= yday
                              and str(db_doc.get("updatedAt") or "") >= f"{today.isoformat()}T09:30:00")
+                if db_stable and not _db_day_has_data(db_doc, yday):
+                    # updatedAt 已过 09:30 但昨天仍全 0：若团长诊断昨天有出单，说明看板
+                    # 还没结算（如 09:30~09:40 之间点过实时刷新），继续按未稳定重抓
+                    pd = _read(acct_dir(key) / "perf" / f"{yday}.json", None) or {}
+                    if int((pd.get("summary") or {}).get("inOrderCnt") or 0) > 0:
+                        db_stable = False
                 has_hist_refresh = any(d != today.isoformat() for d in target_days)
                 if not db_stable or has_hist_refresh:
                     sd = _read(acct_dir(key) / "signups.json", {"rows": []}) or {}

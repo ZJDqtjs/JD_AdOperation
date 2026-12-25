@@ -1070,6 +1070,18 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
                 if nm and not names.get(str(sid)):
                     names[str(sid)] = nm
 
+    # 看板 targetCompare 对未结算的昨天会返回全 0 行（次日约 09:40 才结算）；
+    # 某账号昨天所有 SKU 的看板行全为 0 时视为未结算，别让全 0 挡住订单明细兜底。
+    yday_iso = (_today() - dt.timedelta(days=1)).isoformat()
+    db_unsettled: set = set()
+    if start <= yday_iso <= end:
+        for ak, skus_d in db_days.items():
+            rows_y = [((info or {}).get("days") or {}).get(yday_iso)
+                      for info in (skus_d or {}).values()]
+            rows_y = [r for r in rows_y if isinstance(r, dict)]
+            if rows_y and not any(_f(r.get(k)) for r in rows_y for k in _DB_SUM_KEYS):
+                db_unsettled.add(ak)
+
     # 今日实时（数据看板 realtime）
     rt_map: dict = {}
     rt_fetched_at = ""
@@ -1124,7 +1136,8 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             # 写 0 会被读成「不花钱」，是误导。
             fee = None
             days_n = 1
-        elif dbm:
+        elif dbm and not ((not any(dbm.get(k) for k in _DB_SUM_KEYS) or ak in db_unsettled)
+                          and om and (om["orders"] or om["gmv"])):
             src = "db"
             clicks = int(dbm["clicks"])
             order_cnt = int(dbm["orderCnt"])
