@@ -50,6 +50,12 @@ def main() -> int:
     # 老缓存 totals 没存商智成交金额：兜底用行数据补算
     assert profit.block_totals(old, "spend")["szAmt"] == 100.0
     assert "szAmt" in profit.SUM_KEYS and ("szAmt", "商智成交金额(元)", "money") in profit.FIELDS
+    # 缺成本只算「有成交但没到手结算价」的 SKU：零成交/未归因行不算
+    mix = [_row(1, 10, 100.0), _row(2, 5, 50.0, supply=0.0),
+           {"skuId": -9101, "itemName": "快车-已删", "qty": 0, "szAmt": 0.0, "arrival": None}]
+    assert profit.totals_of(mix)["noSupply"] == 1, profit.totals_of(mix)
+    stale = {"rows": mix, "totals": {"noSupply": 3, "szAmt": 0}}
+    assert profit.block_totals(stale, "spend")["noSupply"] == 1
 
     # ---------- 2) 「全部账号」总览：两种口径分开合
     by = {

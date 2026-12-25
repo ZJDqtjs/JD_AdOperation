@@ -37,7 +37,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261225-6';
+  const BUILD = 'b20261225-7';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -704,6 +704,8 @@
       (scAll
         ? '全部商品：本账号商智全部有成交的商品（含未投放）+ 本账号有京准通/CPS 花费的 SKU，成交件数 = 商智全店合计。'
         : '仅投放 SKU：只列本账号京准通有投放的商品，商智有成交但本账号没投的不显示。') +
+      (num(t.noSupply) ? ' 缺成本 ' + kMoney(t.noSupply) + ' 个：有成交但 ERP 查不到有效到手结算价的 SKU' +
+        '（到手金额留空、毛利按全店口径估算）。' : '') +
       '</p>';
 
     h += '<div class="sec-title">SKU 净利</div><div class="sortbar">' +

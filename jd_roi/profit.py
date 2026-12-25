@@ -98,12 +98,25 @@ def block_totals(block: dict | None, scope: str = "all") -> dict:
         t = blk.get("totals") or {}
     else:
         t = blk.get("allTotals") or blk.get("totals") or {}
+    rows = block_rows(blk, scope)
+    t = dict(t)
     if "szAmt" not in t:
         # 老缓存（v8 早期）的 totals 还没存商智成交金额：用行数据补算，不改缓存文件
-        t = dict(t)
-        t["szAmt"] = round(sum(float(r.get("szAmt") or 0)
-                               for r in block_rows(blk, scope)), 2)
+        t["szAmt"] = round(sum(float(r.get("szAmt") or 0) for r in rows), 2)
+    # 缺成本只算「有成交却拿不到到手结算价」的 SKU（零成交/未归因行不该吓人）
+    t["noSupply"] = _missing_supply_count(rows)
     return t
+
+
+def _missing_supply_count(rows: list[dict]) -> int:
+    """有成交（件数或成交额 > 0）却没有到手结算价（arrival 为空）的 SKU 行数。
+
+    零成交的纯花费行、CPS-only 行、未归因/合成行（负数 SKU）都不是「缺成本」，
+    它们本来就没有到手金额，不能混进这个数里。
+    """
+    return sum(1 for r in rows
+               if (int(r.get("qty") or 0) > 0 or float(r.get("szAmt") or 0) > 0)
+               and not r.get("arrival"))
 
 
 def norm_range(start: str, end: str) -> tuple[str, str]:
@@ -412,16 +425,17 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
     data["costUnranged"] = bool((costs or {}).get("_unranged"))
     data["notes"] = [n for n in (data.get("notes") or [])
                      if not str(n).startswith("成本口径：")
-                     and "在 ERP 里查不到到手结算价" not in str(n)]
+                     and "在 ERP 里查不到" not in str(n)]
     no_supply_ids = set()
     for acc, b in by.items():
         if acc == "all":
             continue
         for r in list(b.get("rows") or []) + list(b.get("allRows") or []):
-            if not r.get("arrival"):
+            if (int(r.get("qty") or 0) > 0 or float(r.get("szAmt") or 0) > 0) \
+                    and not r.get("arrival"):
                 no_supply_ids.add(r.get("skuId"))
     if no_supply_ids:
-        data["notes"].append(f"{len(no_supply_ids)} 个 SKU 在 ERP 里查不到到手结算价："
+        data["notes"].append(f"{len(no_supply_ids)} 个有成交的 SKU 在 ERP 里查不到有效到手结算价："
                              f"到手金额留空、毛利按全店口径估算。")
     src = settings.COSTS_SOURCE or {}
     if src.get("kind") and src.get("kind") != "供货方接口":
@@ -495,7 +509,7 @@ def totals_of(rows: list[dict]) -> dict:
             "arrival": arrival, "gross": _sum("gross"),
             "cpsCost": _sum("cpsCost"), "jztCost": _sum("jztCost"),
             "net": net, "netRate": net_rate,
-            "noSupply": len(rows) - len(with_arr)}
+            "noSupply": _missing_supply_count(rows)}
 
 
 def _merge_all_rows(by_account: dict[str, dict], key: str) -> list[dict]:
@@ -1596,11 +1610,12 @@ class ProfitRunner:
             no_supply_ids = {
                 r.get("skuId") for acc in done_accounts
                 for r in (by_account[acc].get("allRows") or by_account[acc]["rows"])
-                if not r.get("arrival")}
+                if (int(r.get("qty") or 0) > 0 or float(r.get("szAmt") or 0) > 0)
+                and not r.get("arrival")}
             no_supply = len(no_supply_ids)
             if no_supply:
-                notes.append(f"{no_supply} 个 SKU 在 ERP 里查不到到手结算价：到手金额留空、"
-                             f"毛利按全店口径估算，净利率只按有到手结算价的 SKU 计算"
+                notes.append(f"{no_supply} 个有成交的 SKU 在 ERP 里查不到有效到手结算价："
+                             f"到手金额留空、毛利按全店口径估算，净利率只按有到手结算价的 SKU 计算"
                              f"（「仅投放 SKU」视图也用同一份成本口径）。")
             src = settings.COSTS_SOURCE or {}
             if src and src.get("kind") and src.get("kind") != "供货方接口":
