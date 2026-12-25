@@ -152,6 +152,26 @@ if MOBILE_DIR is not None:
         return Response(content=fp.read_bytes(),
                         media_type="application/manifest+json")
 
+    @app.get("/api/mobile/version", include_in_schema=False)
+    def _mobile_version():
+        """当前前端构建号（从 app.js 里的 BUILD 常量读）。
+
+        手机端每次启动会拿它和本地 BUILD 比一次，不一致就强制重载。
+        这样「改了代码手机上没变化」的问题就不复存在 —— 不管是 HTTP 缓存
+        还是 Service Worker 缓存，服务端说了什么就是什么。
+        """
+        build = ""
+        try:
+            fp = MOBILE_DIR / "app.js"
+            if fp.exists():
+                m = re.search(r"const BUILD = '([^']+)'",
+                              fp.read_text(encoding="utf-8"))
+                build = m.group(1) if m else ""
+        except Exception:  # noqa: BLE001
+            build = ""
+        return JSONResponse({"ok": True, "build": build},
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/phone/sw.js", include_in_schema=False)
     def _phone_sw():
         fp = MOBILE_DIR / "sw.js"
@@ -166,6 +186,29 @@ if MOBILE_DIR is not None:
     print(f"[webapp] 移动端已挂载：/phone （资源目录 {MOBILE_DIR}）", flush=True)
 else:
     print("[webapp] 未找到 mobile/ 目录，移动端未挂载", flush=True)
+
+
+@app.middleware("http")
+async def _phone_cache_control(request: Request, call_next):
+    """给 /phone 下的静态资源定缓存策略。
+
+    之前这些文件只有 etag/last-modified、**没有 Cache-Control**，浏览器就按
+    RFC7234 的「启发式缓存」自己算一个时长（大约是文件存在时长的 10%）。结果：
+    改了 mobile/app.js 之后，手机上再怎么刷新、甚至重启容器，浏览器都可能
+    直接用本地旧副本，根本不回头问服务器 —— 表现就是「改了没变化」。
+
+    这里给外壳（html/css/js/manifest）加 no-cache：意思是「可以存，但每次
+    用之前必须先问服务器校验」，配合 etag 命中时只回 304、不重传 body，
+    流量几乎不增加，但改动一定能生效。图标是内容固定的，给长缓存。
+    """
+    resp = await call_next(request)
+    path = request.url.path
+    if path.startswith("/phone") and "cache-control" not in resp.headers:
+        if path.endswith((".html", ".css", ".js", ".webmanifest")) or path in ("/phone", "/phone/"):
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        elif path.endswith((".png", ".svg", ".ico")):
+            resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
 
 mobile_api.register(app)
 

@@ -31,6 +31,11 @@
     q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
   };
 
+  // 构建标记：每次改动前端都顺手 +1，页面上能看到当前是哪个版本。
+  // 遇到「我刷新了但没变化」时，先看这里 —— 如果还是旧号，说明浏览器
+  // 拿的是本地缓存（Service Worker / HTTP 缓存），不是服务端没更新。
+  const BUILD = 'b20261225-3';
+
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
     ads: { title: '广告效果', api: '/mobile/ads' },
@@ -526,7 +531,8 @@
 
     const note = '数据口径与桌面端报表一致（京准通概览-计划按天聚合）。' +
       '区间 ' + d.range.start + ' ~ ' + d.range.end + '。';
-    h += '<p class="note">' + esc(note) + '</p>';
+    h += '<p class="note">' + esc(note) +
+      ' <span style="opacity:.7">版本 ' + esc(BUILD) + '</span></p>';
     $('#homeWrap').innerHTML = h;
   }
 
@@ -1801,6 +1807,30 @@
   /* ------------------------------------------------------------------ 启动 */
   async function boot() {
     bind();
+    // ── 版本自检：服务端版本和本地不一致，就说明手机上是旧壳，强制重载。
+    // 之前「改了前端、刷新、甚至重启容器，手机上还是老样子」就是这么来的：
+    // 浏览器本地缓存（HTTP 启发式缓存 / Service Worker）把旧文件留着，
+    // 根本不回头问服务器。这里启动时问一次，版本不对就换新。
+    try {
+      const vr = await fetch(API + '/mobile/version', { cache: 'no-store' });
+      const v = await vr.json();
+      if (v && v.build && v.build !== BUILD) {
+        // 同一个版本只重载一次：万一网络不通、拿不到新文件，
+        // 不能一直 reload 变成死循环
+        const key = 'm.reloadedFor';
+        if (sessionStorage.getItem(key) !== v.build) {
+          sessionStorage.setItem(key, v.build);
+          if (navigator.serviceWorker && navigator.serviceWorker.getRegistration) {
+            const reg = await navigator.serviceWorker.getRegistration();
+            if (reg) reg.update();
+          }
+          location.reload();
+          return;
+        }
+      }
+    } catch (e) {
+      // 问不到版本号就用本地这份继续跑（离线/网络问题）
+    }
     // 下拉刷新指示器要贴在顶栏下沿，顶栏高度随区间 chips 变化，量一次更新
     const hdr = $('#top');
     const syncHdr = () => {

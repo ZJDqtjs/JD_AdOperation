@@ -6,7 +6,7 @@
  *   - 静态资源 cache-first + 后台更新。
  * 改版记得把 VERSION 加 1，否则老壳会一直发下去。
  * ========================================================================== */
-const VERSION = 'm4';
+const VERSION = 'm5';
 const SHELL_CACHE = 'jdroi-shell-' + VERSION;
 const DATA_CACHE = 'jdroi-data-' + VERSION;
 
