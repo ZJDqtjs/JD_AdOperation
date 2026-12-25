@@ -130,6 +130,16 @@ def main() -> int:
         ps = runner._payload(None, "main", "2026-10-01", "2026-10-31", scope="spend")
         assert len(pa["rows"]) == 2 and pa["totals"]["qty"] == 14, pa["totals"]
         assert len(ps["rows"]) == 1 and ps["totals"]["qty"] == 10, ps["totals"]
+
+        # ---------- 6) 移动端接口同样按口径取数，默认全部商品
+        from jd_roi import mobile_api  # noqa: PLC0415
+        m_all = mobile_api._profit_payload("main", "2026-10-01", "2026-10-31", 300)
+        m_sp = mobile_api._profit_payload("main", "2026-10-01", "2026-10-31", 300,
+                                          scope="spend")
+        assert m_all["scope"] == "all" and len(m_all["rows"]) == 2, m_all.get("scope")
+        assert m_all["totals"]["qty"] == 14, m_all["totals"]
+        assert m_sp["scope"] == "spend" and len(m_sp["rows"]) == 1, m_sp.get("scope")
+        assert m_sp["totals"]["qty"] == 10, m_sp["totals"]
     finally:
         settings.DATA_DIR = old_dir
         settings.get_account = old_get

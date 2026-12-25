@@ -22,6 +22,7 @@
     account: localStorage.getItem('m.acct') || 'all',
     viewRanges: {},       // 每个页签各自记住选的区间（利润页选上月，切到广告页不受影响）
     actTab: 'leader',    // 活动页的子页签：团长活动 / 常规推广
+    profitScope: 'all',  // 利润页行集口径：all=全部商品（默认） / spend=仅投放 SKU
     custom: null,         // 利润页自定义区间 {start, end}
     ranges: {},
     meta: null,
@@ -36,7 +37,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261225-4';
+  const BUILD = 'b20261225-5';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -500,7 +501,7 @@
     h += '<div class="sec-title">本期速览</div><div class="kpis k3">';
     h += '<div class="kpi" data-tab="profit"><div class="k">净利</div><div class="v">' +
       (pr.available ? yuan(pr.net) : '—') + '</div><div class="d flat">' +
-      (pr.available ? '净利率 ' + pctPlain(pr.netRate, 1) +
+      (pr.available ? '全部商品 · 净利率 ' + pctPlain(pr.netRate, 1) +
         (pr.range ? ' · ' + md(pr.range.start) : '') : '暂无缓存') + '</div></div>';
     h += '<div class="kpi" data-tab="price"><div class="k">前台价</div><div class="v">' +
       (pc.available ? (num(pc.up) + '/' + num(pc.down)) : '—') + '</div><div class="d flat">' +
@@ -672,6 +673,11 @@
     const t = d.totals || {};
     const actual = d.range || {};
     const partial = d.partial;
+    const scAll = d.scope !== 'spend';
+    h += '<div class="segbar">' +
+      '<button class="seg' + (scAll ? ' on' : '') + '" type="button" data-profit-scope="all">全部商品</button>' +
+      '<button class="seg' + (!scAll ? ' on' : '') + '" type="button" data-profit-scope="spend">仅投放 SKU</button>' +
+      '</div>';
     h += '<div class="rangebar' + (partial ? ' warn' : '') + '">' +
       '<span class="rk">数据区间</span>' +
       '<span class="rv">' + esc(md(actual.start)) + ' ~ ' + esc(md(actual.end)) + '</span>' +
@@ -693,6 +699,11 @@
         kMoney(t.noSupply) + ' 个</span></div>' : '') +
       '<div class="r"><span class="k">缓存时间</span><span class="v">' + esc(d.savedAt || '—') + '</span></div>' +
       '</div></div></div>';
+    h += '<p class="note" style="padding:0 2px 10px">' +
+      (scAll
+        ? '全部商品：本账号商智全部有成交的商品（含未投放）+ 本账号有广告花费的 SKU，成交件数 = 商智全店合计。'
+        : '仅投放 SKU：只列本账号京准通有投放的商品，商智有成交但本账号没投的不显示。') +
+      '</p>';
 
     h += '<div class="sec-title">SKU 净利</div><div class="sortbar">' +
       sortChip('profit:net', '按净利') + sortChip('profit:netRate', '按净利率') +
@@ -1396,7 +1407,9 @@
     // 利润页可能被用户点名了某个已有缓存的区间，那种情况下用它而不是顶栏区间
     const r = (view === 'profit' && S.forceRange) ? S.forceRange : curRange();
     try {
-      const params = { account: S.account, start: r.start, end: r.end, limit: 80 };
+      const params = { account: S.account, start: r.start, end: r.end,
+                       limit: view === 'profit' ? 300 : 80 };
+      if (view === 'profit') params.scope = S.profitScope;
       // 活动页有「团长活动 / 常规推广」两个子页签，各自一个接口
       const path = (view === 'activity' && S.actTab === 'regular')
         ? '/mobile/regular' : v.api;
@@ -1501,6 +1514,16 @@
         renderChips();
         S.data.profit = null;
         load('profit', true);
+        return;
+      }
+      const psc = e.target.closest('[data-profit-scope]');
+      if (psc) {
+        const sc = psc.dataset.profitScope === 'spend' ? 'spend' : 'all';
+        if (sc !== S.profitScope) {
+          S.profitScope = sc;
+          S.data.profit = null;
+          load('profit', true);
+        }
         return;
       }
       const prow = e.target.closest('[data-profit-row]');

@@ -1365,13 +1365,17 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
 
 
 # ================================================================ 利润（只读缓存）
-def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
+def _profit_payload(account: str, start: str, end: str, limit: int,
+                    scope: str = "all") -> dict:
     """月度利润：**只读本地缓存**，绝不触发抓取。
 
     没有缓存时返回 needRun=True，前端显式点「计算」才调 /api/profit/run
     （那一步会跑浏览器抓商智，必须让用户自己决定）。
+    scope: "all"（默认，全部商品：商智全店成交 + 本账号有花费的 SKU）/
+           "spend"（仅投放 SKU，旧口径）。两套行集都在同一份利润缓存里。
     """
     acc = account or "all"
+    scope = profit.norm_scope(scope)
     cached = None
     try:
         cached = _profit_reader.load_cached(acc, start, end)
@@ -1417,11 +1421,17 @@ def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
                 cached["actualStart"] = pick[0]
                 cached["actualEnd"] = pick[1]
     if not cached:
-        return {"ok": True, "needRun": True, "account": acc,
+        return {"ok": True, "needRun": True, "account": acc, "scope": scope,
                 "range": {"start": start, "end": end},
                 "rows": [], "totals": {}, "accounts": []}
-    rows = cached.get("rows") or []
-    totals = cached.get("totals") or {}
+    blk = (cached.get("byAccount") or {}).get(acc)
+    if blk:
+        rows = profit.block_rows(blk, scope)
+        totals = profit.block_totals(blk, scope)
+    else:
+        # 老结构/单账号顶层兜底：没有 allRows 时退回 rows，不报错
+        rows = profit.block_rows(cached, scope)
+        totals = profit.block_totals(cached, scope)
     out_rows = []
     for r in rows:
         sid = r.get("skuId")
@@ -1455,6 +1465,7 @@ def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
         "account": cached.get("account") or acc,
         "accountLabel": cached.get("accountLabel") or "",
         "accounts": cached.get("accounts") or [],
+        "scope": scope,
         "range": {"start": cached.get("actualStart") or cached.get("start") or start,
                   "end": cached.get("actualEnd") or cached.get("end") or end},
         "wantRange": {"start": start, "end": end},
@@ -1518,6 +1529,7 @@ def _overview_payload(account: str, start: str, end: str, limit: int) -> dict:
             loss_rows = [r for r in rows_all if _f(r.get("net")) < 0]
             profit_block = {
                 "available": True,
+                "scope": pc.get("scope") or "all",
                 "net": t.get("net"), "netRate": t.get("netRate"),
                 "gross": t.get("gross"), "jztCost": t.get("jztCost"),
                 "cpsCost": t.get("cpsCost"), "skuCount": t.get("skuCount"),
@@ -1681,9 +1693,9 @@ def register(app) -> None:
 
     @app.get("/api/mobile/profit")
     def mobile_profit(account: str = "all", start: str = "", end: str = "",
-                      days: int = 30, limit: int = DEFAULT_LIMIT):
+                      days: int = 30, limit: int = DEFAULT_LIMIT, scope: str = "all"):
         s, e = _resolve_range(start, end, days, default_days=30)
-        return JSONResponse(_profit_payload(account or "all", s, e, _clamp(limit)),
+        return JSONResponse(_profit_payload(account or "all", s, e, _clamp(limit), scope=scope),
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mobile/price")
