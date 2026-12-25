@@ -1216,6 +1216,13 @@ PAYCOMM_CSS = """
 td.nm{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 td.hot{font-weight:700;color:var(--ink)}
 .toolbar .fld{display:inline-flex;align-items:center;gap:6px;margin:0 10px 8px 0}
+.pf-scope{display:inline-flex;align-items:center;gap:8px;margin:0 12px 8px 0;font-size:13px;color:var(--muted)}
+.pf-scope .seg{display:inline-flex;gap:2px;padding:3px;background:var(--soft);border:1px solid var(--hair);border-radius:9999px}
+.pf-scope .seg button{background:none;border:1px solid transparent;padding:5px 14px;border-radius:9999px;cursor:pointer;
+  font-size:12.5px;color:var(--muted);font-family:inherit;transition:all .15s}
+.pf-scope .seg button:hover{color:var(--ink)}
+.pf-scope .seg button.active{background:var(--canvas);color:var(--ink);font-weight:600;border-color:var(--hair);
+  box-shadow:0 1px 2px rgba(20,20,19,.06)}
 .grid.g5{grid-template-columns:repeat(5,minmax(0,1fr))}
 .grid.g6{grid-template-columns:repeat(6,minmax(0,1fr))}
 @media(max-width:1100px){.grid.g5,.grid.g6{grid-template-columns:repeat(3,minmax(0,1fr))}}
@@ -2994,6 +3001,7 @@ var RATIO = INIT.ratioKeys || [];
 var LBL = {}, TYP = {};
 FIELDS.forEach(function(f){ LBL[f[0]] = f[1]; TYP[f[0]] = f[2]; });
 var DIM = 'sku', JOB = null, ROWS = [], TOTALS = {}, DATA = {}, SORT = {k:'gross', d:-1}, TIMER = null;
+var SCOPE = 'all';   // 'all' = 全部商品（默认，含未投放）；'spend' = 仅投放 SKU
 var FAILS = 0;
 
 function $(id){ return document.getElementById(id); }
@@ -3253,13 +3261,30 @@ function renderNotes(notes){
     + notes.map(function(n){ return '<li>'+esc(n)+'</li>'; }).join('') + '</ul>';
 }
 function showTable(){ $('pfTableCard').style.display=''; $('pcExportView').disabled=false; render(); }
+function scopeBlock(b){
+  var all = (SCOPE !== 'spend');
+  return {rows: (all ? (b.allRows || b.rows) : b.rows) || [],
+          totals: (all ? (b.allTotals || b.totals) : b.totals) || {}};
+}
 function applyAcc(){
   var b = DATA[$('pfAcc').value];
   if(!b){ return; }
-  ROWS = b.rows || [];
-  TOTALS = b.totals || {};
+  var v = scopeBlock(b);
+  ROWS = v.rows;
+  TOTALS = v.totals;
   if(ROWS.length){ showTable(); }
-  else { $('pfTableCard').style.display='none'; msg('该账号在这个区间没有数据'); }
+  else {
+    $('pfTableCard').style.display='none';
+    msg(SCOPE === 'spend' ? '该账号在这个区间没有投放 SKU 的数据，可切到「全部商品」查看' : '该账号在这个区间没有数据');
+  }
+}
+function scope(k){
+  SCOPE = (k === 'spend') ? 'spend' : 'all';
+  var a = $('pfScopeAll'), sp = $('pfScopeSpend');
+  if(a) a.className = (SCOPE === 'all') ? 'active' : '';
+  if(sp) sp.className = (SCOPE === 'spend') ? 'active' : '';
+  if(Object.keys(DATA).length){ applyAcc(); }
+  else if(ROWS.length){ render(); }
 }
 function switchAcc(){ if(Object.keys(DATA).length){ applyAcc(); } else { poll(); } }
 
@@ -3298,7 +3323,10 @@ function poll(silent){
         if(!DATA[$('pfAcc').value]){ $('pfAcc').value = Object.keys(DATA)[0]; }
         applyAcc();
       } else {
-        ROWS = j.rows || []; TOTALS = j.totals || {}; showTable();
+        var useAll = (SCOPE !== 'spend');
+        ROWS = (useAll ? (j.allRows || j.rows) : j.rows) || [];
+        TOTALS = (useAll ? (j.allTotals || j.totals) : j.totals) || {};
+        showTable();
       }
     }
   }).catch(function(e){
@@ -3374,7 +3402,7 @@ function refetch(){
 function exp(){
   if(!JOB){ msg('还没有数据，先点「查询」','bad'); return; }
   var qs = new URLSearchParams({job: JOB, account: $('pfAcc').value,
-    start: $('pfStart').value, end: $('pfEnd').value, dim: DIM});
+    start: $('pfStart').value, end: $('pfEnd').value, dim: DIM, scope: SCOPE});
   window.location = API + '/export?' + qs.toString();
 }
 function expView(){ exp(); }
@@ -3552,7 +3580,7 @@ function maobao(){
 }
 function closeMaobao(){ var m = $('mbModal'); if(m) m.classList.remove('open'); }
 window.PF = {run:run, refetch:refetch, exp:exp, expView:expView, dim:dim, sort:sort,
-             render:render, switchAcc:switchAcc, reprice:reprice, quick:quick,
+             render:render, switchAcc:switchAcc, scope:scope, reprice:reprice, quick:quick,
              maobao:maobao, closeMaobao:closeMaobao};
 function boot(){
   poll();
@@ -3629,6 +3657,13 @@ def profit_page(request: Request):
     <label class="fld">账号 <select id="pfAcc" onchange="PF.switchAcc()">{opts}</select></label>
     <label class="fld">起 <input type="date" id="pfStart" value="{_e(start)}"></label>
     <label class="fld">止 <input type="date" id="pfEnd" value="{_e(end)}"></label>
+    <span class="pf-scope" title="切换行集口径：全部商品 = 商智全店成交商品 + 本账号有广告花费的 SKU；仅投放 SKU = 本账号京准通有投放的商品">
+      商品范围
+      <span class="seg">
+        <button type="button" class="active" id="pfScopeAll" onclick="PF.scope('all')">全部商品</button>
+        <button type="button" id="pfScopeSpend" onclick="PF.scope('spend')">仅投放 SKU</button>
+      </span>
+    </span>
     <button class="btn" id="pfRun" onclick="PF.run()">查询</button>
     <button class="btn ghost" id="pfRefetch" onclick="PF.refetch()" title="忽略缓存，重新请求商智">重新计算</button>
     <button class="btn sec" id="pfReprice" onclick="PF.reprice()"
@@ -3685,8 +3720,10 @@ def profit_page(request: Request):
      与「分析报表」里的同一列完全同口径。</p>
   <p><b>净利</b> = 毛利 − CPS 花费（付款佣金）− 京准通花费（快车：智能投放 / 关键词 / 全站智能推广 + 全站营销）。
      两个花费都只读「花费一览」的本地缓存，本页不会额外抓取；缺失时会在上方提示，去对应页面抓一次即可。</p>
-  <p><b>只列本账号京准通有投放的商品</b>：行集由京准通决定，商智里有成交但本账号没投的商品不会出现在这张表里
-     （它属于投放它的那个账号）。本表「京准通花费」合计 = 该账号「京准通花费」页的合计。</p>
+  <p><b>商品范围开关（默认「全部商品」）</b>：「全部商品」列出本账号商智全部有成交的商品 + 本账号有京准通/CPS
+     花费的 SKU，包含没有投放广告的自然成交商品（成交件数合计 = 商智全店合计）；切到「仅投放 SKU」时只列
+     本账号京准通有投放的商品（商智里有成交但本账号没投的商品不列，它属于投放它的那个账号或没投广告）。
+     两种视图下「京准通花费」合计都等于该账号「京准通花费」页的合计。</p>
   <p><b>成交按 SKU 取</b>：成交件数、前台价、成交额是「这个 SKU 卖了多少」，不属于某个账号，
      所以会把两个账号的商智合成一张 SKU 表——本账号投的商品即使卖在另一个账号的店铺里，
      这里也能看到件数与毛利（悬停可看「成交账号」）。两个账号的商智都没有它时，才是 0 件数、毛利 0 的纯花费行。</p>
@@ -4184,9 +4221,9 @@ def api_profit_reprice(job: str | None = None, account: str | None = None,
 @app.get("/api/profit/export")
 def api_profit_export(job: str | None = None, account: str | None = None,
                       start: str | None = None, end: str | None = None,
-                      dim: str = "sku"):
+                      dim: str = "sku", scope: str = "all"):
     from urllib.parse import quote
-    got = _profit.export(job, account=account, start=start, end=end, dim=dim)
+    got = _profit.export(job, account=account, start=start, end=end, dim=dim, scope=scope)
     if not got:
         return JSONResponse({"ok": False, "error": "没有可导出的结果，请先查询一次"}, status_code=404)
     data, fname = got

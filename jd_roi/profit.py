@@ -14,8 +14,11 @@
     京准通花费   data/reports/paycomm_spend_<账号>_<区间>.json → rows[].jztCost
     净利         = 毛利 − CPS 花费 − 京准通花费
 
-账号归属以**京准通花费**为准（LOGIC_VERSION=7）：
-  - **行集**由京准通决定：本账号有投放的商品才出现在这张表里，商智里没投放的商品不列；
+账号归属以**京准通花费**为准（LOGIC_VERSION=8）：
+  - **两种行集**（页面开关切换，默认「全部商品」）：
+    · 全部商品（默认）：本账号商智全部有成交的商品 + 本账号有京准通/CPS 花费的 SKU，
+      包含没有投放广告的自然成交商品（成交件数合计 = 商智全店合计）；
+    · 仅投放 SKU：本账号在京准通有投放的商品才出现在这张表里，商智里没投放的商品不列。
   - **花费**记在投放账号，不按商智成交件数跨账号搬运；
   - **商智按 SKU 归集**：成交件数/成交额是「这个 SKU 卖了多少」，不属于某个账号，
     先把各账号的商智合成一张 SKU 表，再按 SKU 补到每张利润表里（可以从另一个账号取）。
@@ -49,7 +52,8 @@ BOARD_PAGE = "https://jzt.jd.com/jtk/#/data-board"
 #   5 = 花费口径升级（关键词精确 SKU、全站营销按实际投放 SKU 平分），需要重算
 #   6 = 全站智能推广按 SPU 生效 SKU 平分（黑名单除外），重算
 #   7 = 全站智能推广改按计划行 skuIdList（黑名单之后真正在投的 SKU），重算
-LOGIC_VERSION = 7
+#   8 = 新增「全部商品」视图（含未投放的自然成交 SKU），默认展示全店；「仅投放 SKU」保留旧口径
+LOGIC_VERSION = 8
 
 # (字段, 列名, 类型)；ratio 类在按品类汇总时不求和
 FIELDS = [
@@ -67,6 +71,30 @@ FIELDS = [
 # 按品类汇总时只加「可加的」：单价类（前台件单价/到手结算价/毛利每件）与比率不能求和
 RATIO_KEYS = {"frontPrice", "supply", "grossPerOrder", "netRate"}
 SUM_KEYS = ["qty", "arrival", "gross", "cpsCost", "jztCost", "net"]
+
+# 行集口径（页面开关，默认全部商品）：
+#   "all"   = 全部商品（商智全店成交 + 本账号有花费的 SKU）
+#   "spend" = 仅投放 SKU（本账号京准通有投放的 SKU，旧口径）
+SCOPES = ("all", "spend")
+
+
+def norm_scope(scope: str | None) -> str:
+    return "spend" if str(scope or "").strip().lower() == "spend" else "all"
+
+
+def block_rows(block: dict | None, scope: str = "all") -> list[dict]:
+    """取某账号表在指定口径下的行；老缓存没有 allRows 时退回 rows（不报错）。"""
+    blk = block or {}
+    if norm_scope(scope) == "spend":
+        return blk.get("rows") or []
+    return blk.get("allRows") or blk.get("rows") or []
+
+
+def block_totals(block: dict | None, scope: str = "all") -> dict:
+    blk = block or {}
+    if norm_scope(scope) == "spend":
+        return blk.get("totals") or {}
+    return blk.get("allTotals") or blk.get("totals") or {}
 
 
 def norm_range(start: str, end: str) -> tuple[str, str]:
@@ -321,9 +349,9 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
         by = {data.get("account") or "main": {"rows": data.get("rows") or [],
                                               "totals": data.get("totals") or {}}}
         data["byAccount"] = by
-    changed = 0
-    for acc, block in by.items():
-        rows = block.get("rows") or []
+    changed: set[tuple[str, object]] = set()
+
+    def _reprice_rows(acc: str, rows: list[dict]) -> None:
         for r in rows:
             qty = int(r.get("qty") or 0)
             amt = float(r.get("szAmt") or 0)
@@ -333,7 +361,7 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
             supply = float(cp.get("supply") or 0)
             gpo = float(cp.get("grossPerOrder") or 0)
             if r.get("supply") != round(supply, 2) or r.get("grossPerOrder") != round(gpo, 2):
-                changed += 1
+                changed.add((acc, r.get("skuId")))
             r["frontPrice"] = round(float(front or 0), 2)
             r["supply"] = round(supply, 2)
             r["grossPerOrder"] = round(gpo, 2)
@@ -341,12 +369,28 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
             r["arrival"] = round(qty * supply, 2) if (qty and supply > 0) else None
             r["gross"] = round(qty * gpo, 2)
             _recalc(r)
+
+    for acc, block in by.items():
+        rows = block.get("rows") or []
+        _reprice_rows(acc, rows)
         rows.sort(key=lambda x: -(x.get("gross") or 0))
         block["rows"] = rows
         block["totals"] = totals_of(rows)
+        rows_all = block.get("allRows")
+        if rows_all is not None and rows_all is not rows:
+            _reprice_rows(acc, rows_all)
+            rows_all.sort(key=lambda x: -(x.get("gross") or 0))
+            block["allRows"] = rows_all
+            block["allTotals"] = totals_of(rows_all)
+        else:
+            # 老缓存没有独立的 allRows：全部商品视图就是 rows，两者共用同一份
+            block["allRows"] = rows
+            block["allTotals"] = block["totals"]
         if acc == data.get("account"):
-            data["rows"] = rows
+            data["rows"] = block["rows"]
             data["totals"] = block["totals"]
+            data["allRows"] = block["allRows"]
+            data["allTotals"] = block["allTotals"]
     data["costSource"] = settings.COSTS_SOURCE
     data["costUpdatedAt"] = costs.get("updatedAt")
     # 成本表实际属于哪个区间就写哪个：接口回退整表时 _query 是空的，不能冒充本区间
@@ -360,10 +404,15 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
     data["notes"] = [n for n in (data.get("notes") or [])
                      if not str(n).startswith("成本口径：")
                      and "在 ERP 里查不到到手结算价" not in str(n)]
-    no_supply = sum(1 for b in by.values() for r in (b.get("rows") or [])
-                    if not r.get("arrival"))
-    if no_supply:
-        data["notes"].append(f"{no_supply} 个 SKU 在 ERP 里查不到到手结算价："
+    no_supply_ids = set()
+    for acc, b in by.items():
+        if acc == "all":
+            continue
+        for r in list(b.get("rows") or []) + list(b.get("allRows") or []):
+            if not r.get("arrival"):
+                no_supply_ids.add(r.get("skuId"))
+    if no_supply_ids:
+        data["notes"].append(f"{len(no_supply_ids)} 个 SKU 在 ERP 里查不到到手结算价："
                              f"到手金额留空、毛利按全店口径估算。")
     src = settings.COSTS_SOURCE or {}
     if src.get("kind") and src.get("kind") != "供货方接口":
@@ -375,7 +424,7 @@ def reprice_payload(data: dict, costs: dict, model: dict | None = None,
         data["notes"].append(
             f"{len(guard)} 个 SKU 的 ERP 单件成本异常（暴涨 3 倍以上或骤降一半），"
             f"已沿用最近一版正常成本：{info}。请让供货方核对最近几天的成本记录。")
-    return changed
+    return len(changed)
 
 
 
@@ -439,18 +488,16 @@ def totals_of(rows: list[dict]) -> dict:
             "noSupply": len(rows) - len(with_arr)}
 
 
-def merge_all_accounts(by_account: dict[str, dict]) -> dict:
-    """把各账号的利润表合成「全部账号」总览。
-
-    花费（京准通 / CPS）**相加**：一笔钱只有一个投放账号，不会重复；
-    成交件数、毛利按 **SKU 只取一份**：商智是一个 SKU 一份数据，同一 SKU 若两个账号都在投，
-    两张表里带的是同一份全额成交，直接相加会把毛利算两遍。
-    """
+def _merge_all_rows(by_account: dict[str, dict], key: str) -> list[dict]:
+    """把各账号某一口径（rows / allRows）的表按 SKU 合成一张总览表。"""
     merged: dict[int, dict] = {}
     for acc, block in (by_account or {}).items():
         if acc == "all":
             continue
-        for r in (block or {}).get("rows") or []:
+        src_rows = (block or {}).get(key)
+        if src_rows is None and key == "allRows":
+            src_rows = (block or {}).get("rows") or []      # 老缓存兜底
+        for r in src_rows or []:
             try:
                 sid = int(r.get("skuId"))
             except (TypeError, ValueError):
@@ -465,10 +512,10 @@ def merge_all_accounts(by_account: dict[str, dict]) -> dict:
             # 花费相加
             cur["cpsCost"] = round(float(cur.get("cpsCost") or 0) + float(r.get("cpsCost") or 0), 2)
             cur["jztCost"] = round(float(cur.get("jztCost") or 0) + float(r.get("jztCost") or 0), 2)
-            for key, field in (("accts", "accts"), ("spendAccts", "spendAccts")):
+            for kk, field in (("accts", "accts"), ("spendAccts", "spendAccts")):
                 for a in r.get(field) or []:
-                    if a not in cur[key]:
-                        cur[key].append(a)
+                    if a not in cur[kk]:
+                        cur[kk].append(a)
             # 成交/毛利：只保留一份（取件数大的那行，避免空行覆盖有成交的行）
             if int(r.get("qty") or 0) > int(cur.get("qty") or 0):
                 keep_cost = (cur["cpsCost"], cur["jztCost"])
@@ -484,7 +531,27 @@ def merge_all_accounts(by_account: dict[str, dict]) -> dict:
             r["category"] = catalog.category_of(r.get("itemName") or "")
         rows.append(r)
     rows.sort(key=lambda r: -float(r.get("gross") or 0))
-    return {"rows": rows, "totals": totals_of(rows), "label": "全部账号"}
+    return rows
+
+
+def merge_all_accounts(by_account: dict[str, dict]) -> dict:
+    """把各账号的利润表合成「全部账号」总览（两种口径都合）。
+
+    花费（京准通 / CPS）**相加**：一笔钱只有一个投放账号，不会重复；
+    成交件数、毛利按 **SKU 只取一份**：商智是一个 SKU 一份数据，同一 SKU 若两个账号都在投，
+    两张表里带的是同一份全额成交，直接相加会把毛利算两遍。
+    """
+    rows = _merge_all_rows(by_account, "rows")
+    out = {"rows": rows, "totals": totals_of(rows), "label": "全部账号"}
+    blocks = [(b or {}) for a, b in (by_account or {}).items() if a != "all"]
+    if any("allRows" in b for b in blocks):
+        rows_all = _merge_all_rows(by_account, "allRows")
+        out["allRows"] = rows_all
+        out["allTotals"] = totals_of(rows_all)
+    else:
+        out["allRows"] = rows
+        out["allTotals"] = out["totals"]
+    return out
 
 
 # ================================================================ 小工具
@@ -543,12 +610,28 @@ def merge_parts_rows(parts: list[tuple[dict, str]]) -> dict[str, dict]:
     by_account: dict[str, dict] = {}
     for acc in accs:
         merged: dict[int, dict] = {}
+        merged_all: dict[int, dict] = {}
+        all_ok = True
         for data, _ in parts:
-            for r in ((data.get("byAccount") or {}).get(acc) or {}).get("rows") or []:
+            blk = (data.get("byAccount") or {}).get(acc) or {}
+            for r in blk.get("rows") or []:
                 sid = int(r["skuId"])
                 merged[sid] = _merge_row(merged[sid], r) if sid in merged else dict(r)
+            if blk.get("allRows") is not None:
+                for r in blk.get("allRows") or []:
+                    sid = int(r["skuId"])
+                    merged_all[sid] = _merge_row(merged_all[sid], r) if sid in merged_all else dict(r)
+            else:
+                all_ok = False
         rows = sorted(merged.values(), key=lambda r: -(r.get("gross") or 0))
+        if all_ok:
+            rows_all = sorted(merged_all.values(), key=lambda r: -(r.get("gross") or 0))
+            all_totals = totals_of(rows_all)
+        else:
+            # 老缓存没有 allRows：全部商品视图沿用仅投放行，不丢数据也不报错
+            rows_all, all_totals = rows, totals_of(rows)
         by_account[acc] = {"rows": rows, "totals": totals_of(rows),
+                           "allRows": rows_all, "allTotals": all_totals,
                            "label": _acc_label(acc, parts)}
     return by_account
 
@@ -589,6 +672,10 @@ def stitched_payload(by_account: dict[str, dict], start: str, end: str,
         "accountLabel": " + ".join(b["label"] for b in by_account.values()),
         "start": start, "end": end,
         "rows": by_account[main_acc]["rows"], "totals": by_account[main_acc]["totals"],
+        "allRows": (by_account[main_acc].get("allRows")
+                    or by_account[main_acc]["rows"]),
+        "allTotals": (by_account[main_acc].get("allTotals")
+                      or by_account[main_acc]["totals"]),
         "byAccount": by_account, "owner": owner, "perAccount": per_account,
         "notes": [note or f"本次结果由 {len(picked)} 段本地缓存拼接（{piece_txt}），未请求商智；"
                           f"最早一段算于 {oldest}。要看最新数据请点「重新计算」。"],
@@ -716,17 +803,20 @@ class ProfitRunner:
             if data is not None:
                 when = data.get("savedAt") or data.get("finishedAt") or ""
                 busy = "，后台还有一个任务在跑，互不影响" if state.get("running") else ""
+                n_rows = len(data.get("allRows") or data.get("rows") or [])
                 out = {"running": False, "cached": True, "jobId": job, "error": None,
                        "account": data.get("account"),
                        "accounts": data.get("accounts") or [],
                        "range": [data.get("start"), data.get("end")],
-                       "total": len(data.get("rows") or []),
-                       "done": len(data.get("rows") or []),
+                       "total": n_rows,
+                       "done": n_rows,
                        "savedAt": data.get("savedAt"),
                        "finishedAt": data.get("finishedAt"),
                        "message": f"本次结果（{when}）{busy}"}
                 if with_rows:
                     out.update(rows=data.get("rows") or [], totals=data.get("totals") or {},
+                               allRows=data.get("allRows") or data.get("rows") or [],
+                               allTotals=data.get("allTotals") or data.get("totals") or {},
                                notes=data.get("notes") or [], merges=data.get("merges") or [],
                                byAccount=data.get("byAccount") or {},
                                accounts=data.get("accounts") or [])
@@ -735,6 +825,8 @@ class ProfitRunner:
         if with_rows and data:
             state["rows"] = data.get("rows") or []
             state["totals"] = data.get("totals") or {}
+            state["allRows"] = data.get("allRows") or data.get("rows") or []
+            state["allTotals"] = data.get("allTotals") or data.get("totals") or {}
             state["notes"] = data.get("notes") or []
             state["merges"] = data.get("merges") or []
             state["byAccount"] = data.get("byAccount") or {}
@@ -771,7 +863,7 @@ class ProfitRunner:
             data = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             return None
-        if not data.get("rows"):
+        if not (data.get("rows") or data.get("allRows")):
             return None
         if int(data.get("logicVersion") or 0) != LOGIC_VERSION:
             return None          # 旧口径算的缓存：当没命中，重算一次（文件保留不删）
@@ -783,23 +875,31 @@ class ProfitRunner:
         st = fp.stat()
         data["savedAt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
         by = data.get("byAccount") or {}
+
+        def _apply_block(blk: dict, account: str, label: str = "") -> None:
+            data["rows"] = blk.get("rows") or []
+            data["totals"] = blk.get("totals") or {}
+            data["allRows"] = blk.get("allRows") or data["rows"]
+            data["allTotals"] = blk.get("allTotals") or data["totals"]
+            data["account"] = account
+            if label:
+                data["accountLabel"] = label
+
         if key == "all":
             blk = by.get("all") or merge_all_accounts(by)
             if blk:
                 by["all"] = blk
                 data["byAccount"] = by
-                data["rows"] = blk.get("rows") or []
-                data["totals"] = blk.get("totals") or {}
-                data["account"] = "all"
-                data["accountLabel"] = "全部账号"
+                _apply_block(blk, "all", "全部账号")
         elif key in by:
             # 原地改，别用 dict(...) 复制：调用方（reprice）持有的可能是同一份对象的浅拷贝，
             # 复制会导致内存里的 totals 不更新，只有磁盘是新的
-            data["rows"] = by[key].get("rows") or []
-            data["totals"] = by[key].get("totals") or {}
-            data["account"] = key
-            data["accountLabel"] = by[key].get("label") or key
-        for r in data.get("rows") or []:
+            _apply_block(by[key], key, by[key].get("label") or key)
+        seen: set[int] = set()
+        for r in list(data.get("rows") or []) + list(data.get("allRows") or []):
+            if id(r) in seen:
+                continue
+            seen.add(id(r))
             if not r.get("category"):
                 r["category"] = catalog.category_of(r.get("itemName") or "")
         return data
@@ -865,7 +965,7 @@ class ProfitRunner:
         if not parts:
             return None
         by_account = merge_parts_rows(parts)
-        if not any(b["rows"] for b in by_account.values()):
+        if not any(b["rows"] or b.get("allRows") for b in by_account.values()):
             return None
         covered = picked[-1][1]
         return (stitched_payload(by_account, start, covered, picked, parts),
@@ -885,7 +985,7 @@ class ProfitRunner:
         if not parts:
             return None
         by_account = merge_parts_rows(parts)
-        if not any(b["rows"] for b in by_account.values()):
+        if not any(b["rows"] or b.get("allRows") for b in by_account.values()):
             return None
         # 各段缓存的成本口径可能不同：本地已有本区间的成本表就整表重算（只读文件，
         # 绝不在请求线程里发接口请求），没有就沿用原值并靠 payload 里的 costRange 说明
@@ -919,37 +1019,39 @@ class ProfitRunner:
                     if stitched:
                         job_id = stitched["jobId"]
                         self._results[job_id] = stitched
+                        n_rows = len(stitched.get("allRows") or stitched["rows"] or [])
                         if not running:
                             self._state.update(
                                 {"running": False, "cached": True, "jobId": job_id,
                                  "account": stitched["account"],
                                  "accounts": stitched["accounts"],
                                  "range": [start, end],
-                                 "total": len(stitched["rows"]),
-                                 "done": len(stitched["rows"]),
+                                 "total": n_rows,
+                                 "done": n_rows,
                                  "error": None, "finishedAt": settings.now_iso(),
                                  "message": "命中本地缓存拼接：" + " + ".join(stitched["pieces"])
                                             + "（未请求商智）"})
                         self._notify(after, stitched)
                         return {"ok": True, "cached": True, "stitched": True, "jobId": job_id,
                                 "pieces": stitched["pieces"], "savedAt": stitched.get("savedAt"),
-                                "rows": len(stitched["rows"]), "busy": running}
+                                "rows": n_rows, "busy": running}
                 if cached:
                     job_id = cached.get("jobId") or f"profit-cache-{key}-{start}_{end}"
                     cached["jobId"] = job_id
                     self._results[job_id] = cached
+                    n_rows = len(cached.get("allRows") or cached["rows"] or [])
                     if not running:
                         self._state.update({"running": False, "cached": True, "jobId": job_id,
                                             "account": key, "accounts": keys,
                                             "range": [start, end],
-                                            "total": len(cached["rows"]),
-                                            "done": len(cached["rows"]),
+                                            "total": n_rows,
+                                            "done": n_rows,
                                             "error": None, "finishedAt": settings.now_iso(),
                                             "message": f"命中本地缓存（{cached.get('savedAt')} 计算），"
                                                        f"需要最新数据请点「重新计算」"})
                     self._notify(after, cached)
                     return {"ok": True, "cached": True, "jobId": job_id,
-                            "savedAt": cached.get("savedAt"), "rows": len(cached["rows"]),
+                            "savedAt": cached.get("savedAt"), "rows": n_rows,
                             "busy": running}
             if running:
                 cur = self._state.get("range") or []
@@ -985,8 +1087,9 @@ class ProfitRunner:
 
     def export(self, job_id: str | None = None, account: str | None = None,
                start: str | None = None, end: str | None = None,
-               dim: str = "sku") -> tuple[bytes, str] | None:
-        data = self._payload(job_id, account, start, end)
+               dim: str = "sku", scope: str = "all") -> tuple[bytes, str] | None:
+        scope = norm_scope(scope)
+        data = self._payload(job_id, account, start, end, scope=scope)
         if data is None:
             latest = sorted((Path(settings.DATA_DIR) / "reports").glob("profit_*.json"),
                             key=lambda p: p.stat().st_mtime, reverse=True)
@@ -998,6 +1101,11 @@ class ProfitRunner:
         if not data:
             return None
         rows = data.get("rows") or []
+        totals = data.get("totals") or totals_of(rows)
+        scope_note = ("导出范围：全部商品（商智全店有成交商品 + 本账号有京准通/CPS 花费的 SKU）"
+                      if scope == "all" else
+                      "导出范围：仅本账号京准通有投放的 SKU")
+        notes = list(data.get("notes") or []) + [scope_note]
         if dim == "cat":
             keep = [c for c in catalog.aggregate(rows, SUM_KEYS)]
             keep.sort(key=lambda x: -(x.get("gross") or 0))
@@ -1005,28 +1113,32 @@ class ProfitRunner:
                         for c in keep]
             xlsx = build_xlsx(rows_cat, data["start"], data["end"],
                               data.get("accountLabel") or data.get("account"),
-                              totals=data.get("totals"), notes=data.get("notes"), dim="cat")
+                              totals=totals, notes=notes, dim="cat")
         else:
             xlsx = build_xlsx(rows, data["start"], data["end"],
                               data.get("accountLabel") or data.get("account"),
-                              totals=data.get("totals"), notes=data.get("notes"))
-        suffix = "_品类" if dim == "cat" else ""
-        return xlsx, f"月度利润{suffix}_{data.get('account')}_{data['start']}_{data['end']}.xlsx"
-
+                              totals=totals, notes=notes)
+        suffix = ("_品类" if dim == "cat" else "")
+        scope_txt = "_全店" if scope == "all" else "_仅投放SKU"
+        return xlsx, f"月度利润{suffix}{scope_txt}_{data.get('account')}_{data['start']}_{data['end']}.xlsx"
 
     def _payload(self, job_id: str | None = None, account: str | None = None,
-                 start: str | None = None, end: str | None = None) -> dict | None:
+                 start: str | None = None, end: str | None = None,
+                 scope: str = "spend") -> dict | None:
         data = self._results.get(job_id or "") or None
         if data is None and account and start and end:
             data = self.load_cached(account, start, end)
-        if data and account == "all":
-            blk = (data.get("byAccount") or {}).get("all")
+        if data and account:
+            blk = (data.get("byAccount") or {}).get(account)
             if blk:
                 data = dict(data)
-                data["rows"] = blk.get("rows") or []
-                data["totals"] = blk.get("totals") or {}
-                data["account"] = "all"
-                data["accountLabel"] = "全部账号"
+                data["rows"] = block_rows(blk, scope)
+                data["totals"] = block_totals(blk, scope)
+                data["allRows"] = blk.get("allRows") or blk.get("rows") or []
+                data["allTotals"] = blk.get("allTotals") or blk.get("totals") or {}
+                data["account"] = account
+                data["accountLabel"] = blk.get("label") or (
+                    "全部账号" if account == "all" else account)
         return data
 
     @staticmethod
@@ -1126,7 +1238,8 @@ class ProfitRunner:
         merged["account"] = payload.get("account") or merged["account"]
         merged["accounts"] = payload.get("accounts") or merged["accounts"]
         # 尾段一行都没有（最常见就是选到了今天）：说明清楚，别让人以为整月算完了
-        if not any(b.get("rows") for b in (payload.get("byAccount") or {}).values()):
+        if not any(b.get("rows") or b.get("allRows")
+                   for b in (payload.get("byAccount") or {}).values()):
             merged["tailEmpty"] = list(tail_span)
             merged["notes"].append(
                 f"断点之后 {tail_span[0]} ~ {tail_span[1]} 还没出数"
@@ -1289,46 +1402,68 @@ class ProfitRunner:
             # 同一 SKU 只有卖它的那个店铺有成交，所以按 skuId 天然唯一。
             sz_by_sku = merge_sz_by_sku(sz_parts)
 
-            # 行集只看京准通：本账号**有投放**的商品才出现在这张表里（商智没投放的商品不列）。
+            # 两种行集：
+            #   parts     =「仅投放 SKU」：本账号**有投放**的商品才进表（旧口径）；
+            #   parts_all =「全部商品」（默认）：本账号商智全部有成交的商品 + 本账号有花费的 SKU
+            #               （含没有投放广告的自然成交商品）。
             # 成交件数/前台价再从全局商智按 SKU 补——SKU 在别家店铺卖，就取那家的数据。
-            parts = {}
+            parts: dict[str, dict] = {}
+            parts_all: dict[str, dict] = {}
             no_spend: list[str] = []
             for account in done_accounts:
                 keys = set((jzt_parts.get(account) or {}).keys())
                 cps_all = cps_parts.get(account) or {}
-                has_spend = (any(float(v or 0) > 0 for v in (jzt_parts.get(account) or {}).values())
+                jzt_acc = jzt_parts.get(account) or {}
+                has_spend = (any(float(v or 0) > 0 for v in jzt_acc.values())
                              or any(float(v or 0) > 0 for v in cps_all.values()))
                 if not has_spend:
                     # 这个账号区间内没有任何广告花费：利润表按商智全部成交商品列出（净利=毛利），
-                    # 否则「行集只看京准通」会让一个纯自然成交的账号显示空表。
+                    # 否则「仅投放 SKU」会让一个纯自然成交的账号显示空表。
                     no_spend.append(account)
-                    parts[account] = collect(list(sz_parts.get(account) or []), {}, {},
-                                             names=names_parts.get(account) or {},
-                                             accounts=[account])
+                    p = collect(list(sz_parts.get(account) or []), {}, {},
+                                names=names_parts.get(account) or {},
+                                accounts=[account])
+                    parts[account] = p
+                    parts_all[account] = p
                     continue
                 cps_used = {k: v for k, v in cps_all.items() if k in keys}
-                sz_used = [r for r in (sz_parts.get(account) or []) if sz_sku(r) in keys]
-                parts[account] = collect(sz_used, cps_used, jzt_parts.get(account) or {},
+                sz_list = list(sz_parts.get(account) or [])
+                sz_used = [r for r in sz_list if sz_sku(r) in keys]
+                parts[account] = collect(sz_used, cps_used, jzt_acc,
                                          names=names_parts.get(account) or {}, accounts=[account])
+                # 全店视图：本账号商智全部有成交商品 + 本账号京准通花费 SKU；
+                # CPS 只挂在这些 SKU 上（别的店在卖的 CPS-only SKU 不搬进来，免得把别家件数算进本店）
+                sz_keys = {sz_sku(r) for r in sz_list if sz_sku(r)}
+                keep_keys = keys | sz_keys
+                cps_all_used = {k: v for k, v in cps_all.items()
+                                if k in keep_keys and float(v or 0)}
+                parts_all[account] = collect(sz_list, cps_all_used, jzt_acc,
+                                             names=names_parts.get(account) or {},
+                                             accounts=[account])
             for account in no_spend:
                 notes.append(f"{settings.get_account(account).get('label') or account}：该区间没有任何"
                              f"京准通/CPS 花费，本表按商智全部成交商品列出（净利 = 毛利）。")
 
-            filled = 0
-            for account in done_accounts:
-                for sid, c in (parts.get(account) or {}).items():
-                    if int(c.get("qty") or 0) > 0 or float(c.get("szAmt") or 0) > 0:
-                        continue
-                    src = sz_by_sku.get(int(sid))
-                    if not src:
-                        continue          # 两个账号的商智都没有它，才是真的没成交
-                    c["qty"] = int(src["qty"])
-                    c["szAmt"] = float(src["amt"])
-                    if not c.get("itemName"):
-                        c["itemName"] = src.get("name") or ""
-                    if src["acc"] and src["acc"] not in (c.get("accts") or []):
-                        c.setdefault("accts", []).append(src["acc"])
-                    filled += 1
+            def _fill_from_other_accounts(target: dict[str, dict]) -> int:
+                n = 0
+                for acc in done_accounts:
+                    for sid, c in (target.get(acc) or {}).items():
+                        if int(c.get("qty") or 0) > 0 or float(c.get("szAmt") or 0) > 0:
+                            continue
+                        src = sz_by_sku.get(int(sid))
+                        if not src:
+                            continue      # 所有账号的商智都没有它，才是真的没成交
+                        c["qty"] = int(src["qty"])
+                        c["szAmt"] = float(src["amt"])
+                        if not c.get("itemName"):
+                            c["itemName"] = src.get("name") or ""
+                        if src["acc"] and src["acc"] not in (c.get("accts") or []):
+                            c.setdefault("accts", []).append(src["acc"])
+                        n += 1
+                return n
+
+            filled = _fill_from_other_accounts(parts)
+            _fill_from_other_accounts(parts_all)
             if filled:
                 notes.append(f"{filled} 个 SKU 的商智成交取自另一个账号（商智按 SKU 归集，"
                              f"不跟着账号走）：件数/前台价/毛利都按卖出它的那个店铺补全，"
@@ -1370,7 +1505,9 @@ class ProfitRunner:
             by_account: dict[str, dict] = {}
             for acc in done_accounts:
                 rows = rows_for_account(parts, attributed, acc, costs=costs)
+                rows_all = rows_for_account(parts_all, attributed, acc, costs=costs)
                 by_account[acc] = {"rows": rows, "totals": totals_of(rows),
+                                   "allRows": rows_all, "allTotals": totals_of(rows_all),
                                    "label": settings.get_account(acc).get("label") or acc}
             # 「全部账号」总览：花费相加、成交/毛利按 SKU 只取一份（避免同一笔成交算两遍）
             if len(by_account) > 1:
@@ -1378,7 +1515,9 @@ class ProfitRunner:
             main_acc = "all" if "all" in by_account else done_accounts[0]
             rows = by_account[main_acc]["rows"]
             totals = by_account[main_acc]["totals"]
-            if not any(b["rows"] for b in by_account.values()):
+            all_rows = by_account[main_acc].get("allRows") or rows
+            all_totals = by_account[main_acc].get("allTotals") or totals
+            if not any(b["rows"] or b.get("allRows") for b in by_account.values()):
                 if not prefix:
                     raise RuntimeError("该区间没有任何成交/花费数据（商智可能还没出数，或区间选到了今天）")
                 # 断点续抓的尾段经常就是「今天」，商智和花费都还没结算。
@@ -1388,6 +1527,7 @@ class ProfitRunner:
                          "logicVersion": LOGIC_VERSION,
                          "accountLabel": " + ".join(b["label"] for b in by_account.values()),
                          "start": start, "end": end, "rows": [], "totals": totals_of([]),
+                         "allRows": [], "allTotals": totals_of([]),
                          "byAccount": by_account, "owner": {}, "perAccount": per_acc,
                          "notes": notes, "costSource": settings.COSTS_SOURCE,
                          "finishedAt": settings.now_iso()}
@@ -1405,18 +1545,28 @@ class ProfitRunner:
                                  for a in done_accounts)
             notes.append(f"京准通花费按投放账号归集（谁投的算谁的，不跨账号搬运）："
                          f"{spend_txt} 元。该数应等于各账号「京准通花费」页的合计。")
-            notes.append("表里只列本账号京准通有投放的商品（整月没有任何花费的账号例外，"
-                         "按商智全部成交商品列出）；CPS 佣金也只算这些商品的，"
-                         "账号全部佣金看「CPS 花费」页。")
+            notes.append("「全部商品」（默认）列出本账号商智全部有成交的商品 + 本账号有京准通/CPS 花费的"
+                         "SKU（含没有投放广告的自然成交商品，成交件数合计 = 商智全店合计）；"
+                         "切到「仅投放 SKU」只列本账号京准通有投放的商品（整月没有任何花费的账号"
+                         "仍按商智全部成交商品列出）。广告花费始终只记在投放账号。")
             for acc in done_accounts:
                 total_cps = round(sum((cps_parts.get(acc) or {}).values()), 2)
-                used_cps = round(sum(float(r.get("cpsCost") or 0)
-                                     for r in by_account[acc]["rows"]), 2)
-                rest = round(total_cps - used_cps, 2)
+                used_all = round(sum(float(r.get("cpsCost") or 0)
+                                     for r in by_account[acc].get("allRows") or []), 2)
+                used_sp = round(sum(float(r.get("cpsCost") or 0)
+                                    for r in by_account[acc]["rows"]), 2)
+                rest = round(total_cps - used_all, 2)
                 if abs(rest) >= 0.01:
                     notes.append(f"{by_account[acc]['label']}：CPS 佣金合计 {total_cps:,.2f} 元，"
-                                 f"其中 {used_cps:,.2f} 元落在本表商品上，"
-                                 f"另外 {rest:,.2f} 元在所投商品之外的 SKU 上（不在这张表里）。")
+                                 f"「全部商品」视图计入 {used_all:,.2f} 元，另外 {rest:,.2f} 元"
+                                 f"在不属于本店商智成交的 SKU 上（可能在别的店铺成交或未归因）；"
+                                 f"「仅投放 SKU」视图只计入所投商品的 {used_sp:,.2f} 元"
+                                 f"（账号全部佣金看「CPS 花费」页）。")
+                elif abs(total_cps - used_sp) >= 0.01:
+                    notes.append(f"{by_account[acc]['label']}：CPS 佣金合计 {total_cps:,.2f} 元，"
+                                 f"全部计入「全部商品」视图；「仅投放 SKU」视图只计入所投商品的 "
+                                 f"{used_sp:,.2f} 元（另外 {round(total_cps - used_sp, 2):,.2f} 元"
+                                 f"在未投放/未归因商品上）。")
             for acc in done_accounts:
                 only = [r for r in by_account[acc]["rows"]
                         if not r.get("qty") and (r.get("jztCost") or r.get("cpsCost"))]
@@ -1430,10 +1580,15 @@ class ProfitRunner:
             if shared:
                 notes.append(f"{len(shared)} 个 SKU 两个账号都在投，各自只记自己花的那份。")
 
-            no_supply = sum(1 for b in by_account.values() for r in b["rows"] if not r.get("arrival"))
+            no_supply_ids = {
+                r.get("skuId") for acc in done_accounts
+                for r in (by_account[acc].get("allRows") or by_account[acc]["rows"])
+                if not r.get("arrival")}
+            no_supply = len(no_supply_ids)
             if no_supply:
                 notes.append(f"{no_supply} 个 SKU 在 ERP 里查不到到手结算价：到手金额留空、"
-                             f"毛利按全店口径估算，净利率只按有到手结算价的 SKU 计算。")
+                             f"毛利按全店口径估算，净利率只按有到手结算价的 SKU 计算"
+                             f"（「仅投放 SKU」视图也用同一份成本口径）。")
             src = settings.COSTS_SOURCE or {}
             if src and src.get("kind") and src.get("kind") != "供货方接口":
                 notes.append(f"成本口径：{src.get('kind')}（{src.get('detail')}）")
@@ -1445,7 +1600,9 @@ class ProfitRunner:
             payload = {"jobId": job_id, "account": main_acc, "accounts": done_accounts,
                        "logicVersion": LOGIC_VERSION,
                        "accountLabel": label, "start": start, "end": end,
-                       "rows": rows, "totals": totals, "byAccount": by_account,
+                       "rows": rows, "totals": totals,
+                       "allRows": all_rows, "allTotals": all_totals,
+                       "byAccount": by_account,
                        "owner": {str(k): ",".join(v.get("owners") or [])
                                  for k, v in attributed.items() if v.get("owners")},
                        "notes": notes, "finishedAt": settings.now_iso(),
