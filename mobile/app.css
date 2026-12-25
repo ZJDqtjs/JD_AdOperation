@@ -148,7 +148,7 @@ body.ptr-pushing main{transform:translateY(var(--ptr-push,0px))}
 .ptr.loading .ptr-ring{display:block}
 .ptr.loading .ptr-icon{--ptr-scale:1;animation:ptrspin .7s linear infinite}
 .chip{
-  flex:none;height:29px;padding:0 13px;border-radius:999px;
+  flex:none;height:29px;padding:0 11px;border-radius:999px;
   border:1px solid var(--hair);background:var(--card);color:var(--muted);
   font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;
   display:inline-flex;align-items:center;gap:5px;

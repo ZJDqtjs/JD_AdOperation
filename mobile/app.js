@@ -256,7 +256,7 @@
     home: ['d1', 'd3', 'd7', 'd30', 'mtd'],
     ads: ['d1', 'd3', 'd7', 'd30', 'mtd'],
     profit: ['lm', 'lm2', 'mtd', 'd30', 'custom'],
-    price: ['d1', 'd3', 'd7', 'd30', 'mtd'],
+    price: ['rt', 'd1', 'd3', 'd7', 'd30', 'mtd'],
     // 活动页有「今日实时」：团长的实时数据是当天抓的，和广告/商品的分日口径不同
     activity: ['rt', 'd1', 'd7', 'd30', 'mtd'],
   };
@@ -297,8 +297,9 @@
     };
     if (!S.viewRanges.profit) S.viewRanges.profit = 'mtd';
     if (!S.viewRanges.activity) S.viewRanges.activity = 'rt';
-    // 默认区间：概览/广告/价格用近 7 天（一天的数据看不出趋势），活动用今日实时
-    const DEF = { home: 'd7', ads: 'd7', price: 'd7', profit: 'mtd', activity: 'rt' };
+    // 默认区间：概览/广告用近 7 天（一天的数据看不出趋势）；价格页默认**今天**
+    // （看价就是要看此刻的到手价）；活动用今日实时；利润按自然月
+    const DEF = { home: 'd7', ads: 'd7', price: 'rt', profit: 'mtd', activity: 'rt' };
     Object.keys(DEF).forEach((v) => {
       if (!S.viewRanges[v]) S.viewRanges[v] = DEF[v];
     });
@@ -311,7 +312,10 @@
     const cur = S.viewRanges[S.view];
     box.innerHTML = keys.map((k) => {
       const r = S.ranges[k];
-      const label = k === 'custom' ? '自定义区间' : (r ? r.label : k);
+      // rt 在活动页叫「今日实时」（团长实时是当天抓的），在价格页叫「今天」
+      // （价格就是要看此刻的到手价）
+      let label = k === 'custom' ? '自定义区间' : (r ? r.label : k);
+      if (k === 'rt' && S.view !== 'activity') label = '今天';
       const on = k === cur ? ' on' : '';
       return '<button class="chip' + on + '" type="button" data-range="' + k + '">' +
         esc(label) + '</button>';
@@ -944,7 +948,7 @@
         h += '<div class="row">' +
           (s.img ? '<img class="thumb" loading="lazy" src="' + esc(s.img) + '" alt="">' : '') +
           '<div class="grow">' +
-          '<div class="t">' + esc(short(s.name, 20)) + '</div>' +
+          '<div class="t">' + esc(s.shortName || short(s.name, 20)) + '</div>' +
           '<div class="s">SKU ' + esc(s.skuId) + ' · ' + esc(s.ptLabel || '') +
           ' · ' + esc(s.accountLabel || '') + '</div>' +
           '<div class="badgeRow">' +
@@ -1050,6 +1054,7 @@
         const eff = (s.effectiveStart ? md(s.effectiveStart) : '') +
           (s.effectiveEnd ? '~' + md(s.effectiveEnd) : '');
         h += '<div class="row" data-act-sku="' + esc(s.skuId) + '" data-act-acct="' + esc(s.account) + '">' +
+          (s.img ? '<img class="thumb" loading="lazy" src="' + esc(s.img) + '" alt="">' : '') +
           '<div class="grow">' +
           '<div class="t">' + esc(s.shortName || s.name || s.skuId) + '</div>' +
           '<div class="s">' + esc(s.skuId) + ' · ' +
@@ -1167,8 +1172,8 @@
       kpi(srcName || '最新价', price == null ? '—' : '¥' + price.toFixed(2)) +
       kpi('均价', num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) +
       kpi('涨跌', ch == null ? '—' : pct(ch)) + '</div>';
-    h += '<div class="card"><div class="card-h"><h3>价格走势</h3><span class="sub">' +
-      esc(r.latestDay || '') + '</span></div><div class="card-b">' +
+    h += '<div class="card"><div class="card-h"><h3>价格走势</h3><span class="sub" id="phSub">' +
+      esc(r.latestDay || '') + '</span></div><div class="card-b" id="phChart">' +
       lineChart(r.spark, (S.data.price && S.data.price.days) || []) + '</div></div>';
     h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
       '<div class="r"><span class="k">最高价</span><span class="v">¥' +
@@ -1192,6 +1197,28 @@
         'href="' + esc(r.url) + '" target="_blank" rel="noopener">在京东打开商品页</a>';
     }
     openSheet(short(r.name, 16) || '商品详情', h);
+    // 价格页默认只看「今天」，区间里只有一天、画不出走势。
+    // 抽屉里单独拉一段 30 天历史当参照（按需拉，不拖累列表页）。
+    loadPriceHistory(r.skuId);
+  }
+
+  async function loadPriceHistory(skuId) {
+    if (!skuId) return;
+    const chart = $('#phChart');
+    const sub = $('#phSub');
+    if (!chart) return;
+    try {
+      const d = await api('/mobile/price/history', {
+        account: S.account === 'all' ? '' : S.account, skuId: skuId, days: 30,
+      });
+      if (!d || !d.ok || !d.found || !(d.spark || []).length) return;
+      const sp = d.spark.filter((x) => x != null);
+      if (sp.length < 2) return;
+      chart.innerHTML = lineChart(d.spark, d.days || []);
+      if (sub) sub.textContent = '近 ' + (d.days || []).length + ' 天';
+    } catch (e) {
+      /* 历史拉不到就保留原样，不打断抽屉 */
+    }
   }
 
   function skuSheet(skuId, account) {

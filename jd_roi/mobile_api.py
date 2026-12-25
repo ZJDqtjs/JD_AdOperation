@@ -741,6 +741,44 @@ def _activity_payload(account: str, start: str, end: str, limit: int) -> dict:
     }
 
 
+def _price_history(account: str, sku_id: str, days: int = 30) -> dict:
+    """单个 SKU 最近 N 天的前台价走势（给价格详情抽屉用）。
+
+    价格页默认看「今天」，那时列表里的走势只有一个点、看不出趋势。
+    抽屉里单独拉一段历史当参照 —— 按需拉，不给列表页加负担。
+    """
+    keys = [a["key"] for a in settings.ad_accounts()]
+    acc = account or settings.MAIN_ACCOUNT
+    if acc != "all" and acc not in keys:
+        acc = settings.MAIN_ACCOUNT
+    end = ds.today()
+    start = end - dt.timedelta(days=max(int(days or 30), 2) - 1)
+    try:
+        data = pricewatch.build(acc, start.isoformat(), end.isoformat())
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    row = None
+    for r in (data.get("rows") or []):
+        if str(r.get("skuId")) == str(sku_id):
+            row = r
+            break
+    if not row:
+        return {"ok": True, "found": False, "days": [], "spark": []}
+    return {
+        "ok": True,
+        "found": True,
+        "skuId": str(sku_id),
+        "name": row.get("itemName") or "",
+        "days": list(data.get("days") or []),
+        "spark": list(row.get("spark") or []),
+        "priceAvg": row.get("priceAvg"),
+        "priceMin": row.get("priceMin"),
+        "priceMax": row.get("priceMax"),
+        "changePct": row.get("changePct"),
+        "change": row.get("change"),
+    }
+
+
 # ================================================================ 常规推广
 # 全店推广(planType=1) + 单品计划(planType=12)：非团长的常规低佣金渠道。
 # 与桌面端 activity_ui 的「常规推广」页签同源同口径 —— 但**不并入**团长招商
@@ -774,6 +812,14 @@ def _reg_ratios(m: dict) -> dict:
         "payCommRate": round(m.get("payCommAmount", 0) / m.get("fiGmv", 0) * 100, 2)
         if m.get("fiGmv") else 0.0,
     }
+
+
+def _reg_short_name(name: str) -> str:
+    """商品短名（品牌+品名+规格），与桌面端 report2._short_name 同一套规则。"""
+    try:
+        return report2._short_name(name) or ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _regular_payload(account: str, start: str, end: str, limit: int) -> dict:
@@ -859,6 +905,9 @@ def _regular_payload(account: str, start: str, end: str, limit: int) -> dict:
                 "account": ak, "accountLabel": labels.get(ak, ak),
                 "skuId": sid, "pt": pt, "ptLabel": _REG_LABELS.get(pt, pt),
                 "name": str(rr.get("skuName") or sku_names.get(sid) or sid),
+                # 短名与桌面端 report2._short_name 一致（桌面端商品单元格：
+                # 缩略图 + 精简短名称），别用整截长名
+                "shortName": _reg_short_name(rr.get("skuName") or sku_names.get(sid) or sid),
                 "img": sku_imgs.get(sid) or "",
                 "orders": int(_f(rr.get("orderCnt"))),
                 "qty": None,
@@ -877,6 +926,8 @@ def _regular_payload(account: str, start: str, end: str, limit: int) -> dict:
                         "account": ak, "accountLabel": labels.get(ak, ak),
                         "skuId": str(sid), "pt": pt, "ptLabel": _REG_LABELS.get(pt, pt),
                         "name": info.get("name") or sku_names.get(str(sid)) or str(sid),
+                        "shortName": _reg_short_name(info.get("name")
+                                                    or sku_names.get(str(sid)) or str(sid)),
                         "img": sku_imgs.get(str(sid)) or "",
                         "orders": orders,
                         "qty": int(_f(info.get("qty"))),
@@ -1111,6 +1162,14 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
     out: list[dict] = []
     today_iso = _today().isoformat()
     is_today = (start == end == today_iso)
+    # 商品缩略图（桌面端 _prod_cell 同样用这份）—— 列表里跟常规推广保持一致，
+    # 有图有短名，手机上一眼能认出是哪个商品
+    sku_imgs: dict = {}
+    try:
+        from . import activity_ui
+        sku_imgs = (activity_ui._act_sku_meta(keys).get("imgs") or {})
+    except Exception:  # noqa: BLE001
+        pass
     for (ak, sid) in cands:
         recs = sku_signups.get((ak, sid)) or []
         dbm = db_sum.get((ak, sid))
@@ -1270,6 +1329,7 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             "skuId": sid,
             "name": name,
             "shortName": short or name[:12],
+            "img": sku_imgs.get(str(sid)) or "",
             "src": src,
             "days": days_n,
             "clicks": clicks,
@@ -1633,6 +1693,14 @@ def register(app) -> None:
         data = _price_payload(account, s, e, _clamp(limit))
         if not data.get("ok"):
             return JSONResponse(data, status_code=400)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/price/history")
+    def mobile_price_history(account: str = "", skuId: str = "", days: int = 30):
+        """单个 SKU 最近 N 天前台价（价格详情抽屉按需拉）。"""
+        if not skuId:
+            return JSONResponse({"ok": False, "error": "缺少 skuId"}, status_code=400)
+        data = _price_history(account, skuId, days)
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mobile/activity")
