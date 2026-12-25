@@ -164,9 +164,34 @@ Web 页面（FastAPI） + 自包含 HTML 报表 + Excel 回填
 | `/pop` | POP 店订单统计与发货 Excel 导出 |
 | `/cache` | 本地缓存查看与单条删除 |
 | `/login` | 扫码/密码登录、账号顺序与主账号设置 |
+| `/phone` | **移动端 PWA**（手机上加到桌面即可全屏打开）：概览 / 广告 / 利润 / 价格 / 活动 五个页签 |
 | `/api/docs` | FastAPI 自动生成的 API 文档 |
 
 区间报表以所选区间为最新一期，自动向前取两个**等长**区间做环比。看绝对效率用 7–14 天（受归因延迟影响小），看即时反应用 1–3 天。
+
+### 4.1 移动端 PWA（`/phone`）
+
+给手机用的**只读驾驶舱**，不是把桌面端塞进窄屏：
+
+| 页签 | 内容 |
+|---|---|
+| 概览 | 花费 / 成交额 / ROI / 订单 + 环比、**保本线/放量线结论条**、逐日走势、待处理预警、利润·价格·活动速览 |
+| 广告效果 | 12 项广告指标、逐日走势、账号对比、计划榜与商品榜；**每个 SKU 标自己的保本线**，低于保本 = 花钱买亏，高于放量线 = 可加投 |
+| 月度利润 | **上月 / 上上月 / 本月 / 自定义区间**；净利 / 净利率 / 毛利 / 花费、SKU 净利榜；**「只看亏损」**一按就把亏得最狠的顶到最前 |
+| SKU 前台价 | 涨跌家数、**短名称（与桌面端同一套分词）+ 名称/SKU 搜索**、供货价 / 优惠券 / 秒杀标签；点开抽屉看完整价格曲线 |
+| 团长活动 | **今日实时**区间、总览（订单/GMV/费用/团长）、**SKU 效果列表**（出单量、团长、佣金、服务费、生效期）、点开看报名明细 |
+
+实现要点：
+
+- 静态资源在仓库根的 `mobile/`，容器里 bind mount 到 `/app/mobile`；接口在 `jd_roi/mobile_api.py`（`/api/mobile/*`）。
+- 图表全部自绘 SVG，**不加载桌面端那 1MB 的 ECharts** —— 手机弱网下这是最省的一笔。
+- 数字口径与桌面端报表一致：同一套 `dailystore` 按天聚合，两边对得上。
+- **保本线复用桌面端 `analyze2.sku_cost_of`**（前台件单价 ÷ ERP 毛利 → 毛利率 → 保本 ROI = 1/毛利率，放量线 = 保本 × 1.25）。没有保本线的 ROI 只是个数字，有了它才知道该不该加投。
+- `/api/mobile/*` **只读**，任何接口都不会触发抓取；只有「计算本期利润」按钮会显式调桌面端已有的 `/api/profit/run`（会跑浏览器抓数，界面上有说明）。
+- **利润区间**：自然月口径（本月=1 号~最新数据日，上月/上上月到月末）。命中顺序 = 精确缓存 → 相邻段拼接 → 覆盖段 → 同起点短段，每次都回显**实际**数据区间；和所选不一致时区间条转黄提示。
+- 活动页的「出单量」用数据看板 SKU 级 `orderCnt`（与桌面「商品效果」同源），成交额用支付口径 `fiOrderGmv`；团长是**列表**（一个 SKU 可能同时被多个团长报名），列表行显示当期生效团长（按天裁定，佣金+服务费最高者胜），抽屉里列全部报名。
+- 反代到子路径时（`X-Forwarded-Prefix`）也能用：页面用相对路径，`/phone` → `/phone/` 的重定向会带上前缀。
+- Service Worker 对外壳（html/css/js）走 network-first：改了代码刷新即可生效，不用等缓存过期。
 
 ---
 
@@ -178,6 +203,8 @@ curl $BASE/healthz
 curl $BASE/api/status
 curl $BASE/api/coverage
 curl "$BASE/api/analysis?start=2026-10-01&end=2026-10-03"
+curl "$BASE/api/mobile/overview?account=all&days=7"
+curl "$BASE/api/mobile/ads?account=main&start=2026-10-01&end=2026-10-03"
 curl -X POST "$BASE/api/run?start=2026-10-01&end=2026-10-03&force=1"
 curl -X POST "$BASE/api/login/check?account=main&force=1"
 ```
@@ -198,6 +225,10 @@ docker restart jd-roi
 ```
 
 ⚠️ 线上容器的环境变量里有 `JD_COSTS_TOKEN`、`LLM_API_KEY` 等敏感值，而仓库根没有 `.env`。**不要对已有容器执行 `docker compose up` 重建**，否则这些变量会变空、登录与成本接口失效。需要改 compose 配置时先把真实值写进 `.env`（已在 `.gitignore`），或显式注入环境变量。
+
+> 目标机 `/opt/jd-roi/.env` 是存在的（`docker compose` 从这里读），所以在那台机器上 `docker compose up -d` 重建是安全的；上面的警告针对的是在**仓库目录**里误跑 compose 的情况。
+>
+> 移动端的静态资源靠 bind mount 挂进容器（`./JD_AdOperation/mobile:/app/mobile:ro`，写在 `/opt/jd-roi/docker-compose.override.yml`）。**改了 `mobile/` 里的文件不需要重启**，浏览器直接刷新即可；只有改了 `jd_roi/` 里的 Python 才要 `docker restart jd-roi`。
 
 ### 镜像更新（新增依赖或基础环境变更）
 

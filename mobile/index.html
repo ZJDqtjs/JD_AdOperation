@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>京东广告运营 · 移动版</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
+<meta name="description" content="京东广告运营移动版：广告效果、月度利润、SKU 前台价、团长活动">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="广告运营">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<!-- ══════════════════════════════════════════ 顶栏 -->
+<header class="top" id="top">
+  <div class="top-row">
+    <div class="top-title">
+      <svg class="spike" viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="2.5" stroke-linecap="round" fill="none"><path d="M12 2.6v18.8M2.6 12h18.8M5.4 5.4l13.2 13.2M18.6 5.4L5.4 18.6"/></g></svg>
+      <span id="pageTitle">概览</span>
+    </div>
+    <div class="top-actions">
+      <button class="picker" id="acctBtn" type="button" aria-haspopup="true">
+        <span id="acctLabel">全部账号</span>
+        <svg class="caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="refreshBtn" type="button" aria-label="刷新">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-1.2 5.4M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="chips" id="rangeChips" role="tablist" aria-label="时间区间"></div>
+</header>
+
+<!-- ══════════════════════════════════════════ 下拉刷新指示器 -->
+<div class="ptr" id="ptr" aria-hidden="true">
+  <div class="ptr-icon">
+    <svg class="ptr-arrow" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 4.5v15M5.5 13l6.5 6.5L18.5 13"/>
+    </svg>
+    <div class="ptr-ring"></div>
+  </div>
+  <span class="ptr-text" id="ptrText">下拉刷新</span>
+</div>
+
+<!-- ══════════════════════════════════════════ 主体 -->
+<main id="main">
+
+  <!-- ───────────── 概览 ───────────── -->
+  <section class="view" id="view-home">
+    <div class="wrap" id="homeWrap"></div>
+  </section>
+
+  <!-- ───────────── 广告 ───────────── -->
+  <section class="view" id="view-ads" hidden>
+    <div class="wrap" id="adsWrap"></div>
+  </section>
+
+  <!-- ───────────── 利润 ───────────── -->
+  <section class="view" id="view-profit" hidden>
+    <div class="wrap" id="profitWrap"></div>
+  </section>
+
+  <!-- ───────────── 价格 ───────────── -->
+  <section class="view" id="view-price" hidden>
+    <div class="wrap" id="priceWrap"></div>
+  </section>
+
+  <!-- ───────────── 活动 ───────────── -->
+  <section class="view" id="view-activity" hidden>
+    <div class="wrap" id="activityWrap"></div>
+  </section>
+
+</main>
+
+<!-- ══════════════════════════════════════════ 底部导航 -->
+<nav class="tabbar" id="tabbar" aria-label="主导航">
+  <button class="tab on" data-view="home" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>概览</span>
+  </button>
+  <button class="tab" data-view="ads" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V9m5 10V5m5 14v-7m5 7V8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+    <span>广告</span>
+  </button>
+  <button class="tab" data-view="profit" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M16.5 7.2c-.8-1.4-2.4-2.2-4.4-2.2-2.4 0-4 1.2-4 3s1.4 2.6 4 3.2c2.8.6 4.4 1.5 4.4 3.4 0 2-1.8 3.3-4.4 3.3-2.3 0-4-1-4.8-2.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+    <span>利润</span>
+  </button>
+  <button class="tab" data-view="price" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5 12 4l8 4.5M4 8.5v7L12 20l8-4.5v-7M12 12v8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>价格</span>
+  </button>
+  <button class="tab" data-view="activity" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM16 12a2.6 2.6 0 1 0 0-5.2M2.5 19c.4-3 2.6-4.6 5.5-4.6s5.1 1.6 5.5 4.6M15 19c.3-2 1.8-3.1 3.7-3.1 1.4 0 2.6.6 3.3 1.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+    <span>活动</span>
+  </button>
+</nav>
+
+<!-- ══════════════════════════════════════════ 底部抽屉 -->
+<div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
+<div class="sheet" id="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <div class="sheet-grip"></div>
+  <div class="sheet-head">
+    <h2 id="sheetTitle">详情</h2>
+    <button class="icon-btn" id="sheetClose" type="button" aria-label="关闭">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="sheet-body" id="sheetBody"></div>
+</div>
+
+<!-- ══════════════════════════════════════════ 提示条 -->
+<div class="toast" id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -517,7 +517,8 @@ def _all_sku_table(d) -> tuple[str, int]:
     html = f"""
   <div class="toolbar">{tchips}<span class="toolbar-sep"></span>{gchips}
     <span class="toolbar-sep"></span>
-    <input type="text" class="srch" placeholder="🔍 搜商品名 / SKU / 分组…（按 / 快速聚焦）" oninput="applySearch(this)">
+    <input type="text" class="srch" placeholder="🔍 搜商品名 / SKU / 分组…（「；」任一命中，「：」同时命中，按 / 快速聚焦）"
+           title="多词筛选：「；」任一命中，「：」同时命中" oninput="applySearch(this)">
     <span class="mini srchcount"></span>
     <button type="button" class="btn ghost mini btn-reset-filter" style="display:none" onclick="resetCardFilter(this)">重置筛选</button>
     <button type="button" class="btn sec mini" onclick="exportTableCsv(this,'vs-skus')">导出 CSV</button>

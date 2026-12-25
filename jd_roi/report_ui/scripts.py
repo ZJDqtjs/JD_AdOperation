@@ -129,9 +129,10 @@ function cardFilter(card){
   if(fsum){
     if(active && hasSum){
       var roi=sumCost>0?(sumAmt/sumCost).toFixed(2):'—';
+      var avgCost=shown>0?sumCost/shown:0, avgAmt=shown>0?sumAmt/shown:0;
       fsum.innerHTML='<span>当前筛选 <b>'+shown+'</b> 条</span>'
-        +'<span>花费合计 <b>¥'+_fmtMoney(sumCost)+'</b></span>'
-        +'<span>成交合计 <b>¥'+_fmtMoney(sumAmt)+'</b></span>'
+        +'<span>花费合计 <b>¥'+_fmtMoney(sumCost)+'</b>（均 ¥'+_fmtMoney(avgCost)+'）</span>'
+        +'<span>成交合计 <b>¥'+_fmtMoney(sumAmt)+'</b>（均 ¥'+_fmtMoney(avgAmt)+'）</span>'
         +'<span>合并 ROI <b>'+roi+'</b></span>';
       fsum.classList.add('show');
     }else{
@@ -240,6 +241,11 @@ function skuChartRender(card){
   var total=rows.length;
   rows.sort(function(a,b){return b.c-a.c;});
   if(n>0) rows=rows.slice(0,n);
+  var avgW=0, avgWV=0;
+  rows.forEach(function(r){
+    var w=(r.c&&r.c>0)?r.c:1;
+    if(isFinite(r.v)){ avgW+=w; avgWV+=r.v*w; }
+  });
   rows.reverse();
   var names=rows.map(function(r){return (r.n||'').slice(0,16);});
   var opt;
@@ -275,7 +281,15 @@ function skuChartRender(card){
   ch.setOption(opt,true);
   ch.resize();
   var lab=card.querySelector('.srchcount');
-  if(lab) lab.textContent='显示 '+rows.length+' / '+total+' 个';
+  if(lab){
+    var avgTxt='';
+    if(avgW>0){
+      var av=avgWV/avgW;
+      avgTxt=(cid==='chSkuRoi')?(' · 加权平均 ROI '+(Math.round(av*100)/100).toFixed(2))
+                              :(' · 加权平均渗透率 '+(Math.round(av*10)/10).toFixed(1)+'%');
+    }
+    lab.textContent='显示 '+rows.length+' / '+total+' 个'+avgTxt;
+  }
 }
 function skuChartAcct(btn){
   var card=btn.closest('.card');

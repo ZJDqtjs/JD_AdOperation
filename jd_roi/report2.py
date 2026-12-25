@@ -527,7 +527,8 @@ def _sku_chart_bar(cid, d) -> str:
       <option value="15">前 15</option><option value="30">前 30</option>
       <option value="50">前 50</option><option value="0">全部</option>
     </select></label>
-  <input type="text" class="srch" placeholder="🔍 搜商品名 / SKU（「；」任一命中）"
+  <input type="text" class="srch" placeholder="🔍 搜商品名 / SKU（「；」任一命中，「：」同时命中）"
+         title="多词筛选：「；」任一命中，「：」同时命中"
          oninput="skuChartSearch(this)">
   <span class="mini srchcount"></span>
 </div>"""
@@ -998,7 +999,8 @@ def page_sku(d) -> str:
   </details>
   <div class="toolbar" id="skuChips">{chips}<span class="toolbar-sep"></span>{achips}
     <span class="toolbar-sep"></span>
-    <input type="text" class="srch" placeholder="🔍 搜商品 / SKU / 账号…（「；」或，「：」且，按 / 快速聚焦）" oninput="applySearch(this)">
+    <input type="text" class="srch" placeholder="🔍 搜商品 / SKU / 账号…（「；」或，「：」且，按 / 快速聚焦）"
+           title="多词筛选：「；」任一命中，「：」同时命中" oninput="applySearch(this)">
     <span class="mini srchcount"></span>
     <button type="button" class="btn ghost mini btn-reset-filter" style="display:none" onclick="resetCardFilter(this)">重置筛选</button>
     <button type="button" class="btn sec mini" onclick="exportTableCsv(this,'sku-roi')">导出 CSV</button>
@@ -1223,7 +1225,10 @@ def page_plan(d) -> str:
         cells += (f'<td class="mono {"up" if droi >= 0 else "down"}" data-v="{droi}">{droi:+.2f}</td>'
                   f'<td data-v="{_n(p["wins"]["w2"]["roi"])}">'
                   f'{_spark([p["wins"][k]["roi"] for k in ("w0", "w1", "w2")], p["breakeven"])}</td>')
-        trend_rows.append(f'<tr data-acct="{_e(p["account"])}" data-tier="{_e(p["tier"])}" data-full="{_e(p["name"])}">' + cells + tail)
+        trend_rows.append(
+            f'<tr data-acct="{_e(p["account"])}" data-tier="{_e(p["tier"])}" data-full="{_e(p["name"])}" '
+            f'data-sum-cost="{_n(p["wins"]["w2"]["cost"]):.2f}" '
+            f'data-sum-amt="{_n(p["wins"]["w2"]["amt"]):.2f}">' + cells + tail)
 
     tchips = "".join(
         f'<div class="chip{" on" if k == "all" else ""}" data-f="{k}" onclick="applyTier(this)">{v}</div>'
@@ -1250,7 +1255,8 @@ def page_plan(d) -> str:
   </p>
   <div class="toolbar" id="planChips">{tchips}<span class="toolbar-sep"></span>{achips}
     <span class="toolbar-sep"></span>
-    <input type="text" class="srch" placeholder="🔍 筛选 计划 / 账号 / 类型…（「；」或，「：」且）" oninput="applySearch(this)">
+    <input type="text" class="srch" placeholder="🔍 筛选 计划 / 账号 / 类型…（「；」或，「：」且）"
+           title="多词筛选：「；」任一命中，「：」同时命中" oninput="applySearch(this)">
     <span class="mini srchcount"></span>
     <button type="button" class="btn ghost mini btn-reset-filter" style="display:none" onclick="resetCardFilter(this)">重置筛选</button>
     <button type="button" class="btn sec mini" onclick="exportTableCsv(this,'plans')">导出 CSV</button>
