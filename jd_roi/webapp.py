@@ -2977,12 +2977,13 @@ def api_cashflow_export(start: str = "", end: str = ""):
 # ================================================================ 月度利润分析
 # 商智成交件数 × ERP 到手结算价 / 毛利每件，再扣 CPS 与京准通花费 → 净利。
 # 取数与计算在 jd_roi/profit.py，这里只做页面与接口。
-PROFIT_WEB_KEYS = ["qty", "net", "netRate", "frontPrice", "supply",
+PROFIT_WEB_KEYS = ["qty", "net", "netRate", "szAmt", "frontPrice", "supply",
                    "arrival", "grossPerOrder", "gross", "cpsCost", "jztCost"]
 
 PROFIT_KPIS = [
     {"label": "SKU 数", "key": None, "type": "int"},
     {"label": "成交件数", "key": "qty", "type": "int"},
+    {"label": "商智成交金额", "key": "szAmt", "type": "money", "sub": "商智商品明细 成交金额（消费者实付）"},
     {"label": "到手金额", "key": "arrival", "type": "money", "sub": "件数 × ERP 到手结算价"},
     {"label": "毛利", "key": "gross", "type": "money", "sub": "件数 × 毛利/件（未扣广告）"},
     {"label": "CPS 花费", "key": "cpsCost", "type": "money"},
@@ -3712,6 +3713,7 @@ def profit_page(request: Request):
 </div>
 
 <div class="note" style="margin-top:18px">
+  <p><b>商智成交金额</b> = 商智「商品明细」的成交金额（消费者实付，已含券/满减；= 前台件单价 × 成交件数）。</p>
   <p><b>到手金额</b> = 商智成交件数 × ERP「到手结算价 supply」（京东结算给我们的每件金额，已扣点）。</p>
   <p><b>前台价 ≠ 到手结算价</b>：前台价 = 商智成交额 ÷ 件数，是<b>消费者实付</b>（可能已扣平台券）；
      到手结算价是<b>京东结算给我们的钱</b>（可能含平台补贴）。有平台补贴的商品，到手结算价会高于前台价，

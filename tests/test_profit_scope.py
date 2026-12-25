@@ -46,7 +46,10 @@ def main() -> int:
     assert profit.block_totals(blk, "spend")["qty"] == 10
     old = {"rows": [_row(1, 10, 100.0)], "totals": {"qty": 10}}
     assert profit.block_rows(old, "all") == old["rows"]
-    assert profit.block_totals(old, "all") == old["totals"]
+    assert profit.block_totals(old, "spend")["qty"] == 10
+    # 老缓存 totals 没存商智成交金额：兜底用行数据补算
+    assert profit.block_totals(old, "spend")["szAmt"] == 100.0
+    assert "szAmt" in profit.SUM_KEYS and ("szAmt", "商智成交金额(元)", "money") in profit.FIELDS
 
     # ---------- 2) 「全部账号」总览：两种口径分开合
     by = {
@@ -138,6 +141,9 @@ def main() -> int:
                                           scope="spend")
         assert m_all["scope"] == "all" and len(m_all["rows"]) == 2, m_all.get("scope")
         assert m_all["totals"]["qty"] == 14, m_all["totals"]
+        assert m_all["totals"]["szAmt"] == 140.0, m_all["totals"]
+        assert m_all["totals"]["arrival"] == 70.0, m_all["totals"]
+        assert all("szAmt" in r and "arrival" in r for r in m_all["rows"])
         assert m_sp["scope"] == "spend" and len(m_sp["rows"]) == 1, m_sp.get("scope")
         assert m_sp["totals"]["qty"] == 10, m_sp["totals"]
     finally:

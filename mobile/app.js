@@ -37,7 +37,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261225-5';
+  const BUILD = 'b20261225-6';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -688,12 +688,13 @@
     h += kpi('净利', yuan(t.net));
     h += kpi('净利率', pctPlain(t.netRate, 1));
     h += kpi('毛利', yuan(t.gross));
-    h += kpi('广告花费', yuan(t.jztCost));
-    h += kpi('CPS 佣金', yuan(t.cpsCost));
+    h += kpi('京准通花费', yuan(t.jztCost));
+    h += kpi('CPS 花费', yuan(t.cpsCost));
     h += kpi('成交件数', kMoney(t.qty));
     h += '</div>';
     h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
-      '<div class="r"><span class="k">成交金额</span><span class="v">' + kMoney(t.arrival) + '</span></div>' +
+      '<div class="r"><span class="k">商智成交金额</span><span class="v">' + kMoney(t.szAmt) + '</span></div>' +
+      '<div class="r"><span class="k">到手金额</span><span class="v">' + kMoney(t.arrival) + '</span></div>' +
       '<div class="r"><span class="k">SKU 数</span><span class="v">' + kMoney(t.skuCount) + '</span></div>' +
       (num(t.noSupply) ? '<div class="r"><span class="k">缺成本</span><span class="v" style="color:var(--amber)">' +
         kMoney(t.noSupply) + ' 个</span></div>' : '') +
@@ -701,7 +702,7 @@
       '</div></div></div>';
     h += '<p class="note" style="padding:0 2px 10px">' +
       (scAll
-        ? '全部商品：本账号商智全部有成交的商品（含未投放）+ 本账号有广告花费的 SKU，成交件数 = 商智全店合计。'
+        ? '全部商品：本账号商智全部有成交的商品（含未投放）+ 本账号有京准通/CPS 花费的 SKU，成交件数 = 商智全店合计。'
         : '仅投放 SKU：只列本账号京准通有投放的商品，商智有成交但本账号没投的不显示。') +
       '</p>';
 
@@ -754,7 +755,7 @@
         h += '<div class="row" data-profit-row="' + esc(r.skuId) + '">' +
           '<div class="idx' + (i < 3 ? ' top' : '') + '">' + (i + 1) + '</div>' +
           '<div class="grow"><div class="t">' + esc(short(r.itemName, 20)) + '</div>' +
-          '<div class="s">' + esc(r.category || '未分类') + ' · ' + kMoney(r.qty) + ' 件 · 单均毛利 ' +
+          '<div class="s">' + esc(r.category || '未分类') + ' · ' + kMoney(r.qty) + ' 件 · 毛利/件 ' +
           (num(r.grossPerOrder) == null ? '—' : '¥' + num(r.grossPerOrder).toFixed(2)) + '</div></div>' +
           '<div class="m"><div class="mv ' + cls + '">' + kMoney(net) + '</div>' +
           '<div class="ms">净利率 ' + (rate == null ? '—' : pctPlain(rate, 1)) + '</div></div></div>';
@@ -1312,14 +1313,15 @@
 
   function profitSheet(r) {
     const rows = [
-      ['成交金额', kMoney(r.szAmt)],
+      ['商智成交金额', kMoney(r.szAmt)],
       ['成交件数', kMoney(r.qty)],
-      ['前台价', num(r.frontPrice) == null ? '—' : '¥' + num(r.frontPrice).toFixed(2)],
-      ['供货价', num(r.supply) == null ? '—' : '¥' + num(r.supply).toFixed(2)],
-      ['单均毛利', num(r.grossPerOrder) == null ? '—' : '¥' + num(r.grossPerOrder).toFixed(2)],
-      ['毛利合计', kMoney(r.gross)],
-      ['广告花费', kMoney(r.jztCost)],
-      ['CPS 佣金', kMoney(r.cpsCost)],
+      ['前台件单价', num(r.frontPrice) == null ? '—' : '¥' + num(r.frontPrice).toFixed(2)],
+      ['到手结算价', num(r.supply) == null ? '—' : '¥' + num(r.supply).toFixed(2)],
+      ['到手金额', kMoney(r.arrival)],
+      ['毛利/件', num(r.grossPerOrder) == null ? '—' : '¥' + num(r.grossPerOrder).toFixed(2)],
+      ['毛利', kMoney(r.gross)],
+      ['京准通花费', kMoney(r.jztCost)],
+      ['CPS 花费', kMoney(r.cpsCost)],
       ['净利', kMoney(r.net)],
       ['净利率', pctPlain(r.netRate, 1)],
       ['类目', r.category || '—'],

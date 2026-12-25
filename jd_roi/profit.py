@@ -4,6 +4,7 @@
 口径（每一环都能追溯到具体接口/文件）：
     成交件数     商智「商品明细」 jdsz.jd.com/szweb/view/product/productDetail.html
                  （szgateway /lowcode/productDetail/table/productTable.ajax，指标 SZ_QTY）
+    商智成交金额 同一行指标 SZ_AMT（消费者实付，含券/满减；= 前台件单价 × 成交件数）
     到手结算价   ERP 成本接口 settings.load_costs()["skus"][skuId]["supply"]
                  = 京东结算给我们的每件金额（已扣点，见《SKU成本接口对接说明.md》）
     到手金额     = 成交件数 × 到手结算价
@@ -58,6 +59,7 @@ LOGIC_VERSION = 8
 # (字段, 列名, 类型)；ratio 类在按品类汇总时不求和
 FIELDS = [
     ("qty", "成交件数", "int"),
+    ("szAmt", "商智成交金额(元)", "money"),
     ("frontPrice", "前台件单价(元)", "money"),
     ("supply", "到手结算价(元)", "money"),
     ("arrival", "到手金额(元)", "money"),
@@ -70,7 +72,7 @@ FIELDS = [
 ]
 # 按品类汇总时只加「可加的」：单价类（前台件单价/到手结算价/毛利每件）与比率不能求和
 RATIO_KEYS = {"frontPrice", "supply", "grossPerOrder", "netRate"}
-SUM_KEYS = ["qty", "arrival", "gross", "cpsCost", "jztCost", "net"]
+SUM_KEYS = ["qty", "szAmt", "arrival", "gross", "cpsCost", "jztCost", "net"]
 
 # 行集口径（页面开关，默认全部商品）：
 #   "all"   = 全部商品（商智全店成交 + 本账号有花费的 SKU）
@@ -93,8 +95,15 @@ def block_rows(block: dict | None, scope: str = "all") -> list[dict]:
 def block_totals(block: dict | None, scope: str = "all") -> dict:
     blk = block or {}
     if norm_scope(scope) == "spend":
-        return blk.get("totals") or {}
-    return blk.get("allTotals") or blk.get("totals") or {}
+        t = blk.get("totals") or {}
+    else:
+        t = blk.get("allTotals") or blk.get("totals") or {}
+    if "szAmt" not in t:
+        # 老缓存（v8 早期）的 totals 还没存商智成交金额：用行数据补算，不改缓存文件
+        t = dict(t)
+        t["szAmt"] = round(sum(float(r.get("szAmt") or 0)
+                               for r in block_rows(blk, scope)), 2)
+    return t
 
 
 def norm_range(start: str, end: str) -> tuple[str, str]:
@@ -482,6 +491,7 @@ def totals_of(rows: list[dict]) -> dict:
     net_rate = (round(_sum("net", with_arr) / arrival * 100, 2)
                 if arrival and with_arr else None)
     return {"skuCount": len(rows), "qty": int(sum(int(r.get("qty") or 0) for r in rows)),
+            "szAmt": _sum("szAmt"),
             "arrival": arrival, "gross": _sum("gross"),
             "cpsCost": _sum("cpsCost"), "jztCost": _sum("jztCost"),
             "net": net, "netRate": net_rate,
@@ -725,7 +735,8 @@ def build_xlsx(rows: list[dict], start: str, end: str, account_label: str = "",
         ws.append([r.get("skuId"), r.get("itemName")] + [r.get(k) for k, _, _ in FIELDS])
     ws.append([])
     ws.append(["合计", f"{len(rows)} 个 SKU"] + [
-        totals.get(k) if k in ("qty", "arrival", "gross", "cpsCost", "jztCost", "net") else None
+        totals.get(k) if k in ("qty", "szAmt", "arrival", "gross", "cpsCost", "jztCost", "net")
+        else None
         for k, _, _ in FIELDS])
     ws.freeze_panes = "C2"
     for row in ws.iter_rows(min_row=2):
@@ -745,7 +756,8 @@ def build_xlsx(rows: list[dict], start: str, end: str, account_label: str = "",
         ws2.append([it["category"], it["skuCount"]] + [it[k] for k in SUM_KEYS])
     ws2.append([])
     ws2.append(["合计", f"{len(rows)} 个 SKU"] + [
-        totals.get(k) if k in ("arrival", "gross", "cpsCost", "jztCost", "net") else None
+        totals.get(k) if k in ("qty", "szAmt", "arrival", "gross", "cpsCost", "jztCost", "net")
+        else None
         for k in SUM_KEYS])
 
     ws3 = wb.create_sheet("说明")
@@ -754,6 +766,7 @@ def build_xlsx(rows: list[dict], start: str, end: str, account_label: str = "",
     ws3.append(["导出时间", time.strftime("%Y-%m-%d %H:%M:%S")])
     ws3.append(["成交件数", "商智 商品明细（指标 SZ_QTY），一次区间查询"])
     ws3.append(["到手结算价", "ERP /api/open/sku-costs 的 supply（京东结算给我们的每件金额，已扣点）"])
+    ws3.append(["商智成交金额", "商智 商品明细（指标 SZ_AMT），消费者实付（= 前台件单价 × 成交件数）"])
     ws3.append(["到手金额", "成交件数 × 到手结算价"])
     ws3.append(["毛利/件", "analyze2.sku_cost_of().grossPerOrder = 到手结算价 − 货款 − 运费 − 包材 − 人工（未扣广告）"])
     ws3.append(["毛利", "成交件数 × 毛利/件"])
