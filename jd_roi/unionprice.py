@@ -755,16 +755,29 @@ def watchlist_path() -> Path:
     return settings.CONFIG_DIR / "price_watchlist.json"
 
 
-def _default_union_account() -> tuple[str, str]:
-    """优先找标签包含「联盟」的已配置账号（如 acct5=ZJD京东联盟），其次兜底 acct4/main。"""
+def _union_account_list() -> list[dict]:
+    """所有带「京东联盟」用途的账号（支持同一账号同时是 POP 订单店）。"""
     try:
-        accts = settings.load_accounts() or []
+        accts = settings.ACCOUNTS or settings.load_accounts() or []
     except Exception:  # noqa: BLE001
         accts = []
-    for a in accts:
+    return [a for a in accts if a.get("key") and settings.has_purpose(a, "union")]
+
+
+def _default_union_account() -> tuple[str, str]:
+    """优先取带「京东联盟」用途的账号（标签含「联盟」优先，其次账号列表顺序）。"""
+    union_ps = _union_account_list()
+    for a in union_ps:
         lbl = str(a.get("label") or "")
-        if "联盟" in lbl and a.get("key"):
+        if "联盟" in lbl:
             return str(a["key"]), lbl
+    if union_ps:
+        a = union_ps[0]
+        return str(a["key"]), str(a.get("label") or a["key"])
+    try:
+        accts = settings.ACCOUNTS or settings.load_accounts() or []
+    except Exception:  # noqa: BLE001
+        accts = []
     for key in ("acct5", "acct4", settings.MAIN_ACCOUNT):
         for a in accts:
             if a.get("key") == key:
@@ -774,7 +787,7 @@ def _default_union_account() -> tuple[str, str]:
 
 def _account_label(key: str) -> str:
     try:
-        for a in settings.load_accounts() or []:
+        for a in (settings.ACCOUNTS or settings.load_accounts() or []):
             if a.get("key") == key:
                 return str(a.get("label") or key)
     except Exception:  # noqa: BLE001
@@ -802,11 +815,18 @@ def load_watchlist() -> dict:
             skus.append(sid)
     def_key, def_lbl = _default_union_account()
     acc = str(data.get("account") or "").strip() or def_key
+    union_list = _union_account_list()
+    valid_keys = {str(a["key"]) for a in union_list}
+    if valid_keys and acc not in valid_keys:
+        # 配置里的账号已不再具备京东联盟用途：回落到当前可用的联盟账号
+        acc = def_key
     return {
         "skus": skus,
         "count": len(skus),
         "account": acc,
         "accountLabel": _account_label(acc) if acc != def_key else def_lbl,
+        "accounts": [{"key": str(a["key"]), "label": str(a.get("label") or a["key"])}
+                     for a in union_list],
         "updatedAt": str(data.get("updatedAt") or ""),
     }
 
@@ -955,6 +975,7 @@ def watchlist_status() -> dict:
     st["watchCount"] = wl["count"]
     st["account"] = st.get("account") or wl["account"]
     st["accountLabel"] = _account_label(st["account"])
+    st["accounts"] = wl.get("accounts") or []
     st["todayMatched"] = sum(1 for s in wl["skus"] if s in today_rows)
     st["todayRows"] = {s: today_rows[s] for s in wl["skus"] if s in today_rows}
     return st

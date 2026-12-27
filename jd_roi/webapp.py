@@ -4697,6 +4697,7 @@ var SK = null, SK_MAP = {}, SK_FILTER = 'all', SK_DAY = '', SK_SORT = {k:'eta', 
 var WATCH_LIST = (INIT.watchlist || []).slice(), WATCH_SET = {};
 WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
 var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
+var WATCH_ACCS = (INIT.watchAccounts || []).slice(), WATCH_ACC_KEY = INIT.watchAccount || '';
 var WATCH_CUR = '', WATCH_QUEUE = [], WATCH_LOGIN_EXPIRED = false;
 var TOP_POLLING = false, TOP_ST = null;
 var PROMO_FILTER = 'promo', PROMO_SORT = {k:'diff', d:1};
@@ -6343,8 +6344,14 @@ function syncWatchBadges(){
 
 function renderWatch(){
   syncWatchBadges();
-  var box = $('pwWatchBody'), accEl = $('pwWatchAcc');
-  if(accEl) accEl.textContent = '账号：' + WATCH_ACC_LABEL;
+  var box = $('pwWatchBody'), accSel = $('pwWatchAccSel');
+  if(accSel){
+    var opts = WATCH_ACCS.length ? WATCH_ACCS : (WATCH_ACC_KEY ? [{key:WATCH_ACC_KEY, label:WATCH_ACC_LABEL}] : []);
+    accSel.innerHTML = opts.map(function(a){
+      return '<option value="' + esc(a.key) + '">' + esc(a.label) + '</option>';
+    }).join('');
+    if(WATCH_ACC_KEY) accSel.value = WATCH_ACC_KEY;
+  }
   if(!box) return;
   if(!WATCH_LIST.length){
     box.innerHTML = '<div class="pwempty">观察池还是空的。可在上方输入商品名/SKU 添加，或在「价格变化 / 今日盯盘」任意行点击左侧 ☆ 加入。</div>';
@@ -6429,6 +6436,8 @@ function loadWatchStatus(){
         WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
       }
       if(j.todayRows) WATCH_TODAY = j.todayRows;
+      if(Array.isArray(j.accounts)) WATCH_ACCS = j.accounts.slice();
+      if(j.account) WATCH_ACC_KEY = j.account;
       if(j.accountLabel) WATCH_ACC_LABEL = j.accountLabel;
       WATCH_CUR = j.current || '';
       WATCH_QUEUE = Array.isArray(j.queue) ? j.queue.slice() : [];
@@ -6809,6 +6818,21 @@ window.PW = {
     WATCH_ONLY = !WATCH_ONLY;
     syncWatchBadges();
     render();
+  },
+  watchAccChange: function(key){
+    if(!key) return;
+    var wm = $('pwWatchMsg');
+    fetch('/api/price/watchlist/account', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({account: key})
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ msg(j.error || '切换联盟账号失败', true); return; }
+      WATCH_ACC_KEY = j.account || key;
+      WATCH_ACC_LABEL = j.accountLabel || key;
+      if(Array.isArray(j.accounts)) WATCH_ACCS = j.accounts.slice();
+      renderWatch();
+      msg('观察池联盟查价账号已切换为「' + WATCH_ACC_LABEL + '」');
+    }).catch(function(e){ msg('切换失败：' + e, true); });
   },
   syncWatch: function(singleSku){
     var payload = singleSku ? {skus: [String(singleSku)]} : {};
@@ -7534,7 +7558,9 @@ def price_page(request: Request):
             "start": start.isoformat(), "end": end.isoformat(),
             "custom": is_custom, "tab": tab,
             "watchlist": wl_info.get("skus") or [],
+            "watchAccount": wl_info.get("account") or "",
             "watchAccountLabel": wl_info.get("accountLabel") or "ZJD京东联盟",
+            "watchAccounts": wl_info.get("accounts") or [],
             "rates": _latest_cp_rates(keys)}
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -7663,9 +7689,13 @@ def price_page(request: Request):
   <div class="card" id="pwWatchCard">
     <h2>★ 观察池 · 京东联盟逐个查到手价
       <span class="tagline">只查加入观察池的商品 · 逐个间隔 4 秒防风控 · 联盟限流时自动切商品页兜底</span>
-      <span class="wl-src" id="pwWatchAcc" style="margin-left:auto">账号：ZJD京东联盟</span>
+      <span class="wl-src" id="pwWatchAcc" style="margin-left:auto;display:inline-flex;align-items:center;gap:4px">账号：
+        <select id="pwWatchAccSel" onchange="PW.watchAccChange(this.value)"
+                title="选择用于京东联盟页查价的账号（需有「京东联盟」用途）"
+                style="border:1px solid var(--hair);border-radius:6px;padding:2px 6px;font-size:12px;background:var(--canvas);color:var(--ink);font-family:inherit"></select>
+      </span>
       <button type="button" class="btn mini" style="margin-left:8px" onclick="PW.syncWatch()"
-              title="使用 ZJD京东联盟 登录态逐个搜索观察池里的 SKU，带回真实含券到手价和满减券">去京东联盟查全部</button></h2>
+              title="使用所选账号的京东联盟登录态逐个搜索观察池里的 SKU，带回真实含券到手价和满减券">去京东联盟查全部</button></h2>
     <div class="hint" id="pwWatchMsg" style="margin-bottom:10px">读取观察池状态…</div>
     <div class="toolbar" style="margin-bottom:10px">
       <div class="wl-addwrap" id="pwWatchAddWrap">
@@ -7968,6 +7998,25 @@ async def api_price_watchlist_remove(request: Request):
     sid = str((body or {}).get("skuId") or "").strip()
     return JSONResponse(unionprice.remove_watchlist(sid),
                         headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/watchlist/account")
+async def api_price_watchlist_account(request: Request):
+    """切换观察池查价使用的京东联盟账号（需该账号勾选了「京东联盟」用途）。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    acc = str((body or {}).get("account") or "").strip()
+    if not acc:
+        return JSONResponse({"ok": False, "error": "缺少账号 key"}, status_code=400)
+    acc_obj = next((a for a in settings.ACCOUNTS if a["key"] == acc), None)
+    if acc_obj is None or not settings.has_purpose(acc_obj, "union"):
+        return JSONResponse({"ok": False, "error": "该账号没有京东联盟用途，请先在 /login 勾选"},
+                            status_code=400)
+    cur = unionprice.load_watchlist()
+    res = unionprice.save_watchlist(cur.get("skus") or [], account=acc)
+    return JSONResponse({"ok": True, **res}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/price/watchlist/sync")
@@ -9254,9 +9303,9 @@ def pop_orders_page(request: Request):
             "today": _today().isoformat(), "account": acc}
     notice = ""
     if not accs:
-        notice = ('<div class="popwarn">还没有配置「只看订单」的店铺账号：在 '
-                  '<code>config/accounts.json</code> 给该账号加 <code>"orders_only": true</code>，'
-                  '或账号名里带 pop；在 /login 登录后即可抓取订单。</div>')
+        notice = ('<div class="popwarn">还没有配置 POP 订单店账号：到 '
+                  '<a href="/login">/login</a> 在账号的「用途」里勾选 <b>POP订单店</b>'
+                  '（可同时勾选京东联盟），登录后即可抓取订单。</div>')
     return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>POP 店订单 · 京东广告运营</title>
@@ -10178,6 +10227,19 @@ def api_locks():
     }
 
 
+def _account_purpose_order(acc: dict) -> list[str]:
+    """按「登录通道优先、其余用途随后」排好要检查/保活的页面用途。
+
+    同一账号多用途时登录态在同一个 Profile 里共享，只需额外访问对应页面即可。
+    """
+    lt = settings.account_login_type(acc)
+    order = [lt]
+    for p in settings.account_purposes(acc):
+        if p not in order:
+            order.append(p)
+    return order
+
+
 # ================================================================ 扫码登录
 class LoginSession:
     """Playwright 同步 API 必须在独立线程里跑，这里用一个后台线程 + 状态快照。"""
@@ -10281,39 +10343,43 @@ class LoginSession:
                         self._set_account_state(key, "logged_out", "未登录：Profile 里没有登录票据")
                         continue
                     acc = settings.get_account(key)
-                    ltype = settings.account_login_type(acc)
-                    # 普通京东 / 京东联盟账号：不查京准通，打开京东联盟总览页判定会话
-                    if ltype == "union":
-                        page.goto(config.UNION_HOME, wait_until="domcontentloaded", timeout=60000)
-                        page.wait_for_timeout(3500)
-                        if union_session_ok(ctx, page):
-                            who = jd_cookie_pin(ctx)
-                            self._set_account_state(
-                                key, "logged_in",
-                                f"已登录（京东联盟{(' · ' + who) if who else ''}）")
-                            n_ok += 1
+                    # 多用途账号（如 POP订单店 + 京东联盟）登录态共用同一个 Profile：
+                    # 按用途逐个打开对应页面确认会话，不需要重新登录。
+                    notes: list[str] = []
+                    bad: list[str] = []
+                    for p in _account_purpose_order(acc):
+                        if p == "union":
+                            page.goto(config.UNION_HOME, wait_until="domcontentloaded", timeout=60000)
+                            page.wait_for_timeout(3500)
+                            if union_session_ok(ctx, page):
+                                who = jd_cookie_pin(ctx)
+                                notes.append(f"京东联盟{(' · ' + who) if who else ''}")
+                            else:
+                                bad.append("京东联盟")
+                        elif p == "pop":
+                            page.goto(pop_orders.ORDER_PAGE_URL, wait_until="domcontentloaded",
+                                      timeout=60000)
+                            page.wait_for_timeout(3000)
+                            if pop_session_ok(ctx, page):
+                                notes.append("商家后台订单")
+                            else:
+                                bad.append("POP订单店")
                         else:
-                            self._set_account_state(key, "logged_out", "京东联盟登录态已失效，需要重新登录")
-                        continue
-                    # 只看订单的 POP 店没有京准通账户，用商家后台订单页判断会话
-                    if ltype == "pop" or settings.is_order_account(acc):
-                        page.goto(pop_orders.ORDER_PAGE_URL, wait_until="domcontentloaded",
-                                  timeout=60000)
-                        page.wait_for_timeout(3000)
-                        if pop_session_ok(ctx, page):
-                            self._set_account_state(key, "logged_in", "已登录（商家后台订单）")
-                            n_ok += 1
-                        else:
-                            self._set_account_state(key, "logged_out", "登录态已失效，需要重新登录")
-                        continue
-                    page.goto(config.JZT_HOME, wait_until="domcontentloaded", timeout=60000)
-                    page.wait_for_timeout(3000)
-                    if session_ok(page):
-                        self._set_account_state(key, "logged_in", "已登录，登录态有效")
-                        n_ok += 1
-                        _autofill_account_id(page, key)
+                            page.goto(config.JZT_HOME, wait_until="domcontentloaded", timeout=60000)
+                            page.wait_for_timeout(3000)
+                            if session_ok(page):
+                                notes.append("京准通")
+                                _autofill_account_id(page, key)
+                            else:
+                                bad.append("京准通")
+                    if bad:
+                        self._set_account_state(
+                            key, "logged_out",
+                            "登录态已失效：" + "、".join(bad) + " 未登录，需要重新登录")
                     else:
-                        self._set_account_state(key, "logged_out", "登录态已失效，需要重新登录")
+                        self._set_account_state(
+                            key, "logged_in", "已登录（" + " / ".join(notes) + "）")
+                        n_ok += 1
                 except Exception as exc:  # noqa: BLE001
                     self._set_account_state(key, "error", f"检查失败：{type(exc).__name__}")
                 finally:
@@ -10423,16 +10489,15 @@ class LoginSession:
             if self._keep_stop.is_set():
                 break
             acc = settings.get_account(key)
-            ltype = settings.account_login_type(acc)
-            is_union = (ltype == "union")
-            is_order = (ltype == "pop") or (not is_union and settings.is_order_account(acc))
-            # 按账号类型打开真正会用的业务页续期
-            if is_union:
-                acc_pages = [config.UNION_HOME]
-            elif is_order:
-                acc_pages = [pop_orders.ORDER_PAGE_URL]
-            else:
-                acc_pages = pages
+            # 多用途账号按用途打开各自业务页续期（如 POP订单店 + 京东联盟：两个页面都访问）
+            groups: list[tuple[str, list[str]]] = []
+            for p in _account_purpose_order(acc):
+                if p == "union":
+                    groups.append(("union", [config.UNION_HOME]))
+                elif p == "pop":
+                    groups.append(("pop", [pop_orders.ORDER_PAGE_URL]))
+                else:
+                    groups.append(("jzt", list(pages)))
             # 如果正在给同一个账号跑登录流程（扫码/密码），跳过这个账号，其它账号照常保活
             with self._lock:
                 busy = self.state in ("starting", "waiting") and self.account == key
@@ -10464,21 +10529,26 @@ class LoginSession:
                     with self._lock:
                         self.keep_last_ok[key] = False
                     continue
-                # 依次打开业务页并停留，让页面 JS 把三层心跳都发完（模仿京麦）
-                for purl in acc_pages:
+                # 按用途依次打开业务页并停留，让页面 JS 把三层心跳都发完（模仿京麦）
+                ok_by: dict[str, bool] = {}
+                for p, urls in groups:
                     if self._keep_stop.is_set():
                         break
-                    try:
-                        page.goto(purl, wait_until="domcontentloaded", timeout=60000)
-                        page.wait_for_timeout(dwell)
-                    except Exception:  # noqa: BLE001  单页失败不影响整体
-                        pass
-                if is_union:
-                    ok = union_session_ok(ctx, page)
-                elif is_order:
-                    ok = pop_session_ok(ctx, page)
-                else:
-                    ok = session_ok(page)
+                    for purl in urls:
+                        if self._keep_stop.is_set():
+                            break
+                        try:
+                            page.goto(purl, wait_until="domcontentloaded", timeout=60000)
+                            page.wait_for_timeout(dwell)
+                        except Exception:  # noqa: BLE001  单页失败不影响整体
+                            pass
+                    if p == "union":
+                        ok_by[p] = union_session_ok(ctx, page)
+                    elif p == "pop":
+                        ok_by[p] = pop_session_ok(ctx, page)
+                    else:
+                        ok_by[p] = session_ok(page)
+                ok = bool(ok_by) and all(ok_by.values())
                 with self._lock:
                     self.keep_last_ok[key] = bool(ok)
                     self.keep_last_requests[key] = seen[:20]
@@ -10881,14 +10951,40 @@ class LoginSession:
             return pop_session_ok(ctx, page)
         return bool(has_login(ctx) and session_ok(page))
 
+    def _warm_extra_purposes(self, ctx, page, account: str, mode: str) -> None:
+        """多用途账号：登录通道成功后顺带打开其余用途页面（登录态共享，只需多请求页面）。"""
+        from . import config
+        acc = settings.get_account(account)
+        for p in _account_purpose_order(acc):
+            if p == mode:
+                continue
+            if p == "union":
+                url, wait = config.UNION_HOME, 3500
+            elif p == "pop":
+                url, wait = pop_orders.ORDER_PAGE_URL, 3000
+            else:
+                url, wait = config.JZT_HOME, 3000
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(wait)
+            except Exception:  # noqa: BLE001  额外页面失败不影响已成功的登录
+                pass
+
     def _finish_login(self, ctx, page, account: str, mode: str, already: bool = False) -> None:
         from .browser import jd_cookie_pin
         if mode == "jzt":
             _autofill_account_id(page, account)
+        try:
+            self._warm_extra_purposes(ctx, page, account, mode)
+        except Exception:  # noqa: BLE001
+            pass
         if not already:
             page.wait_for_timeout(1200)
             self._save_state_snapshot(ctx, account)
         who = jd_cookie_pin(ctx) if mode == "union" else ""
+        acc = settings.get_account(account)
+        plabel = settings.account_purposes_label(acc)
+        multi = len(settings.account_purposes(acc)) > 1
         if mode == "union":
             state_msg = f"已登录（京东联盟{(' · ' + who) if who else ''}）"
             done_msg = ("当前京东联盟登录态有效，无需重新登录" if already
@@ -10901,6 +10997,9 @@ class LoginSession:
             state_msg = "已登录，登录态有效"
             done_msg = ("当前登录态仍然有效，无需重新登录" if already
                         else "登录成功，登录态已保存")
+        if multi:
+            state_msg = f"已登录（{plabel}{(' · ' + who) if who else ''}）"
+            done_msg += f"（账号用途：{plabel}，已同步访问各用途页面）"
         self._set_account_state(account, "logged_in", state_msg)
         self._set(state="logged_in", message=done_msg, qr_png=None)
 
@@ -11046,7 +11145,7 @@ def _autofill_account_id(page, key: str) -> None:
     """新加的账号没填「京准通账户ID」时，登录成功后就地识别并回填（花费/关键词接口要用它）。"""
     try:
         acc = settings.get_account(key)
-        if settings.is_union_account(acc) or int(acc.get("account_id") or 0) > 0:
+        if (not settings.has_purpose(acc, "jzt")) or int(acc.get("account_id") or 0) > 0:
             return
         from .browser import login_info
         info = login_info(page) or {}
@@ -11287,6 +11386,21 @@ LOGIN_CSS = DASH_CSS + """
 .type-sel.t-jzt{border-color:#d9c4b8;background:var(--bluebg);color:var(--primary-a)}
 .type-sel.t-pop{border-color:#dfd1a8;background:var(--amberbg);color:var(--amberink)}
 .type-sel.t-union{border-color:#b8dad3;background:var(--tealbg);color:var(--tealink)}
+.purp-row{display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center}
+.purp-chk{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;
+  border:1px solid var(--hair);background:var(--canvas);color:var(--muted);font-size:12px;
+  font-weight:500;cursor:pointer;user-select:none;white-space:nowrap}
+.purp-chk input{display:none}
+.purp-chk:before{content:"";width:8px;height:8px;border-radius:50%;background:#d6cfc7;flex:none}
+.purp-chk.on{border-color:#a8c7fa;background:#eef5ff;color:#1a56b0;font-weight:600}
+.purp-chk.on:before{background:#2f6fed}
+.purp-chk.p-jzt.on{border-color:#d9c4b8;background:var(--bluebg);color:var(--primary-a)}
+.purp-chk.p-jzt.on:before{background:var(--primary)}
+.purp-chk.p-pop.on{border-color:#dfd1a8;background:var(--amberbg);color:var(--amberink)}
+.purp-chk.p-pop.on:before{background:var(--amberink)}
+.purp-chk.p-union.on{border-color:#b8dad3;background:var(--tealbg);color:var(--tealink)}
+.purp-chk.p-union.on:before{background:var(--tealink)}
+.purp-ch{color:var(--muted2);font-size:11px;margin-top:3px}
 
 /* 报表展示切换开关 */
 .sw-wrap{display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none}
@@ -11317,6 +11431,8 @@ LOGIN_ACC_JS = r"""
   var ST_CLS = {logged_in:'b-ok', logged_out:'b-bad', checking:'b-warn', error:'b-bad', unknown:'b-idle'};
   var TYPE_LBL = {jzt:'京准通商家', pop:'POP订单店', union:'普通京东/联盟'};
   var TYPE_CLS = {jzt:'b-info', pop:'b-warn', union:'b-vio'};
+  var PURP_LBL = {jzt:'京准通', pop:'POP订单店', union:'京东联盟'};
+  var PURP_ORDER = ['jzt', 'pop', 'union'];
   var PORTAL_HINT = {
     jzt: '走京麦商家登录（passport.shop.jd.com），登录成功后自动校验京准通并识别账户ID。',
     pop: '走商家后台订单页登录（shop.jd.com），适用于只看 POP 订单的店铺。',
@@ -11347,6 +11463,13 @@ LOGIN_ACC_JS = r"""
     for(var i=0;i<ACCOUNTS.length;i++){ if(ACCOUNTS[i].key === key) return ACCOUNTS[i]; }
     return null;
   }
+  function accPurposes(a){
+    if(a && Array.isArray(a.purposes) && a.purposes.length) return a.purposes.slice();
+    return [(a && a.login_type) || 'jzt'];
+  }
+  function accPurpLabel(a){
+    return accPurposes(a).map(function(p){ return PURP_LBL[p] || TYPE_LBL[p] || p; }).join('+');
+  }
 
   function setPortal(mode, fromUser){
     CUR_PORTAL = (mode === 'pop' || mode === 'union') ? mode : 'jzt';
@@ -11361,7 +11484,7 @@ LOGIN_ACC_JS = r"""
       var a = findAcc($('acc').value);
       if(a && a.login_type !== CUR_PORTAL){
         var h2 = $('portalHint');
-        if(h2) h2.textContent = (PORTAL_HINT[CUR_PORTAL] || '') + '（当前仅本次登录临时使用该通道；如需长期生效，请在下方表格修改账号类型）';
+        if(h2) h2.textContent = (PORTAL_HINT[CUR_PORTAL] || '') + '（当前仅本次登录临时使用该通道；如需长期生效，请在下方表格修改账号用途）';
       }
     }
   }
@@ -11382,8 +11505,7 @@ LOGIN_ACC_JS = r"""
     var selQr = $('acc'), selPwd = $('accPwd');
     var keep = preferKey || (selQr && selQr.value) || INIT_ACC;
     var opts = ACCOUNTS.map(function(a){
-      var tag = TYPE_LBL[a.login_type] || '京准通商家';
-      return '<option value="' + esc(a.key) + '">' + esc(a.label) + ' · ' + esc(tag) + '</option>';
+      return '<option value="' + esc(a.key) + '">' + esc(a.label) + ' · ' + esc(accPurpLabel(a)) + '</option>';
     }).join('');
     if(selQr){
       selQr.innerHTML = opts;
@@ -11421,16 +11543,21 @@ LOGIN_ACC_JS = r"""
       var msg = a.message ? '<div class="acc-key" style="font-family:var(--sans);margin-top:3px">' + esc(a.message) + '</div>'
               : (!a.profileExists ? '<div class="acc-key" style="font-family:var(--sans);margin-top:3px">还没登录过</div>' : '');
 
-      var lt = a.login_type || 'jzt';
-      var typeSel = '<select class="type-sel t-' + esc(lt) + '" data-act="type" data-key="' + esc(a.key) + '">'
-        + '<option value="jzt"' + (lt==='jzt'?' selected':'') + '>京准通商家</option>'
-        + '<option value="pop"' + (lt==='pop'?' selected':'') + '>POP订单店</option>'
-        + '<option value="union"' + (lt==='union'?' selected':'') + '>普通京东/联盟</option>'
-        + '</select>';
+      var ps = accPurposes(a);
+      var hasJzt = ps.indexOf('jzt') >= 0;
+      var purpHtml = '<div class="purp-row">' + PURP_ORDER.map(function(p){
+        var on = ps.indexOf(p) >= 0;
+        var ptip = p === 'jzt' ? '京准通商家：参与广告/经营报表与夜间抓取'
+          : (p === 'pop' ? 'POP 订单店：在 pop店订单 页拉取订单' : '京东联盟：使用该账号登录态访问联盟页查价');
+        return '<label class="purp-chk p-' + p + (on ? ' on' : '') + '" title="' + ptip + '">'
+          + '<input type="checkbox" data-act="purpose" data-key="' + esc(a.key) + '" data-purpose="' + p + '"'
+          + (on ? ' checked' : '') + '>' + esc(PURP_LBL[p]) + '</label>';
+      }).join('') + '</div>'
+        + '<div class="purp-ch">登录通道：' + esc(TYPE_LBL[a.login_type] || '京准通商家') + '</div>';
 
       var showCell = '';
-      if(lt === 'union'){
-        showCell = '<span class="badge b-idle" title="普通京东 / 京东联盟账号不参与京准通广告报表与夜间抓取">仅联盟 · 不进报表</span>';
+      if(!hasJzt){
+        showCell = '<span class="badge b-idle" title="没有京准通用途的账号不参与京准通广告报表与夜间抓取">不进报表</span>';
       } else {
         var on = !!a.show_in_reports;
         showCell = '<label class="sw-wrap" title="控制该账号是否显示在控制台与广告/利润/前台价等报表中">'
@@ -11440,23 +11567,21 @@ LOGIN_ACC_JS = r"""
       }
 
       var idCell = '';
-      if(lt === 'union'){
+      if(!hasJzt){
         idCell = '<span class="hint" style="margin:0">—</span>';
       } else {
         idCell = '<span class="mono">' + (a.account_id || '—') + '</span>'
-          + (lt === 'jzt'
-              ? ' <button class="btn ghost mini" style="padding:2px 6px;font-size:11px" data-act="detect" data-key="' + esc(a.key) + '" title="从京准通登录态自动识别账户ID">识别</button>'
-              : '');
+          + ' <button class="btn ghost mini" style="padding:2px 6px;font-size:11px" data-act="detect" data-key="' + esc(a.key) + '" title="从京准通登录态自动识别账户ID">识别</button>';
       }
 
-      var setMainBtn = (!a.isMain && lt === 'jzt')
+      var setMainBtn = (!a.isMain && hasJzt)
         ? '<button class="btn ghost mini" data-act="setmain" data-key="' + esc(a.key) + '" title="设为默认主账号">设主</button>'
         : '';
 
       return '<tr class="' + (a.show_in_reports ? '' : 'acc-row-hidden') + '">'
         + '<td class="l"><div class="acc-name">' + esc(a.label) + mainBadge + '</div>'
         + '<div class="acc-key">' + esc(a.key) + '</div></td>'
-        + '<td class="l">' + typeSel + '</td>'
+        + '<td class="l">' + purpHtml + '</td>'
         + '<td class="l">' + showCell + '</td>'
         + '<td class="n">' + idCell + '</td>'
         + '<td class="l"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
@@ -11499,16 +11624,19 @@ LOGIN_ACC_JS = r"""
 
   function addAccount(){
     var name = ($('newAccName').value || '').trim();
-    var lt = ($('newAccType').value || 'jzt');
-    var aid = (lt === 'union') ? '0' : (($('newAccId').value || '').trim() || '0');
-    var show = (lt === 'union') ? false : !!($('newAccShow') && $('newAccShow').checked);
+    var ps = newAccPurposes();
+    if(!ps.length){ tip('账号用途至少选择一个', 'bad'); return; }
     if(!name){ tip('请先填写账号名称', 'bad'); $('newAccName').focus(); return; }
-    postJson('/api/accounts/add', {name: name, account_id: aid, login_type: lt, show_in_reports: show})
+    var hasJzt = ps.indexOf('jzt') >= 0;
+    var lt = hasJzt ? 'jzt' : (ps.indexOf('union') >= 0 ? 'union' : 'pop');
+    var aid = hasJzt ? (($('newAccId').value || '').trim() || '0') : '0';
+    var show = hasJzt ? !!(ps.indexOf('pop') < 0 && $('newAccShow') && $('newAccShow').checked) : false;
+    postJson('/api/accounts/add', {name: name, account_id: aid, login_type: lt, purposes: ps, show_in_reports: show})
       .then(function(j){
         if(!j.ok){ tip('添加失败：' + (j.error || ''), 'bad'); return; }
         $('newAccName').value = '';
         $('newAccId').value = '';
-        tip('已添加「' + j.account.label + '」（' + (TYPE_LBL[j.account.login_type] || lt) + '），现在可以直接在上方点击登录', 'ok');
+        tip('已添加「' + j.account.label + '」（' + (j.account.purposesLabel || accPurpLabel(j.account)) + '），现在可以直接在上方点击登录', 'ok');
         loadAccounts(j.account.key);
       });
   }
@@ -11704,27 +11832,38 @@ LOGIN_ACC_JS = r"""
     });
   }
 
+  function newAccPurposes(){
+    var box = $('newAccPurp');
+    if(!box) return ['jzt'];
+    var out = [];
+    var cbs = box.querySelectorAll('input[type=checkbox]');
+    for(var i=0;i<cbs.length;i++){ if(cbs[i].checked) out.push(cbs[i].value); }
+    return out;
+  }
   function syncNewAccFields(){
-    var lt = $('newAccType').value;
+    var box = $('newAccPurp');
+    if(box){
+      var cbs = box.querySelectorAll('input[type=checkbox]');
+      for(var i=0;i<cbs.length;i++){
+        cbs[i].parentNode.classList.toggle('on', cbs[i].checked);
+      }
+    }
+    var ps = newAccPurposes();
+    var hasJzt = ps.indexOf('jzt') >= 0;
     var idEl = $('newAccId'), showWrap = $('newAccShowWrap'), showEl = $('newAccShow');
-    if(lt === 'union'){
+    if(!hasJzt){
       idEl.style.display = 'none';
       showEl.checked = false;
       showEl.disabled = true;
       showWrap.style.opacity = '.55';
-    } else if(lt === 'pop'){
-      idEl.style.display = '';
-      showEl.disabled = false;
-      showEl.checked = false;
-      showWrap.style.opacity = '1';
     } else {
       idEl.style.display = '';
       showEl.disabled = false;
-      showEl.checked = true;
       showWrap.style.opacity = '1';
+      showEl.checked = ps.indexOf('pop') < 0;
     }
   }
-  $('newAccType').addEventListener('change', syncNewAccFields);
+  if($('newAccPurp')) $('newAccPurp').addEventListener('change', syncNewAccFields);
   $('addAccBtn').addEventListener('click', addAccount);
   $('newAccName').addEventListener('keydown', function(e){ if(e.key === 'Enter') addAccount(); });
 
@@ -11764,11 +11903,24 @@ LOGIN_ACC_JS = r"""
       var a = findAcc(key);
       updateAccount(key, {show_in_reports: on},
         '「' + (a ? a.label : key) + '」已设为' + (on ? '在控制台与报表中展示' : '不在控制台与报表中展示'));
-    } else if(act === 'type'){
-      var lt = el.value;
-      var a2 = findAcc(key);
-      updateAccount(key, {login_type: lt},
-        '「' + (a2 ? a2.label : key) + '」已切换为「' + (TYPE_LBL[lt] || lt) + '」通道');
+    } else if(act === 'purpose'){
+      var box = el.closest('.purp-row');
+      var ps = [];
+      if(box){
+        var cbs = box.querySelectorAll('input[data-act="purpose"]');
+        for(var i=0;i<cbs.length;i++){
+          if(cbs[i].checked) ps.push(cbs[i].getAttribute('data-purpose'));
+        }
+      }
+      if(!ps.length){
+        tip('账号用途至少保留一个', 'bad');
+        el.checked = true;
+        return;
+      }
+      var a3 = findAcc(key);
+      var plbl = ps.map(function(p){ return PURP_LBL[p] || p; }).join('+');
+      updateAccount(key, {purposes: ps},
+        '「' + (a3 ? a3.label : key) + '」用途已更新为「' + plbl + '」');
     }
   });
 
@@ -11784,7 +11936,7 @@ def login_page(request: Request):
     acc = request.query_params.get("account") or settings.MAIN_ACCOUNT
     opts = "".join(
         f'<option value="{_e(a["key"])}"{" selected" if a["key"] == acc else ""}>'
-        f'{_e(a.get("label"))} · {_e(settings.LOGIN_TYPE_LABELS.get(settings.account_login_type(a), "京准通商家"))}'
+        f'{_e(a.get("label"))} · {_e(settings.account_purposes_label(a))}'
         f'</option>'
         for a in settings.ACCOUNTS
     )
@@ -11802,7 +11954,7 @@ def login_page(request: Request):
       <div class="metaline">
         <span>登录态写入 <code>{_e(settings.AUTH_DIR)}</code></span><span class="dot"></span>
         <span>容器重启后依然有效</span><span class="dot"></span>
-        <span>支持京准通商家 / POP 订单店 / 普通京东（京东联盟）分别登录</span>
+        <span>支持京准通商家 / POP 订单店 / 普通京东（京东联盟）分别登录，同一账号可同时选多个用途</span>
       </div>
       <div class="stat-pills">
         <span class="stat-pill"><i style="background:var(--primary)"></i>全部账号 <b id="statTotal">{total_cnt}</b></span>
@@ -11894,17 +12046,19 @@ def login_page(request: Request):
     </div>
   </div>
   <p class="hint" style="margin-top:0">
-    在这里可以自定义每个账号的<b>登录通道</b>与<b>控制台/报表展示开关</b>（实时写回 <code>config/accounts.json</code>）。
+    在这里可以自定义每个账号的<b>用途（可多选）</b>与<b>控制台/报表展示开关</b>（实时写回 <code>config/accounts.json</code>）。
+    同一账号可同时勾选多个用途（例如「沛沛佳pop」同时用作 <b>POP 订单店 + 京东联盟</b>）：登录态共用同一个浏览器 Profile，
+    检查登录态/保活时只需额外访问各用途对应页面即可。
     暂未开广告的店铺（如蛇吞象蔬菜、沛沛佳pop）关闭「控制台/报表展示」后，将不会出现在控制台和各广告报表中，也不参与夜间广告抓取；以后开广告时随时再打开即可。
   </p>
 
   <div class="add-bar">
     <input id="newAccName" placeholder="账号名称，例如「ZJD京东联盟」或「梓云茶2店」" style="width:250px;max-width:100%">
-    <select id="newAccType" title="选择账号类型与登录通道">
-      <option value="jzt">京准通商家（广告+商智）</option>
-      <option value="pop">POP 订单店（仅订单）</option>
-      <option value="union">普通京东 / 京东联盟</option>
-    </select>
+    <span class="purp-row" id="newAccPurp" title="账号用途（可多选，至少选一个）">
+      <label class="purp-chk on"><input type="checkbox" value="jzt" checked>京准通</label>
+      <label class="purp-chk"><input type="checkbox" value="pop">POP订单店</label>
+      <label class="purp-chk"><input type="checkbox" value="union">京东联盟</label>
+    </span>
     <input id="newAccId" placeholder="京准通账户ID（可留空）" inputmode="numeric" style="width:175px">
     <label class="add-chk" id="newAccShowWrap">
       <input type="checkbox" id="newAccShow" checked> 在控制台与报表展示
@@ -11915,7 +12069,7 @@ def login_page(request: Request):
   <div class="tblwrap" style="max-height:none">
     <table><thead><tr>
       <th class="l noSort">账号</th>
-      <th class="l noSort">账号类型 / 登录通道</th>
+      <th class="l noSort">用途（可多选） / 登录通道</th>
       <th class="l noSort">控制台 / 报表展示</th>
       <th class="n noSort">账户ID</th>
       <th class="l noSort">登录态</th>
@@ -11938,6 +12092,7 @@ def login_page(request: Request):
     <div class="legend-item">
       <b>普通京东 / 京东联盟</b>
       走京东个人通用登录页（<code>passport.jd.com</code> → <code>union.jd.com</code>），无需商家或京准通权限，手机京东 App 直接扫码即可，不混入广告报表。
+      <br>多个用途可同时勾选：登录态在同一个 Profile 共享，检查/保活会自动访问各用途页面（如 POP 订单页 + 联盟总览页）。
     </div>
   </div>
 </div>
@@ -11995,6 +12150,7 @@ def api_login_accounts():
             ordered.append(dict(
                 v, key=k, label=a.get("label") or k,
                 loginType=settings.account_login_type(a),
+                purposes=settings.account_purposes(a),
                 showInReports=settings.is_report_account(a),
             ))
             seen.add(k)
@@ -12004,6 +12160,7 @@ def api_login_accounts():
             ordered.append(dict(
                 v, key=k, label=a.get("label") or k,
                 loginType=settings.account_login_type(a) if a else "jzt",
+                purposes=settings.account_purposes(a) if a else [],
                 showInReports=settings.is_report_account(a) if a else True,
             ))
     snap["accounts"] = ordered
@@ -12026,12 +12183,15 @@ def _serialize_account(a: dict, states: dict | None = None) -> dict:
     st = (states or {}).get(a["key"]) or {}
     prof = Path(a.get("user_data_dir") or "")
     lt = settings.account_login_type(a)
+    ps = settings.account_purposes(a)
     return {
         "key": a["key"],
         "label": a.get("label") or a["key"],
-        "account_id": 0 if lt == "union" else int(a.get("account_id") or 0),
+        "account_id": int(a.get("account_id") or 0) if "jzt" in ps else 0,
         "login_type": lt,
         "loginTypeLabel": settings.LOGIN_TYPE_LABELS.get(lt, lt),
+        "purposes": ps,
+        "purposesLabel": settings.account_purposes_label(a),
         "orders_only": settings.is_order_account(a),
         "show_in_reports": settings.is_report_account(a),
         "isMain": a["key"] == settings.MAIN_ACCOUNT,
@@ -12055,7 +12215,8 @@ def api_accounts():
 
 @app.post("/api/accounts/add")
 async def api_accounts_add(request: Request, name: str = "", account_id: str = "",
-                           key: str = "", login_type: str = "", show_in_reports: str = ""):
+                           key: str = "", login_type: str = "", show_in_reports: str = "",
+                           purposes: str = ""):
     """新增账号（同时支持 query 参数和 JSON body；只写配置，profile 在登录后生成）。"""
     body = {}
     if "application/json" in (request.headers.get("content-type") or "").lower():
@@ -12068,6 +12229,10 @@ async def api_accounts_add(request: Request, name: str = "", account_id: str = "
     nm = str(body.get("name") or body.get("label") or name or "").strip()
     ky = str(body.get("key") or key or "").strip()
     lt = str(body.get("login_type") or body.get("loginType") or login_type or "jzt").strip().lower()
+    raw_ps = body.get("purposes", body.get("purposesList", purposes))
+    ps_arg: list[str] | None = None
+    if raw_ps is not None and raw_ps != "":
+        ps_arg = list(raw_ps) if isinstance(raw_ps, (list, tuple)) else [raw_ps]
     raw_aid = body.get("account_id", body.get("accountId", account_id))
     try:
         aid = int(str(raw_aid if raw_aid is not None else "").strip() or 0)
@@ -12080,7 +12245,8 @@ async def api_accounts_add(request: Request, name: str = "", account_id: str = "
     elif str(raw_show or "").strip() != "":
         show = str(raw_show).strip().lower() in ("1", "true", "yes", "on")
     try:
-        acc = settings.add_account(nm, aid, ky or None, login_type=lt, show_in_reports=show)
+        acc = settings.add_account(nm, aid, ky or None, login_type=lt,
+                                   show_in_reports=show, purposes=ps_arg)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "account": _serialize_account(acc)}
@@ -12103,6 +12269,10 @@ async def api_accounts_update(request: Request, key: str = ""):
         return {"ok": False, "error": "缺少账号 key"}
     label = body.get("label", body.get("name", q.get("label", q.get("name"))))
     lt = body.get("login_type", body.get("loginType", q.get("login_type")))
+    raw_ps = body.get("purposes", body.get("purposesList", q.get("purposes")))
+    ps_arg: list[str] | None = None
+    if raw_ps is not None and raw_ps != "":
+        ps_arg = list(raw_ps) if isinstance(raw_ps, (list, tuple)) else [raw_ps]
     raw_show = body.get("show_in_reports", body.get("showInReports", q.get("show_in_reports")))
     show: bool | None = None
     if raw_show is not None and raw_show != "":
@@ -12123,6 +12293,7 @@ async def api_accounts_update(request: Request, key: str = ""):
             login_type=(str(lt) if lt is not None else None),
             show_in_reports=show,
             account_id=aid,
+            purposes=ps_arg,
         )
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
@@ -12199,8 +12370,8 @@ def api_accounts_detect(account: str = ""):
     acc = next((a for a in settings.ACCOUNTS if a["key"] == key), None)
     if acc is None:
         return {"ok": False, "error": "账号不存在"}
-    if settings.is_union_account(acc):
-        return {"ok": False, "error": "普通京东 / 京东联盟账号没有京准通账户ID"}
+    if not settings.has_purpose(acc, "jzt"):
+        return {"ok": False, "error": "该账号没有京准通商家用途，无法识别京准通账户ID"}
     lock = _login._profile_lock
     if not lock.acquire(account=key, timeout=90, name="detect-id"):
         return {"ok": False, "error": lock.busy_reason(key)}

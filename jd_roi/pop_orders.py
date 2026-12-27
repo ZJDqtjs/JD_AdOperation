@@ -105,7 +105,7 @@ def _fmt_ts(ms) -> str:
 
 
 def account(key: str | None = None) -> dict | None:
-    """取 POP 订单账号：优先显式 key，否则取第一个「只看订单」的账号。"""
+    """取 POP 订单账号：优先显式 key，否则取第一个带 POP订单店 用途的账号。"""
     if key:
         acc = settings.get_account(key)
         return acc if settings.is_order_account(acc) else None
@@ -553,8 +553,8 @@ def _run(days: list, key: str | None, log: Callable[[str], None] | None) -> None
     try:
         acc = account(key)
         if not acc:
-            raise RuntimeError("没有配置 POP 订单账号：在 accounts.json 给该账号加 "
-                               '"orders_only": true，或账号名里带 pop')
+            raise RuntimeError("没有配置 POP 订单店账号：到 /login 在账号「用途」里勾选 POP订单店"
+                               "（或 accounts.json 里加 purposes/orders_only）")
         done = _fetch_days(acc, days, emit)
         with _JOB_LOCK:
             _JOB.update({"running": False, "finishedAt": settings.now_iso(),
