@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import dailystore as ds, settings
@@ -889,6 +889,459 @@ def toggle_watchlist(sku: str) -> dict:
         in_pool = True
     out = save_watchlist(skus)
     return {"ok": True, "skuId": sid, "inPool": in_pool, **out}
+
+
+# ---------------------------------------------------------------- 超补爆品（京东联盟「超补爆品」标签）
+# 京东联盟「商品推广 → 全部商品」的 unionSearchGoods 支持 param.skuIds 数组批量查
+# （单页 60 个 SKU），返回的 skuTagList 里带「超补爆品 / 超补爆品|优选」与「超级补贴」标签。
+# 这里按「所选商智账号近 30 天有成交的 SKU」批量查询，3 次请求即可扫完 126 个 SKU。
+_SUPER_LOCK = threading.Lock()
+_SUPER_STOP = threading.Event()
+_SUPER_STATE: dict = {
+    "active": False,
+    "total": 0,
+    "done": 0,
+    "matched": 0,
+    "superSubsidy": 0,
+    "account": "",
+    "accounts": [],
+    "startedAt": None,
+    "finishedAt": None,
+    "error": None,
+    "message": "",
+}
+_SUPER_BATCH_SIZE = 50          # 单批 SKU 数（接口单页 60 条，留余量避免翻页）
+_SUPER_LOOKBACK_DAYS = 30       # 扫描范围：近 30 天有成交的 SKU
+
+_JS_SUPER_FIND_VM = """
+() => {
+  function find(vm){
+    if(!vm) return null;
+    if(vm.$data && Object.prototype.hasOwnProperty.call(vm.$data, 'skuIds')) return vm;
+    for(const c of (vm.$children || [])){ const r = find(c); if(r) return r; }
+    return null;
+  }
+  const root = document.querySelector('#app') && document.querySelector('#app').__vue__;
+  return !!find(root);
+}
+"""
+
+_JS_SUPER_RUN_SEARCH = """
+({skus, pageNo}) => {
+  function find(vm){
+    if(!vm) return null;
+    if(vm.$data && Object.prototype.hasOwnProperty.call(vm.$data, 'skuIds')) return vm;
+    for(const c of (vm.$children || [])){ const r = find(c); if(r) return r; }
+    return null;
+  }
+  const vm = find(document.querySelector('#app') && document.querySelector('#app').__vue__);
+  if(!vm) return false;
+  vm.skuIds = skus;
+  if(vm.page){ vm.page.pageNo = pageNo || 1; }
+  vm.loading = false;
+  if(typeof vm.onSearch === 'function'){ vm.onSearch(); return true; }
+  return false;
+}
+"""
+
+
+def super_config_path() -> Path:
+    settings.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    return settings.CONFIG_DIR / "super_subsidy.json"
+
+
+def super_data_path() -> Path:
+    return _dir() / "super_subsidy.json"
+
+
+def _scope_account_options() -> list[dict]:
+    try:
+        return [{"key": a["key"], "label": a.get("label") or a["key"]}
+                for a in settings.ad_accounts()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def load_super_config() -> dict:
+    """读取超补爆品抓取配置：抓取范围（商智账号）、联盟账号、是否每日自动扫描。"""
+    raw: dict = {}
+    fp = super_config_path()
+    if fp.exists():
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                raw = d
+        except (OSError, ValueError):
+            pass
+    opts = _scope_account_options()
+    valid = [x["key"] for x in opts]
+    accs = [str(x or "").strip() for x in (raw.get("accounts") or []) if str(x or "").strip()]
+    accs = [x for x in accs if x in valid]
+    if not accs:
+        accs = [settings.MAIN_ACCOUNT] if settings.MAIN_ACCOUNT in valid else (valid[:1] or [settings.MAIN_ACCOUNT])
+    union_keys = [a["key"] for a in settings.union_accounts()]
+    uacc = str(raw.get("account") or "").strip()
+    if uacc and uacc not in union_keys:
+        uacc = ""
+    if not uacc:
+        uacc = load_watchlist().get("account") or _default_union_account()[0]
+    return {
+        "accounts": accs,
+        "account": uacc,
+        "auto": bool(raw.get("auto", True)),
+        "updatedAt": str(raw.get("updatedAt") or ""),
+    }
+
+
+def save_super_config(accounts: list[str] | None = None, account: str | None = None,
+                      auto: bool | None = None) -> dict:
+    cur = load_super_config()
+    if accounts is not None:
+        valid = {x["key"] for x in _scope_account_options()}
+        raw = accounts if isinstance(accounts, (list, tuple, set)) else [accounts]
+        clean = []
+        for x in raw:
+            k = str(x or "").strip()
+            if k in valid and k not in clean:
+                clean.append(k)
+        if not clean:
+            raise ValueError("超补爆品抓取范围至少选择一个账号")
+        cur["accounts"] = clean
+    if account is not None:
+        a = str(account or "").strip()
+        union_keys = {x["key"] for x in settings.union_accounts()}
+        if a and a not in union_keys:
+            raise ValueError("所选账号没有「京东联盟」用途，请先在 /login 勾选")
+        if not a:
+            a = load_watchlist().get("account") or _default_union_account()[0]
+        cur["account"] = a
+    if auto is not None:
+        cur["auto"] = bool(auto)
+    cur["updatedAt"] = settings.now_iso()
+    payload = {"accounts": cur["accounts"], "account": cur["account"],
+               "auto": cur["auto"], "updatedAt": cur["updatedAt"]}
+    fp = super_config_path()
+    with _FILE_LOCK:
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(fp)
+    return load_super_config()
+
+
+def load_super_data() -> dict:
+    fp = super_data_path()
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    rows = d.get("rows")
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+    if not isinstance(rows, list):
+        rows = []
+    d["rows"] = rows
+    return d
+
+
+def _save_super_data(data: dict) -> None:
+    fp = super_data_path()
+    with _FILE_LOCK:
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(fp)
+
+
+def _super_scope_skus(accounts: list[str]) -> list[str]:
+    """按所选商智账号取近 30 天有成交的 SKU（去重、保持成交额降序）。"""
+    from . import pricewatch
+    today = ds.today()
+    start = (today - timedelta(days=_SUPER_LOOKBACK_DAYS - 1)).isoformat()
+    out: list[str] = []
+    seen: set[str] = set()
+    for key in accounts or []:
+        try:
+            pw = pricewatch.build(key, start, today.isoformat())
+        except Exception:  # noqa: BLE001
+            continue
+        for r in (pw.get("rows") or []):
+            sid = str(r.get("skuId") or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+    return out
+
+
+def _parse_super_item(g: dict) -> dict | None:
+    """解析联盟搜索返回的单个商品：标签（超补爆品 / 超级补贴）+ 券后价 + 佣金。"""
+    if not isinstance(g, dict):
+        return None
+    sid = str(g.get("skuId") or "").strip()
+    if not sid:
+        return None
+    base = _parse_union_web_item(g) or {}
+    tags: list[str] = []
+    for t in (g.get("skuTagList") or []):
+        if isinstance(t, dict):
+            nm = str(t.get("name") or "").strip()
+            if nm and nm not in tags:
+                tags.append(nm)
+    img = str(g.get("imageUrl") or "").strip()
+    if img.startswith("//"):
+        img = "https:" + img
+    comm = _f(g.get("commission"))
+    return {
+        "skuId": sid,
+        "name": str(g.get("skuName") or base.get("name") or "")[:200],
+        "imageUrl": img,
+        "tags": tags,
+        "isChaoBu": any("超补爆品" in t for t in tags),
+        "isSuperSubsidy": any("超级补贴" in t for t in tags),
+        "finalPrice": base.get("finalPrice"),
+        "listPrice": base.get("listPrice"),
+        "lowestPrice": base.get("lowestPrice"),
+        "coupons": base.get("coupons") or [],
+        "couponLabel": base.get("couponLabel") or "",
+        "commissionShare": (base.get("commissionShare")
+                            if base.get("commissionShare") is not None
+                            else _f(g.get("commissionShare"))),
+        "commission": round(comm, 2) if comm is not None else None,
+        "shopName": base.get("shopName") or str((g.get("shopInfo") or {}).get("shopName") or ""),
+        "at": settings.now_iso(),
+    }
+
+
+def super_scan_status() -> dict:
+    with _SUPER_LOCK:
+        st = dict(_SUPER_STATE)
+    cfg = load_super_config()
+    last = load_super_data()
+    st["config"] = cfg
+    st["accountOptions"] = [{"key": a["key"], "label": a.get("label") or a["key"]}
+                            for a in settings.union_accounts()]
+    st["scopeOptions"] = _scope_account_options()
+    st["last"] = {k: last.get(k) for k in (
+        "day", "updatedAt", "account", "accountLabel", "accounts", "accountLabels",
+        "total", "checked", "matched", "superSubsidy", "failedCount", "error"
+    ) if k in last}
+    st["last"]["rowsCount"] = len(last.get("rows") or [])
+    return st
+
+
+def stop_super_scan() -> dict:
+    _SUPER_STOP.set()
+    with _SUPER_LOCK:
+        if _SUPER_STATE.get("active"):
+            _SUPER_STATE["message"] = "正在停止…"
+    return {"ok": True}
+
+
+def start_super_scan(accounts: list[str] | None = None, account: str | None = None,
+                     log=None) -> dict:
+    """启动超补爆品扫描（后台线程；同一时间只跑一个）。"""
+    cfg = load_super_config()
+    if accounts is not None or account is not None:
+        cfg = save_super_config(accounts=accounts, account=account)
+    accounts = list(cfg.get("accounts") or [])
+    union_acc = str(cfg.get("account") or "").strip()
+    if not union_acc:
+        union_acc = load_watchlist().get("account") or _default_union_account()[0]
+    acc_obj = next((a for a in settings.union_accounts() if a["key"] == union_acc), None)
+    if acc_obj is None:
+        return {"ok": False, "error": "没有可用的京东联盟账号（请先在 /login 给账号勾选「京东联盟」用途）"}
+    with _SUPER_LOCK:
+        if _SUPER_STATE.get("active"):
+            return {"ok": False, "error": "超补爆品扫描正在进行，请稍候"}
+        _SUPER_STATE.update({
+            "active": True, "total": 0, "done": 0, "matched": 0, "superSubsidy": 0,
+            "account": union_acc, "accounts": accounts,
+            "startedAt": settings.now_iso(), "finishedAt": None,
+            "error": None, "message": "准备扫描超补爆品…",
+        })
+    _SUPER_STOP.clear()
+    threading.Thread(target=_super_scan_worker, args=(accounts, union_acc),
+                     kwargs={"log": log}, name="super-subsidy", daemon=True).start()
+    return {"ok": True, "accounts": accounts, "account": union_acc}
+
+
+def _super_scan_worker(accounts: list[str], union_acc: str, log=None) -> None:
+    from . import browser, profile_lock
+
+    def say(msg: str) -> None:
+        with _SUPER_LOCK:
+            _SUPER_STATE["message"] = msg
+        print(f"[超补爆品] {msg}", flush=True)
+        if log:
+            try:
+                log(f"[超补爆品] {msg}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    got_lock = False
+    pw = ctx = None
+    try:
+        skus = _super_scope_skus(accounts)
+        with _SUPER_LOCK:
+            _SUPER_STATE["total"] = len(skus)
+        if not skus:
+            raise RuntimeError("所选账号近 30 天没有有成交的 SKU")
+        acc_lbl = _account_label(union_acc)
+        scope_lbl = "、".join(_account_label(k) for k in accounts)
+        say(f"共 {len(skus)} 个 SKU（范围：{scope_lbl}），用「{acc_lbl}」打开京东联盟批量查询…")
+        if not profile_lock.acquire(account=union_acc, timeout=300, name="super-subsidy"):
+            raise RuntimeError(profile_lock.busy_reason(union_acc))
+        got_lock = True
+        pw, ctx = browser.launch_with_state(headless=True, account=union_acc)
+        page = ctx.new_page()
+        hits: list[tuple[int, dict | None]] = []
+
+        def on_resp(resp):
+            if "unionSearchGoods" in resp.url:
+                try:
+                    txt = resp.text()
+                except Exception:  # noqa: BLE001
+                    txt = ""
+                try:
+                    j = json.loads(txt) if txt else None
+                except Exception:  # noqa: BLE001
+                    j = None
+                hits.append((resp.status, j if isinstance(j, dict) else None))
+
+        page.on("response", on_resp)
+        page.goto("https://union.jd.com/proManager/index?pageNo=1",
+                  wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(4500)
+        if _page_is_login_wall(page):
+            raise RuntimeError(f"京东联盟登录态已失效，请到 /login 重新登录「{acc_lbl}」")
+        # 切到「全部商品」标签（themeId=0），该视图的搜索组件支持 param.skuIds 批量查
+        tab = page.locator("label.el-radio-button", has_text="全部商品")
+        if not tab.count():
+            raise RuntimeError("未找到京东联盟「全部商品」标签，页面结构可能已变化")
+        try:
+            tab.first.click(timeout=5000)
+        except Exception:  # noqa: BLE001
+            pass
+        page.wait_for_timeout(4500)
+        if not page.evaluate(_JS_SUPER_FIND_VM):
+            page.wait_for_timeout(2500)
+        if not page.evaluate(_JS_SUPER_FIND_VM):
+            raise RuntimeError("未找到京东联盟商品搜索组件，无法批量查询")
+        if hits and hits[-1][0] == 403:
+            raise RuntimeError("京东联盟搜索被限流(403)，请稍后再试")
+
+        items: dict[str, dict] = {}
+        wanted = set(skus)
+        chunks = [skus[i:i + _SUPER_BATCH_SIZE]
+                  for i in range(0, len(skus), _SUPER_BATCH_SIZE)]
+        for idx, chunk in enumerate(chunks, 1):
+            if _SUPER_STOP.is_set():
+                raise RuntimeError("已手动停止")
+            if idx > 1:
+                time.sleep(random.uniform(3.2, 5.2))
+            hits.clear()
+            if not page.evaluate(_JS_SUPER_RUN_SEARCH,
+                                 {"skus": ",".join(chunk), "pageNo": 1}):
+                raise RuntimeError("批量查询调用失败（页面搜索组件未就绪）")
+            got = None
+            for _ in range(30):
+                if hits:
+                    got = hits[-1]
+                    break
+                page.wait_for_timeout(500)
+            if not got:
+                raise RuntimeError("京东联盟搜索接口未响应（可能被限流或网络异常）")
+            st_code, j = got
+            if st_code == 403:
+                raise RuntimeError("京东联盟搜索被限流(403)，请稍后再试")
+            if st_code != 200 or not isinstance(j, dict):
+                raise RuntimeError(f"京东联盟搜索返回异常（HTTP {st_code}）")
+            sp = ((j.get("result") or {}).get("skuPage") or {})
+            for it in (sp.get("result") or []):
+                rec = _parse_super_item(it)
+                if rec and rec["skuId"] in wanted:
+                    items[rec["skuId"]] = rec
+            page_no = 1
+            while sp.get("hasNext") and page_no < 20 and not _SUPER_STOP.is_set():
+                page_no += 1
+                time.sleep(random.uniform(3.2, 5.2))
+                hits.clear()
+                page.evaluate(_JS_SUPER_RUN_SEARCH,
+                              {"skus": ",".join(chunk), "pageNo": page_no})
+                got2 = None
+                for _ in range(30):
+                    if hits:
+                        got2 = hits[-1]
+                        break
+                    page.wait_for_timeout(500)
+                if not got2 or got2[0] != 200 or not isinstance(got2[1], dict):
+                    break
+                sp = (((got2[1].get("result") or {}).get("skuPage")) or {})
+                for it in (sp.get("result") or []):
+                    rec = _parse_super_item(it)
+                    if rec and rec["skuId"] in wanted:
+                        items[rec["skuId"]] = rec
+            done_n = min(len(items), len(skus))
+            matched_n = sum(1 for r in items.values() if r.get("isChaoBu"))
+            with _SUPER_LOCK:
+                _SUPER_STATE["done"] = done_n
+                _SUPER_STATE["matched"] = matched_n
+                _SUPER_STATE["superSubsidy"] = sum(
+                    1 for r in items.values() if r.get("isSuperSubsidy"))
+            say(f"已查询 {done_n}/{len(skus)} 个 SKU，其中超补爆品 {matched_n} 个…")
+
+        rows = list(items.values())
+        rows.sort(key=lambda r: (0 if r.get("isChaoBu") else 1,
+                                 -(r.get("commission") or 0)))
+        matched = sum(1 for r in rows if r.get("isChaoBu"))
+        super_cnt = sum(1 for r in rows if r.get("isSuperSubsidy"))
+        missing = [s for s in skus if s not in items]
+        data = {
+            "day": ds.today().isoformat(),
+            "updatedAt": settings.now_iso(),
+            "account": union_acc,
+            "accountLabel": acc_lbl,
+            "accounts": list(accounts),
+            "accountLabels": [_account_label(k) for k in accounts],
+            "total": len(skus),
+            "checked": len(rows),
+            "matched": matched,
+            "superSubsidy": super_cnt,
+            "failed": missing[:80],
+            "failedCount": len(missing),
+            "rows": rows,
+            "error": None,
+        }
+        _save_super_data(data)
+        with _SUPER_LOCK:
+            _SUPER_STATE.update({
+                "active": False, "finishedAt": settings.now_iso(),
+                "done": len(skus), "matched": matched, "superSubsidy": super_cnt,
+                "message": f"扫描完成：{len(skus)} 个 SKU，超补爆品 {matched} 个（其中超级补贴 {super_cnt} 个）",
+            })
+        say(f"扫描完成：{len(skus)} 个 SKU，超补爆品 {matched} 个")
+    except Exception as exc:  # noqa: BLE001
+        err = str(exc) if isinstance(exc, RuntimeError) else f"{type(exc).__name__}: {exc}"
+        with _SUPER_LOCK:
+            _SUPER_STATE.update({
+                "active": False, "finishedAt": settings.now_iso(),
+                "error": err[:300], "message": f"扫描失败：{err[:200]}",
+            })
+        say(f"扫描失败：{err[:200]}")
+    finally:
+        try:
+            ctx and ctx.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            pw and pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        if got_lock:
+            try:
+                profile_lock.release(union_acc)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _parse_union_web_item(g: dict) -> dict | None:

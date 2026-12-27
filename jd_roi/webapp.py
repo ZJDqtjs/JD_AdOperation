@@ -4698,6 +4698,7 @@ var WATCH_LIST = (INIT.watchlist || []).slice(), WATCH_SET = {};
 WATCH_LIST.forEach(function(s){ WATCH_SET[String(s)] = true; });
 var WATCH_ONLY = false, WATCH_TODAY = {}, WATCH_ACC_LABEL = INIT.watchAccountLabel || 'ZJD京东联盟', WATCH_POLLING = false;
 var WATCH_ACCS = (INIT.watchAccounts || []).slice(), WATCH_ACC_KEY = INIT.watchAccount || '';
+var SUPER = null, SUPER_ST = null, SUPER_POLLING = false;
 var WATCH_CUR = '', WATCH_QUEUE = [], WATCH_LOGIN_EXPIRED = false;
 var TOP_POLLING = false, TOP_ST = null;
 var PROMO_FILTER = 'promo', PROMO_SORT = {k:'diff', d:1};
@@ -5528,6 +5529,7 @@ function load(acc, s, e, isCustom){
       render(); kpis(); cover();
       renderWatch();
       renderPromo();
+      loadSuper();
       loadRt(acc);
       loadSnap(acc);
       loadForecast(acc);
@@ -6157,7 +6159,7 @@ function loadSnap(acc){
 }
 
 function setTab(name){
-  if(['live', 'promo', 'watch', 'seckill', 'table'].indexOf(name) < 0) name = 'live';
+  if(['live', 'promo', 'watch', 'seckill', 'table', 'super'].indexOf(name) < 0) name = 'live';
   CUR_TAB = name;
   var tabs = document.querySelectorAll('.pwTab');
   for(var i = 0; i < tabs.length; i++){
@@ -6171,7 +6173,214 @@ function setTab(name){
   if(name === 'table' && CH){ setTimeout(function(){ CH.resize(); }, 20); }
   if(name === 'watch'){ renderWatch(); loadWatchStatus(); }
   if(name === 'promo'){ renderPromo(); }
+  if(name === 'super'){ renderSuper(); loadSuper(); }
   if(LAST) syncUrl($('pwAcc').value, $('pwStart').value, $('pwEnd').value, !!INIT.custom);
+}
+
+/* ---------------------------------------------------------------- 超补爆品（京东联盟「超补爆品」标签） */
+function renderSuperStatus(){
+  var st = SUPER_ST || {};
+  var last = st.last || {};
+  var el = $('superCfgStatus');
+  if(el){
+    var bits = [];
+    if(last.updatedAt){
+      bits.push('最近扫描 <b>' + esc(String(last.updatedAt).replace('T',' ').slice(0,16)) + '</b>');
+      bits.push('范围 <b>' + esc((last.accountLabels || last.accounts || []).join('、') || '—') + '</b>');
+      bits.push('已查 <b>' + cnt(last.checked) + '/' + cnt(last.total) + '</b>');
+      bits.push('超补爆品 <b style="color:#dc2626">' + cnt(last.matched) + '</b> 个');
+    } else {
+      bits.push('还没有扫描记录');
+    }
+    if(st.active){
+      bits.push('<b style="color:var(--primary)">' + esc(st.message || '扫描中…') + '</b>');
+    } else if(st.error){
+      bits.push('<span style="color:var(--redink)">上次失败：' + esc(st.error) + '</span>');
+    }
+    el.innerHTML = bits.join(' · ');
+  }
+  var msgEl = $('superMsg');
+  if(msgEl && !st.active && st.message && !st.error){
+    msgEl.className = 'un-msg ok';
+    msgEl.textContent = st.message;
+  }
+  var rb = $('superRunBtn'), sb = $('superStopBtn'), tabRun = $('pwSuperRunBtn');
+  if(rb){ rb.style.display = st.active ? 'none' : ''; }
+  if(tabRun){ tabRun.style.display = st.active ? 'none' : ''; }
+  if(sb){ sb.style.display = st.active ? '' : 'none'; }
+}
+function renderSuperCfg(){
+  var st = SUPER_ST || {};
+  var cfg = st.config || {};
+  var scopes = st.scopeOptions || [];
+  var accs = st.accountOptions || [];
+  var box = $('superScopeBox');
+  if(box){
+    var sel = cfg.accounts || [];
+    box.innerHTML = scopes.length ? scopes.map(function(a){
+      var on = sel.indexOf(a.key) >= 0;
+      return '<label class="purp-chk p-jzt' + (on ? ' on' : '') + '" title="勾选后扫描该账号近 30 天有成交的 SKU">'
+        + '<input type="checkbox" value="' + esc(a.key) + '"' + (on ? ' checked' : '') + '>' + esc(a.label) + '</label>';
+    }).join('') : '<span class="hint" style="margin:0">没有可选的商智账号</span>';
+    var cbs = box.querySelectorAll('input[type=checkbox]');
+    for(var i=0;i<cbs.length;i++){
+      cbs[i].addEventListener('change', function(){
+        this.parentNode.classList.toggle('on', this.checked);
+      });
+    }
+  }
+  var selEl = $('superUnionAcc');
+  if(selEl){
+    selEl.innerHTML = accs.map(function(a){
+      return '<option value="' + esc(a.key) + '"' + (a.key === cfg.account ? ' selected' : '') + '>' + esc(a.label) + '</option>';
+    }).join('');
+    if(cfg.account) selEl.value = cfg.account;
+  }
+  if($('superAuto')) $('superAuto').checked = cfg.auto !== false;
+  renderSuperStatus();
+}
+function superCfgFromUi(){
+  var box = $('superScopeBox');
+  var accounts = [];
+  var hasBox = !!(box && box.querySelectorAll('input[type=checkbox]').length);
+  if(hasBox){
+    var cbs = box.querySelectorAll('input[type=checkbox]');
+    for(var i=0;i<cbs.length;i++){ if(cbs[i].checked) accounts.push(cbs[i].value); }
+  }
+  var account = $('superUnionAcc') ? $('superUnionAcc').value : '';
+  var auto = $('superAuto') ? !!$('superAuto').checked : true;
+  if(!hasBox && SUPER_ST && SUPER_ST.config){
+    accounts = (SUPER_ST.config.accounts || []).slice();
+    if(!account) account = SUPER_ST.config.account || '';
+  }
+  return {accounts: accounts, account: account, auto: auto};
+}
+function renderSuper(){
+  var box = $('pwSuperBody'), msgEl = $('pwSuperMsg'), cntEl = $('pwSuperCount'), tb = $('tabBadgeSuper');
+  var data = (SUPER && SUPER.data) || {};
+  var rowsAll = data.rows || [];
+  var matched = rowsAll.filter(function(x){ return x.isChaoBu; });
+  var superCnt = rowsAll.filter(function(x){ return x.isSuperSubsidy; }).length;
+  if(tb){
+    tb.textContent = String(matched.length);
+    tb.className = 'pill' + (matched.length ? ' hot' : '');
+  }
+  var accLbl = data.accountLabel || ((SUPER && SUPER.config && SUPER.config.account) || '—');
+  var accEl = $('pwSuperAcc');
+  if(accEl) accEl.textContent = '联盟账号：' + accLbl;
+  if(msgEl){
+    if(!data.updatedAt){
+      msgEl.innerHTML = '还没有超补爆品扫描记录：点右上角「超补抓取设置」选择范围后「立即扫描」。';
+    } else {
+      var scope = (data.accountLabels || data.accounts || []).join('、');
+      var bits = '最近扫描 <b>' + esc(String(data.updatedAt).replace('T',' ').slice(0,16)) + '</b>'
+        + ' · 范围 <b>' + esc(scope || '—') + '</b>'
+        + ' · 已查 <b>' + cnt(data.checked) + '/' + cnt(data.total) + '</b> 个 SKU'
+        + ' · 超补爆品 <b style="color:#dc2626">' + cnt(matched.length) + '</b> 个'
+        + ' · 同时超级补贴 <b>' + cnt(superCnt) + '</b> 个';
+      if(data.failedCount) bits += ' · 未匹配 <b>' + cnt(data.failedCount) + '</b> 个';
+      if(data.error) bits += ' · <span style="color:var(--redink)">' + esc(data.error) + '</span>';
+      msgEl.innerHTML = bits;
+    }
+  }
+  if(!box) return;
+  var kw = ($('pwSuperSearch') ? $('pwSuperSearch').value : '').trim();
+  var list = matched.filter(function(x){
+    if(kw && !_matchQ(String(x.skuId) + ' ' + String(x.name || '') + ' ' + (x.tags || []).join(' '), kw)) return false;
+    return true;
+  });
+  list.sort(function(a, b){
+    var va = Number(a.amt || 0), vb = Number(b.amt || 0);
+    if(va !== vb) return vb - va;
+    return Number(b.commission || 0) - Number(a.commission || 0);
+  });
+  if(cntEl) cntEl.textContent = '显示 ' + list.length + ' / ' + matched.length + ' 个超补爆品';
+  if(!list.length){
+    box.innerHTML = '<div class="pwempty">' + (data.updatedAt ? '当前筛选下没有超补爆品商品。' : '还没有扫描记录，点右上角「立即扫描」。') + '</div>';
+    return;
+  }
+  var html = '<div class="tblwrap long"><table class="sktbl"><thead><tr>'
+    + '<th class="l noSort">商品</th>'
+    + '<th class="l noSort">超补标签</th>'
+    + '<th class="n noSort">联盟到手价 / 券</th>'
+    + '<th class="n noSort">佣金</th>'
+    + '<th class="n noSort">商智最新价</th>'
+    + '<th class="n noSort">采购 / 价差</th>'
+    + '<th class="n noSort">成交件数 / 金额</th>'
+    + '</tr></thead><tbody>';
+  list.forEach(function(x){
+    var sid = String(x.skuId || '');
+    var r = null;
+    ROWS.forEach(function(z){ if(String(z.skuId) === sid) r = z; });
+    var img = x.imageUrl ? '<img src="'+esc(x.imageUrl)+'" alt="" loading="lazy">'
+      : (r && r.img ? '<img src="'+esc(r.img)+'" alt="" loading="lazy">' : '<span class="pwph"></span>');
+    var name = x.name || (r && r.itemName) || sid;
+    var tags = (x.tags || []).map(function(t){
+      var s = String(t || '');
+      var cls = (s.indexOf('超补爆品') >= 0 || s.indexOf('超级补贴') >= 0) ? 'pwbadge pb-coupon' : 'pwbadge';
+      return '<span class="'+cls+'">'+esc(s)+'</span>';
+    }).join(' ');
+    var priceSub = [];
+    if(x.listPrice && x.finalPrice && Number(x.listPrice) > Number(x.finalPrice)) priceSub.push('原价 ' + money(x.listPrice));
+    if(x.couponLabel) priceSub.push(x.couponLabel);
+    if(x.shopName) priceSub.push(x.shopName);
+    var comm = num(x.commissionShare);
+    var commHtml = (comm !== null ? fx(comm, 1) + '%' : '<span class="flat">—</span>')
+      + (num(x.commission) !== null ? '<div class="pwsub">预估 ¥' + fx(x.commission, 2) + '</div>' : '');
+    var sz = num(r ? r.priceLatest : x.priceLatest);
+    var szHtml = sz !== null ? money(sz) : '<span class="flat">—</span>';
+    if(r && r.latestDay) szHtml += '<div class="pwsub">' + esc(String(r.latestDay).slice(5)) + '</div>';
+    var sup = num(r ? r.supplyGross : x.supplyGross);
+    var supHtml = '<span class="flat">—</span>';
+    if(sup !== null && sup > 0){
+      var front = num(r ? realPriceOf(r) : x.finalPrice);
+      var diff = front !== null ? Number((front - sup).toFixed(2)) : null;
+      supHtml = money(sup);
+      if(diff !== null && diff < 0) supHtml += '<div class="pwsub"><span class="pwbadge pb-invert">倒挂 ' + fx(diff, 2) + '元</span></div>';
+      else if(diff !== null) supHtml += '<div class="pwsub">差 +' + fx(diff, 2) + '元</div>';
+    }
+    var qty = r ? r.qty : x.qty, amt = r ? r.amt : x.amt;
+    html += '<tr class="pwrow" data-sku="'+esc(sid)+'" onclick="PW.openModal(\''+esc(sid)+'\')">'
+      + '<td class="l sk-nm-cell"><div class="pwsku">'+copyBtn(sid, name, x.finalPrice)+watchBtn(sid)+img
+      + '<div><div class="nm" title="'+esc(name)+'">'+esc(shortName(name)||sid)+'</div>'
+      + '<div class="id">'+skuLink(sid)+'</div></div></div></td>'
+      + '<td class="l"><div class="pwbadges">'+tags+'</div></td>'
+      + '<td><span class="pwcur">'+money(x.finalPrice)+'</span>'
+        + (priceSub.length ? '<div class="pwsub">'+esc(priceSub.join(' · '))+'</div>' : '') + '</td>'
+      + '<td>'+commHtml+'</td>'
+      + '<td>'+szHtml+'</td>'
+      + '<td>'+supHtml+'</td>'
+      + '<td>'+cnt(qty)+'<div class="pwsub">'+money(amt)+'</div></td>'
+      + '</tr>';
+  });
+  html += '</tbody></table></div>';
+  box.innerHTML = html;
+}
+function loadSuper(){
+  fetch('/api/price/super-subsidy', {cache:'no-store'})
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if(!j || !j.ok) return;
+      SUPER = j;
+      SUPER_ST = j;
+      renderSuperCfg();
+      renderSuper();
+      if(j.active && !SUPER_POLLING){ SUPER_POLLING = true; pollSuper(); }
+    }).catch(function(){});
+}
+function pollSuper(){
+  setTimeout(function(){
+    fetch('/api/price/super-subsidy/status', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j || !j.ok){ SUPER_POLLING = false; return; }
+        SUPER_ST = j;
+        renderSuperStatus();
+        if(j.active){ pollSuper(); return; }
+        SUPER_POLLING = false;
+        loadSuper();
+      }).catch(function(){ SUPER_POLLING = false; });
+  }, 2000);
 }
 
 /* ---------------------------------------------------------------- 优惠力度榜（前台价 - 采购价越小力度越大） */
@@ -6918,6 +7127,51 @@ window.PW = {
       loadTopProbe();
     }).catch(function(e){ msg('保存设置失败：' + e, true); });
   },
+  saveSuperCfg: function(){
+    var p = superCfgFromUi();
+    var box = $('superMsg');
+    if(!p.accounts.length){
+      if(box){ box.className='un-msg bad'; box.textContent='超补爆品抓取范围至少选择一个账号'; }
+      return;
+    }
+    if(box){ box.className='un-msg info'; box.textContent='正在保存…'; }
+    fetch('/api/price/super-subsidy/config', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(p)
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){ if(box){ box.className='un-msg bad'; box.textContent=j.error || '保存失败'; } return; }
+      SUPER_ST = j;
+      renderSuperCfg();
+      var lbls = (j.scopeOptions || []).filter(function(a){ return p.accounts.indexOf(a.key) >= 0; })
+        .map(function(a){ return a.label; });
+      if(box){ box.className='un-msg ok'; box.textContent='已保存超补爆品抓取范围：' + lbls.join('、') + (p.auto ? '（每日 08:30 自动扫描）' : '（仅手动扫描）'); }
+      loadSuper();
+    }).catch(function(e){ if(box){ box.className='un-msg bad'; box.textContent='保存失败：' + e; } });
+  },
+  runSuper: function(){
+    var p = superCfgFromUi();
+    var box = $('superMsg');
+    if(!p.accounts.length){
+      if(box){ box.className='un-msg bad'; box.textContent='超补爆品抓取范围至少选择一个账号'; }
+      msg('请先在「查价设置 → ④ 超补爆品抓取」里勾选抓取范围', true);
+      return;
+    }
+    if(box){ box.className='un-msg info'; box.textContent='正在启动超补爆品扫描…'; }
+    fetch('/api/price/super-subsidy/run', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(p)
+    }).then(function(r){ return r.json(); }).then(function(j){
+      if(!j.ok){
+        if(box){ box.className='un-msg bad'; box.textContent=j.error || '启动失败'; }
+        msg('超补爆品扫描未启动：' + (j.error || ''), true);
+        return;
+      }
+      if(box){ box.className='un-msg info'; box.textContent='正在扫描超补爆品（京东联盟批量按 SKU 查询）…'; }
+      msg('已开始扫描超补爆品…');
+      if(!SUPER_POLLING){ SUPER_POLLING = true; pollSuper(); }
+    }).catch(function(e){ if(box){ box.className='un-msg bad'; box.textContent='启动失败：' + e; } });
+  },
+  stopSuper: function(){
+    fetch('/api/price/super-subsidy/stop', {method:'POST'}).then(function(r){ return r.json(); });
+  },
   copy: function(btn, ev){
     if(ev) ev.stopPropagation();
     var sku = btn.getAttribute('data-sku') || '';
@@ -7017,6 +7271,7 @@ window.PW = {
     m.classList.add('on');
     window.PW.unionTab(tab || 'daily');
     loadTopProbe();
+    loadSuper();
     fetch('/api/price/union/config', {cache:'no-store'})
       .then(function(r){ return r.json(); })
       .then(function(j){
@@ -7547,7 +7802,7 @@ def price_page(request: Request):
         except ValueError:
             pass
     tab = q.get("tab") or ""
-    if tab not in ("live", "promo", "watch", "seckill", "table"):
+    if tab not in ("live", "promo", "watch", "seckill", "table", "super"):
         tab = ""
     opts = ('<option value="all"%s>全部账号（总览）</option>'
             % (" selected" if acc == "all" else "")) + "".join(
@@ -7625,6 +7880,9 @@ def price_page(request: Request):
   <button type="button" class="pwTab" data-tab="promo" onclick="PW.tab('promo')">
     优惠力度榜 <span class="pill" id="tabBadgePromo">—</span>
   </button>
+  <button type="button" class="pwTab" data-tab="super" onclick="PW.tab('super')">
+    超补爆品 <span class="pill" id="tabBadgeSuper">—</span>
+  </button>
 </div>
 
 <!-- 页签 1：今日盯盘（今日实时 + 销量变动榜 + 可折叠夜间自动核算） -->
@@ -7681,6 +7939,24 @@ def price_page(request: Request):
       <span class="hint" id="pwPromoCount" style="margin:0"></span>
     </div>
     <div id="pwPromoBody" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<!-- 页签 1.3：超补爆品（京东联盟「超补爆品」标签 / 超级补贴） -->
+<div class="pwPane" data-pane="super">
+  <div class="card" id="pwSuperCard">
+    <h2>超补爆品
+      <span class="tagline">京东联盟「超补爆品」标签（超级补贴）· 按 SKU 批量查询 · 只扫描抓取设置里勾选的商智账号</span>
+      <span class="wl-src" id="pwSuperAcc" style="margin-left:auto">联盟账号：—</span>
+      <button type="button" class="btn sec mini" style="margin-left:6px" onclick="PW.openUnion('super')">超补抓取设置</button>
+      <button type="button" class="btn mini" style="margin-left:6px" id="pwSuperRunBtn" onclick="PW.runSuper()">立即扫描</button></h2>
+    <div class="hint" id="pwSuperMsg" style="margin-bottom:8px">读取超补爆品扫描结果…</div>
+    <div class="toolbar" style="margin-top:8px">
+      <input id="pwSuperSearch" placeholder="筛选 SKU / 商品名 / 标签…" title="多词筛选：「；」任一命中，「：」同时命中" oninput="PW.renderSuper()"
+             style="min-width:220px;padding:6px 10px;border-radius:8px;border:1px solid var(--line)">
+      <span class="hint" id="pwSuperCount" style="margin:0"></span>
+    </div>
+    <div id="pwSuperBody" style="margin-top:10px"></div>
   </div>
 </div>
 
@@ -7814,6 +8090,7 @@ def price_page(request: Request):
       <button type="button" class="chip on" data-ut="daily" onclick="PW.unionTab('daily')">① 按天分批查全店（推荐）</button>
       <button type="button" class="chip" data-ut="script" onclick="PW.unionTab('script')">② 浏览器油猴同步</button>
       <button type="button" class="chip" data-ut="openapi" onclick="PW.unionTab('openapi')">③ 京东联盟 OpenAPI</button>
+      <button type="button" class="chip" data-ut="super" onclick="PW.unionTab('super')">④ 超补爆品抓取</button>
     </div>
     <div class="un-pane on" data-up="daily">
       <div class="un-steps" style="margin-bottom:10px">
@@ -7856,6 +8133,36 @@ def price_page(request: Request):
       </div>
       <div class="un-msg" id="tpModalMsg"></div>
     </div>
+    <div class="un-pane" data-up="super">
+      <div class="un-steps">
+        <b>超补爆品抓取（京东联盟「超补爆品」标签）</b><br>
+        用所选京东联盟账号打开联盟「全部商品」，按 SKU 批量查询（每批 50 个 SKU，126 个 SKU 约 3 次请求即可查完），
+        读取返回的 <code>skuTagList</code> 是否包含「超补爆品 / 超补爆品|优选」与「超级补贴」标签。
+        只扫描下方勾选商智账号近 30 天有成交的 SKU；结果展示在「SKU 前台价 → 超补爆品」页签。
+      </div>
+      <div class="un-fld" style="margin-top:10px">
+        <label>抓取范围（商智账号，可多选）</label>
+        <div id="superScopeBox" class="purp-row" style="margin-top:5px"></div>
+      </div>
+      <div class="un-grid" style="margin-top:8px">
+        <div class="un-fld">
+          <label>京东联盟账号（登录态）</label>
+          <select id="superUnionAcc" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--canvas);font-family:inherit;font-size:12.5px"></select>
+        </div>
+        <div class="un-fld" style="display:flex;align-items:flex-end;padding-bottom:8px">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;color:var(--ink);font-size:13px">
+            <input type="checkbox" id="superAuto" checked style="width:auto"> 每日 08:30 自动扫描超补爆品
+          </label>
+        </div>
+      </div>
+      <div class="hint" id="superCfgStatus" style="margin:8px 0 0">读取超补爆品扫描状态…</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button type="button" class="btn" onclick="PW.saveSuperCfg()">保存超补设置</button>
+        <button type="button" class="btn sec" id="superRunBtn" onclick="PW.runSuper()">立即扫描超补爆品</button>
+        <button type="button" class="btn" id="superStopBtn" style="display:none;background:#d64545;border-color:#d64545" onclick="PW.stopSuper()">■ 停止</button>
+      </div>
+      <div class="un-msg" id="superMsg"></div>
+    </div>
     <div class="un-pane" data-up="openapi">
       <div class="un-steps">
         <b>使用已开通 <code>jd.union.open.goods.query</code> 权限的企业京东联盟账号获取 AppKey：</b><br>
@@ -7896,6 +8203,7 @@ def price_page(request: Request):
     <p><b>前台件单价</b> = 商智「商品明细」成交金额 ÷ 成交件数（消费者实付，已含优惠券/满减），与「月度利润」页同口径；某天 0 件则曲线断开、不做插值。</p>
     <p><b>今日实时 &amp; 销量变动榜</b>：同口径对比「今日 00:00 到此刻」与「昨天同一时刻」，白天每 30 分钟自动刷新（也可点「刷新今日实时」）；降价 SKU 自动打开商品页核验展示价与秒杀标识。</p>
     <p><b>商智回补</b>：T+1 大约只有一半、T+2~T+3 才定稿，每晚自动回刷最近 15 天；表里带橙色「实时」或曲线横轴带 * 的是今天未结算快照。</p>
+    <p><b>超补爆品</b>：使用京东联盟账号在「商品推广 → 全部商品」里按 SKU 批量查询（每批 50 个 SKU，126 个 SKU 约 3 次请求），读取返回的 <code>skuTagList</code> 是否含「超补爆品 / 超补爆品|优选」与「超级补贴」标签。只扫描「查价设置 → ④ 超补爆品抓取」勾选的商智账号近 30 天有成交的 SKU，默认只扫梓云茶（京鲜生），每天 08:30 自动扫描一次（可关闭）。</p>
     <p><b>右侧「竞品与关键词」</b>：切换到「价格变化」页签后点任意 SKU 行按需抓取同款竞品、行业关键词与京东推词（缓存 12 小时），可点「AI 解读」生成投放建议。</p>
   </div>
 </details>
@@ -8030,6 +8338,103 @@ async def api_price_watchlist_sync(request: Request):
     acc = str((body or {}).get("account") or "").strip() or None
     res = unionprice.start_watchlist_sync(skus=skus, account=acc, log=_log_progress)
     return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------- 超补爆品（京东联盟「超补爆品」标签）
+def _super_price_payload() -> dict:
+    """超补爆品扫描结果 + 商智价格/采购价 + 抓取配置/状态。"""
+    data = unionprice.load_super_data()
+    try:
+        today = ds.today()
+        start = (today - dt.timedelta(days=29)).isoformat()
+        accs = data.get("accounts") or [settings.MAIN_ACCOUNT]
+        pmap: dict = {}
+        for key in accs:
+            try:
+                pw = pricewatch.build(key, start, today.isoformat())
+            except Exception:  # noqa: BLE001
+                continue
+            for r in (pw.get("rows") or []):
+                pmap[str(r.get("skuId") or "")] = r
+        cost_skus = (settings.load_costs(start, today.isoformat()) or {}).get("skus") or {}
+        for row in (data.get("rows") or []):
+            sid = str(row.get("skuId") or "")
+            r = pmap.get(sid) or {}
+            if not row.get("name") and r.get("itemName"):
+                row["name"] = r["itemName"]
+            row["priceLatest"] = r.get("priceLatest")
+            row["latestDay"] = r.get("latestDay")
+            row["priceAvg"] = r.get("priceAvg")
+            row["qty"] = r.get("qty")
+            row["amt"] = r.get("amt")
+            c = cost_skus.get(sid) or {}
+            sg = c.get("supplyGross")
+            try:
+                row["supplyGross"] = round(float(sg), 2) if sg not in (None, "") else None
+            except (TypeError, ValueError):
+                row["supplyGross"] = None
+    except Exception:  # noqa: BLE001
+        pass
+    st = unionprice.super_scan_status()
+    return {"ok": True, "data": data, **st}
+
+
+@app.get("/api/price/super-subsidy")
+def api_price_super_subsidy():
+    return JSONResponse(_super_price_payload(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/price/super-subsidy/status")
+def api_price_super_subsidy_status():
+    return JSONResponse({"ok": True, **unionprice.super_scan_status()},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/super-subsidy/config")
+async def api_price_super_subsidy_config(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    accounts = body.get("accounts") if "accounts" in body else None
+    account = body.get("account") if "account" in body else None
+    auto = body.get("auto") if "auto" in body else None
+    try:
+        unionprice.save_super_config(accounts=accounts, account=account, auto=auto)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400,
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse({"ok": True, **unionprice.super_scan_status()},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/super-subsidy/run")
+async def api_price_super_subsidy_run(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if any(k in body for k in ("accounts", "account", "auto")):
+        try:
+            unionprice.save_super_config(
+                accounts=body.get("accounts") if "accounts" in body else None,
+                account=body.get("account") if "account" in body else None,
+                auto=body.get("auto") if "auto" in body else None,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+    res = unionprice.start_super_scan(log=_log_progress)
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/price/super-subsidy/stop")
+def api_price_super_subsidy_stop():
+    return JSONResponse(unionprice.stop_super_scan(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/price/union/config")
@@ -12586,6 +12991,22 @@ def _spawn_pop_orders(delay: int = 0) -> None:
     threading.Thread(target=_work, name="pop-orders", daemon=True).start()
 
 
+def _super_subsidy_job():
+    """每天 08:30：用京东联盟账号批量扫描所选商智账号的超补爆品标签。"""
+    try:
+        cfg = unionprice.load_super_config()
+        if not cfg.get("auto"):
+            _log_progress("超补爆品扫描：已关闭每日自动扫描，本次跳过")
+            return
+        if unionprice.super_scan_status().get("active"):
+            _log_progress("超补爆品扫描：已有任务在运行，本次跳过")
+            return
+        res = unionprice.start_super_scan(log=_log_progress)
+        _log_progress("超补爆品扫描：" + ("已开始" if res.get("ok") else str(res.get("error") or "启动失败")))
+    except Exception as exc:  # noqa: BLE001
+        _log_progress(f"超补爆品扫描异常：{type(exc).__name__}: {exc}")
+
+
 def _daily_review_job():
     """每天 16:00：对「本地已抓到的数据」出调计划清单 + 轻量 AI 复盘。
 
@@ -12927,6 +13348,12 @@ def _startup():
                                         timezone=settings.TZ),
                             id="daily-review", replace_existing=True,
                             max_instances=1, coalesce=True, misfire_grace_time=7200)
+            # 每天 08:30 超补爆品扫描（用京东联盟账号批量按 SKU 查标签；可在查价设置里关闭）
+            from apscheduler.triggers.cron import CronTrigger
+            sch.add_job(_super_subsidy_job,
+                        CronTrigger(hour=8, minute=30, timezone=settings.TZ),
+                        id="super-subsidy", replace_existing=True,
+                        max_instances=1, coalesce=True, misfire_grace_time=3600)
             sch.start()
             app.state.scheduler = sch
             _t, _off = _schedule_target()
@@ -12950,6 +13377,8 @@ def _startup():
                       f"{settings.DAILY_REVIEW_HOUR:02d}:{settings.DAILY_REVIEW_MINUTE:02d} "
                       f"看计划给建议（AI 复盘{'开' if settings.DAILY_REVIEW_AI else '关'}，{settings.TZ}）",
                       flush=True)
+            print("[webapp] 超补爆品扫描已启动：每天 08:30 用京东联盟批量查询（可在查价设置里关闭/改范围）",
+                  flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[webapp] 调度启动失败：{exc}", flush=True)
         if settings.SZ_RETRY_ENABLED:
