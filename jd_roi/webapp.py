@@ -6270,7 +6270,8 @@ function renderSuper(){
   if(accEl) accEl.textContent = '联盟账号：' + accLbl;
   if(msgEl){
     if(!data.updatedAt){
-      msgEl.innerHTML = '还没有超补爆品扫描记录：点右上角「超补抓取设置」选择范围后「立即扫描」。';
+      msgEl.innerHTML = '还没有超补爆品扫描记录：点右上角「超补抓取设置」选择范围后「立即扫描」。'
+        + ((SUPER && SUPER.error) ? (' <span style="color:var(--redink)">上次扫描失败：' + esc(SUPER.error) + '</span>') : '');
     } else {
       var scope = (data.accountLabels || data.accounts || []).join('、');
       var bits = '最近扫描 <b>' + esc(String(data.updatedAt).replace('T',' ').slice(0,16)) + '</b>'
@@ -6279,7 +6280,8 @@ function renderSuper(){
         + ' · 超补爆品 <b style="color:#dc2626">' + cnt(matched.length) + '</b> 个'
         + ' · 同时超级补贴 <b>' + cnt(superCnt) + '</b> 个';
       if(data.failedCount) bits += ' · 未匹配 <b>' + cnt(data.failedCount) + '</b> 个';
-      if(data.error) bits += ' · <span style="color:var(--redink)">' + esc(data.error) + '</span>';
+      var errNow = (SUPER && SUPER.error) || data.error;
+      if(errNow) bits += ' · <span style="color:var(--redink)">' + esc(errNow) + '</span>';
       msgEl.innerHTML = bits;
     }
   }
