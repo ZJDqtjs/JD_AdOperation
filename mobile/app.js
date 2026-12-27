@@ -28,7 +28,7 @@
     meta: null,
     data: {},
     busy: false,
-    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'fiOrderCnt', reg: 'gmv' },
+    sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'orderCnt', reg: 'gmv' },
     q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
   };
 
@@ -37,7 +37,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261227-1';
+  const BUILD = 'b20261227-2';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -1003,30 +1003,11 @@
   }
 
   /* ------------------------------------------------------------------ 活动 */
-  // 活动 SKU 行右侧主数跟着当前排序口径走：之前固定显示下单量，
-  // 选「按成交件数」排时列出来的是下单量 3/9/45/60/14，看不出是按成交件数降序。
-  const ACT_MAIN = {
-    fiOrderCnt: { label: '成交', val: (s) => kMoney(s.fiOrderCnt) },
-    orderCnt: { label: '下单', val: (s) => kMoney(s.orderCnt) },
-    fiGmv: { label: '完成额', val: (s) => yuan(s.fiGmv) },
-    orderGmv: { label: '下单额', val: (s) => yuan(s.orderGmv) },
-    clicks: { label: '点击', val: (s) => kMoney(s.clicks) },
-  };
-  function actRowMain(s, key) {
-    const head = ACT_MAIN[key] || ACT_MAIN.fiOrderCnt;
-    let sub = '';
-    if (key === 'fiOrderCnt') {
-      sub = '下单 ' + kMoney(s.orderCnt) + ' · ' + yuan(s.orderGmv);
-    } else if (key === 'orderCnt') {
-      sub = '成交 ' + kMoney(s.fiOrderCnt) + ' · ' + yuan(s.orderGmv);
-    } else if (key === 'fiGmv' || key === 'orderGmv') {
-      sub = '下单 ' + kMoney(s.orderCnt) + ' · 成交 ' + kMoney(s.fiOrderCnt);
-    } else {
-      sub = '下单 ' + kMoney(s.orderCnt) + ' · ' + yuan(s.orderGmv) +
-        ' · 成交 ' + kMoney(s.fiOrderCnt);
-    }
-    return '<div class="m"><div class="mv"><i class="ml">' + head.label + '</i>' +
-      head.val(s) + '</div><div class="ms">' + sub + '</div></div>';
+  // 活动 SKU 行右侧大字固定显示下单订单量，小字补下单金额与成交件数
+  function actRowMain(s) {
+    return '<div class="m"><div class="mv"><i class="ml">下单</i>' + kMoney(s.orderCnt) +
+      '</div><div class="ms">¥' + kMoney(s.orderGmv) +
+      (s.fiOrderCnt != null ? ' · 成交' + kMoney(s.fiOrderCnt) : '') + '</div></div>';
   }
 
   function renderActivity(d) {
@@ -1104,8 +1085,7 @@
       h += '<div class="card"><div class="empty"><div class="s">该区间没有 SKU 数据</div></div></div>';
     } else {
       h += '<div class="card"><div class="list" data-list="actskus">';
-      const actKey = S.sort.act || 'fiOrderCnt';
-      sortRows(skus, 'act:' + actKey).forEach((s) => {
+      sortRows(skus, 'act:' + (S.sort.act || 'orderCnt')).forEach((s) => {
         // 「推广团长 / 活动」与桌面端对齐：只显示**当期真正生效过**的团长，
         // 被切走、已过期的团长不再出现在这里（明细抽屉里仍能查到全部报名）。
         const leaders = s.leaders || [];
@@ -1137,7 +1117,7 @@
           (uniq.length > 1 ? '<span class="tag amber">按天切换</span>' : '') +
           '</div>' +
           '</div>' +
-          actRowMain(s, actKey) +
+          actRowMain(s) +
           '</div>';
       });
       h += '</div></div>';

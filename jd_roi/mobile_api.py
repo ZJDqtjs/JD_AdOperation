@@ -1397,8 +1397,9 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
                               key=lambda a: str(a.get("opt") or ""), reverse=True),
         })
 
-    # 排序：按成交件数降序，再按完成金额（与移动端默认「按成交件数」口径一致）
-    out.sort(key=lambda x: (x["fiOrderCnt"] or 0, x["fiGmv"] or 0), reverse=True)
+    # 排序：按下单订单量降序（与移动端默认大字口径一致），再按成交件数与下单金额
+    out.sort(key=lambda x: (x["orderCnt"] or 0, x["fiOrderCnt"] or 0,
+                            x["orderGmv"] or 0), reverse=True)
     return out[:limit], rt_fetched_at
 
 
