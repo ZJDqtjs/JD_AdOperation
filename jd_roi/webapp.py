@@ -9003,6 +9003,14 @@ function esc(s){
   });
 }
 function qarg(s){ return esc(JSON.stringify(String(s == null ? '' : s))); }
+/* SKU 编号 → 京东商品页；新标签打开（与「SKU 前台价」页一致） */
+function skuLink(sid){
+  var s = String(sid == null ? '' : sid);
+  if(!s) return '';
+  return '<a class="skulink" href="https://item.jd.com/' + esc(s) + '.html"'
+    + ' target="_blank" rel="noopener noreferrer" title="在新标签打开京东商品页">'
+    + esc(s) + '</a>';
+}
 function isPicked(sid){ return STATE.skus.indexOf(String(sid == null ? '' : sid)) >= 0; }
 function num(n){ return (n == null || isNaN(n)) ? '—' : Number(n).toLocaleString('zh-CN'); }
 /* 多词筛选：「；」任一命中（或），「：」同时命中（且），全角半角都认 */
@@ -9245,7 +9253,9 @@ function renderOrders(j){
     var items = (o.items || []).map(function(it){
       return '<div class="mini"><span class="spec-badge">' + esc(o.items.length === 1 && o.shortSpec ? o.shortSpec : (it.name || '').slice(0, 26)) + '</span>'
         + '<span style="color:var(--muted2)">×' + num(it.num) + '</span>'
-        + '<div class="mini" style="color:var(--muted2);margin-top:2px">' + esc(it.name) + '</div></div>';
+        + '<div class="mini" style="color:var(--muted2);margin-top:2px">' + esc(it.name) + '</div>'
+        + (it.skuId ? '<div class="mini" style="margin-top:1px">SKU ' + skuLink(it.skuId) + '</div>' : '')
+        + '</div>';
     }).join('');
     var consHtml = '';
     if(o.consPlain){
