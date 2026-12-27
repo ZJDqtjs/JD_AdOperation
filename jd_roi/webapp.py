@@ -6280,6 +6280,9 @@ function renderSuper(){
         + ' · 超补爆品 <b style="color:#dc2626">' + cnt(matched.length) + '</b> 个'
         + ' · 同时超级补贴 <b>' + cnt(superCnt) + '</b> 个';
       if(data.failedCount) bits += ' · 未匹配 <b>' + cnt(data.failedCount) + '</b> 个';
+      if(data.source && String(data.source).indexOf('openapi') >= 0){
+        bits += ' · <span title="联盟页按 SKU 查询临时限流，当前用联盟 OpenAPI 超级补贴商品池按标题精确匹配；恢复后点「立即扫描」会按 SKU 精确复核">来源：联盟 OpenAPI 商品池（标题匹配）</span>';
+      }
       var errNow = (SUPER && SUPER.error) || data.error;
       if(errNow) bits += ' · <span style="color:var(--redink)">' + esc(errNow) + '</span>';
       msgEl.innerHTML = bits;
@@ -6338,7 +6341,7 @@ function renderSuper(){
       var front = num(r ? realPriceOf(r) : x.finalPrice);
       var diff = front !== null ? Number((front - sup).toFixed(2)) : null;
       supHtml = money(sup);
-      if(diff !== null && diff < 0) supHtml += '<div class="pwsub"><span class="pwbadge pb-invert">倒挂 ' + fx(diff, 2) + '元</span></div>';
+      if(diff !== null && diff < 0) supHtml += '<div class="pwsub"><span class="pwbadge pb-invert">倒挂 ' + fx(Math.abs(diff), 2) + '元</span></div>';
       else if(diff !== null) supHtml += '<div class="pwsub">差 +' + fx(diff, 2) + '元</div>';
     }
     var qty = r ? r.qty : x.qty, amt = r ? r.amt : x.amt;
