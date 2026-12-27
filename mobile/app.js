@@ -37,7 +37,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261225-8';
+  const BUILD = 'b20261227-1';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -1003,6 +1003,32 @@
   }
 
   /* ------------------------------------------------------------------ 活动 */
+  // 活动 SKU 行右侧主数跟着当前排序口径走：之前固定显示下单量，
+  // 选「按成交件数」排时列出来的是下单量 3/9/45/60/14，看不出是按成交件数降序。
+  const ACT_MAIN = {
+    fiOrderCnt: { label: '成交', val: (s) => kMoney(s.fiOrderCnt) },
+    orderCnt: { label: '下单', val: (s) => kMoney(s.orderCnt) },
+    fiGmv: { label: '完成额', val: (s) => yuan(s.fiGmv) },
+    orderGmv: { label: '下单额', val: (s) => yuan(s.orderGmv) },
+    clicks: { label: '点击', val: (s) => kMoney(s.clicks) },
+  };
+  function actRowMain(s, key) {
+    const head = ACT_MAIN[key] || ACT_MAIN.fiOrderCnt;
+    let sub = '';
+    if (key === 'fiOrderCnt') {
+      sub = '下单 ' + kMoney(s.orderCnt) + ' · ' + yuan(s.orderGmv);
+    } else if (key === 'orderCnt') {
+      sub = '成交 ' + kMoney(s.fiOrderCnt) + ' · ' + yuan(s.orderGmv);
+    } else if (key === 'fiGmv' || key === 'orderGmv') {
+      sub = '下单 ' + kMoney(s.orderCnt) + ' · 成交 ' + kMoney(s.fiOrderCnt);
+    } else {
+      sub = '下单 ' + kMoney(s.orderCnt) + ' · ' + yuan(s.orderGmv) +
+        ' · 成交 ' + kMoney(s.fiOrderCnt);
+    }
+    return '<div class="m"><div class="mv"><i class="ml">' + head.label + '</i>' +
+      head.val(s) + '</div><div class="ms">' + sub + '</div></div>';
+  }
+
   function renderActivity(d) {
     // 活动页有「团长活动 / 常规推广」两个子页签（对应桌面端的页签）
     let h = '<div class="segbar">' +
@@ -1078,14 +1104,18 @@
       h += '<div class="card"><div class="empty"><div class="s">该区间没有 SKU 数据</div></div></div>';
     } else {
       h += '<div class="card"><div class="list" data-list="actskus">';
-      sortRows(skus, 'act:' + (S.sort.act || 'fiOrderCnt')).forEach((s) => {
+      const actKey = S.sort.act || 'fiOrderCnt';
+      sortRows(skus, 'act:' + actKey).forEach((s) => {
         // 「推广团长 / 活动」与桌面端对齐：只显示**当期真正生效过**的团长，
         // 被切走、已过期的团长不再出现在这里（明细抽屉里仍能查到全部报名）。
         const leaders = s.leaders || [];
         const uniq = s.leaderNames || [];
         const actMeta = s.actMeta || [];
-        const eff = (s.effectiveStart ? md(s.effectiveStart) : '') +
-          (s.effectiveEnd ? '~' + md(s.effectiveEnd) : '');
+        // 展示报名记录自己的区间（而不是与所选区间取交集 —— 今日实时会全部变成今天）
+        const ss = s.signupStart || s.effectiveStart;
+        const se = s.signupEnd || s.effectiveEnd;
+        const eff = (ss ? md(ss) : '') +
+          (se ? '~' + md(se) : '');
         h += '<div class="row" data-act-sku="' + esc(s.skuId) + '" data-act-acct="' + esc(s.account) + '">' +
           (s.img ? '<img class="thumb" loading="lazy" src="' + esc(s.img) + '" alt="">' : '') +
           '<div class="grow">' +
@@ -1107,10 +1137,7 @@
           (uniq.length > 1 ? '<span class="tag amber">按天切换</span>' : '') +
           '</div>' +
           '</div>' +
-          '<div class="m"><div class="mv">' + kMoney(s.orderCnt) + '</div>' +
-          '<div class="ms">下单 · ¥' + kMoney(s.orderGmv) +
-          // 完成 0 也要显示：0 表示「还没结算出完成单」，不是「没有这个口径」
-          (s.fiOrderCnt != null ? ' · 完成' + kMoney(s.fiOrderCnt) : '') + '</div></div>' +
+          actRowMain(s, actKey) +
           '</div>';
       });
       h += '</div></div>';

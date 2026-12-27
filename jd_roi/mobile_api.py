@@ -1284,6 +1284,8 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
         act_meta: dict = {}
         eff_s: list[str] = []
         eff_e: list[str] = []
+        sign_s: list[str] = []
+        sign_e: list[str] = []
         for rk in win_order:
             w = win_by_rec[rk]
             r = w["rec"]
@@ -1293,6 +1295,11 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             rs0, re0 = days[0], days[-1]
             eff_s.append(rs0)
             eff_e.append(re0)
+            # 报名区间：报名记录自己的生效期，不被所选区间截断
+            if r.get("startDate"):
+                sign_s.append(str(r["startDate"]))
+            if r.get("endDate"):
+                sign_e.append(str(r["endDate"]))
             uid = str(r.get("cpUnionId") or "")
             uname = r.get("cpUnionName") or uid
             if uid and uname not in cap_names:
@@ -1380,14 +1387,18 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             "activeLeader": active_leader,
             "effectiveStart": min(eff_s) if eff_s else "",
             "effectiveEnd": max(eff_e) if eff_e else "",
+            # 报名区间（报名记录自己的 startDate~endDate），列表上展示这个，
+            # 否则选「今日实时」时所有 SKU 都显示同一天（今天），没有意义
+            "signupStart": min(sign_s) if sign_s else "",
+            "signupEnd": max(sign_e) if sign_e else "",
             "acts": list(((om or {}).get("acts") or {}).values()),
             # 生效活动（含费率），对齐桌面端「活动名 · 佣金% + 服务费%」
             "actMeta": sorted(act_meta.values(),
                               key=lambda a: str(a.get("opt") or ""), reverse=True),
         })
 
-    # 排序：有成交的排前面，再按出单量
-    out.sort(key=lambda x: (x["fiOrderCnt"] or x["orderCnt"], x["fiGmv"]), reverse=True)
+    # 排序：按成交件数降序，再按完成金额（与移动端默认「按成交件数」口径一致）
+    out.sort(key=lambda x: (x["fiOrderCnt"] or 0, x["fiGmv"] or 0), reverse=True)
     return out[:limit], rt_fetched_at
 
 
