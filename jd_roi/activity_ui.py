@@ -15,7 +15,8 @@ import html as _html
 import json
 from urllib.parse import quote
 
-from . import activity, dailystore as ds, pop_orders, report2, settings
+from . import activity, dailystore as ds, itemprobe, pop_orders, report2, settings, unionprice
+from .indicators import SZ_AMT, SZ_QTY
 
 
 def _e(s) -> str:
@@ -467,6 +468,30 @@ a.sputag:hover{color:var(--primary);border-color:var(--primary)}
 .speccnt{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;
   background:#eef4ff;color:#2b5ca8;border:1px solid #cfe0fc;margin-left:4px;white-space:nowrap;cursor:help}
 
+/* 报名日历 · 待续报（近期已结束未续/未切） */
+.act-copy{flex:0 0 auto;width:22px;height:22px;padding:0;border-radius:6px;
+  border:1px solid var(--hair);background:var(--canvas);color:var(--muted);
+  font-size:12px;font-weight:600;line-height:20px;text-align:center;cursor:pointer;
+  transition:all .15s}
+.act-copy:hover{border-color:var(--primary);color:var(--primary);background:var(--soft)}
+.act-copy.ok{border-color:#2E9E5B;color:#2E9E5B;background:#eefaf2}
+.prod-wcopy{display:flex;align-items:center;gap:7px;min-width:0}
+.gap-pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;
+  white-space:nowrap}
+.gap-hot{background:#fdeaea;color:#c0272d;border:1px solid #f6c9c9}
+.gap-warn{background:#fff4e5;color:#b45309;border:1px solid #f5c88a}
+.gap-soft{background:var(--soft);color:var(--muted);border:1px solid var(--hair)}
+.sz-warn{display:inline-block;padding:0 5px;border-radius:4px;font-size:10.5px;line-height:17px;
+  background:var(--soft);color:var(--muted2);border:1px dashed var(--hair);white-space:nowrap}
+.renew-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:8px 14px;border-bottom:1px solid var(--hair2);background:var(--soft)}
+.renew-sub{font-size:11px;color:var(--muted2);line-height:1.45;font-variant-numeric:tabular-nums;
+  white-space:nowrap}
+.renew-val{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+.renew-acc{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;line-height:16px;
+  background:var(--soft);color:var(--muted);border:1px solid var(--hair);margin-left:4px;
+  vertical-align:1px;white-space:nowrap}
+
 /* 抓取账号配置弹窗 */
 .cfg-list{display:flex;flex-direction:column;gap:8px;margin:10px 0 14px}
 .cfg-item{display:flex;align-items:center;justify-content:space-between;gap:12px;
@@ -551,6 +576,7 @@ ACT_JS = r"""
     if(document.getElementById('signupBody') && window.actFilterRows) window.actFilterRows();
     if(document.getElementById('skuEffectBody') && window.actFilterSkuRows) window.actFilterSkuRows();
     if(document.getElementById('regularBody') && window.actFilterRegularRows) window.actFilterRegularRows();
+    if(document.getElementById('renewBody') && window.actFilterRenew) window.actFilterRenew();
   }
 
   function syncToolbarUI(){
@@ -582,6 +608,9 @@ ACT_JS = r"""
       next.start = '';
       next.end = '';
     }
+    var keepSignupScroll = (CTX.tab === 'signups' && (next.tab || 'diag') === 'signups');
+    var prevSignupWrap = keepSignupScroll ? document.getElementById('signupTblWrap') : null;
+    var prevSignupTop = prevSignupWrap ? prevSignupWrap.scrollTop : 0;
     var qs = buildQS(next);
     var body = document.getElementById('actBody');
     if(!body) return;
@@ -597,6 +626,10 @@ ACT_JS = r"""
         }
         syncToolbarUI();
         applyClientFilters();
+        if(keepSignupScroll){
+          var newSignupWrap = document.getElementById('signupTblWrap');
+          if(newSignupWrap) newSignupWrap.scrollTop = prevSignupTop;
+        }
         // 更新 Tab 徽标数字 & 顶部实时时间
         if(j.counts){
           var c1 = document.getElementById('tabCntAct');
@@ -871,6 +904,123 @@ ACT_JS = r"""
     setCtx('rch', val);
     window.actFilterRegularRows();
   };
+
+  // 报名日历 · 近期已结束（未续/未切团长）筛选、排序与 @ 一键复制
+  var RENEW_MODE = 'd30';
+  window.actRenewMode = function(mode){
+    RENEW_MODE = mode || 'd30';
+    document.querySelectorAll('#renewModeTabs button[data-rmode]').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-rmode') === RENEW_MODE);
+    });
+    window.actFilterRenew();
+  };
+  window.actFilterRenew = function(){
+    var tb = document.getElementById('renewBody');
+    if(!tb) return;
+    document.querySelectorAll('#renewModeTabs button[data-rmode]').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-rmode') === RENEW_MODE);
+    });
+    var box = document.getElementById('renewQ');
+    var q = box ? (box.value || '').trim().toLowerCase() : '';
+    var rs = tb.querySelectorAll('tr[data-renew-row="1"]');
+    var vis = 0, pool = 0;
+    for(var i = 0; i < rs.length; i++){
+      var tr = rs[i];
+      var kind = tr.getAttribute('data-kind') || 'lapsed';
+      var gap = parseInt(tr.getAttribute('data-gap') || '0', 10);
+      var inMode = false;
+      if(RENEW_MODE === 'soon'){
+        inMode = (kind === 'soon');
+      } else {
+        var lim = RENEW_MODE === 'd7' ? 7 : (RENEW_MODE === 'd15' ? 15 : 30);
+        inMode = (kind === 'lapsed' && gap >= 1 && gap <= lim);
+      }
+      if(inMode) pool++;
+      var hay = (tr.getAttribute('data-search') || tr.innerText || '').toLowerCase();
+      var ok = inMode && matchTokens(hay, q);
+      tr.style.display = ok ? '' : 'none';
+      if(ok) vis++;
+    }
+    var cntEl = document.getElementById('renewCount');
+    if(cntEl) cntEl.textContent = q ? (vis + ' / ' + pool) : String(pool);
+    var empty = document.getElementById('renewNoMatch');
+    if(empty){
+      empty.style.display = (vis === 0) ? '' : 'none';
+      var emptyTxt = document.getElementById('renewNoMatchTxt');
+      if(emptyTxt){
+        emptyTxt.textContent = q
+          ? '没有匹配的待续报商品，换个关键词试试'
+          : (RENEW_MODE === 'soon' ? '未来 3 天内没有即将到期的团长活动' : '该时间窗内没有已结束且未续/未切团长的活动');
+      }
+    }
+  };
+  window.actSortRenew = function(th){
+    var table = th.closest('table');
+    if(!table) return;
+    var tbody = table.querySelector('tbody');
+    if(!tbody) return;
+    var key = th.getAttribute('data-sort');
+    var curKey = tbody.getAttribute('data-sort-key') || 'end';
+    var curDir = tbody.getAttribute('data-sort-dir') || 'desc';
+    var dir = (curKey === key) ? (curDir === 'desc' ? 'asc' : 'desc') : 'desc';
+    var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr[data-renew-row="1"]'));
+    rows.sort(function(a, b){
+      var av = a.getAttribute('data-s-' + key) || '';
+      var bv = b.getAttribute('data-s-' + key) || '';
+      var rv;
+      if(key === 'end'){
+        rv = (av < bv) ? -1 : (av > bv ? 1 : 0);
+      } else {
+        rv = (parseFloat(av) || 0) - (parseFloat(bv) || 0);
+      }
+      if(rv === 0){
+        rv = (parseFloat(b.getAttribute('data-s-sz7') || '0') || 0)
+           - (parseFloat(a.getAttribute('data-s-sz7') || '0') || 0);
+      }
+      return dir === 'asc' ? rv : -rv;
+    });
+    rows.forEach(function(r){ tbody.appendChild(r); });
+    tbody.setAttribute('data-sort-key', key);
+    tbody.setAttribute('data-sort-dir', dir);
+    table.querySelectorAll('th.sortth').forEach(function(h){
+      h.classList.remove('sort-on');
+      var ind = h.querySelector('.sarr');
+      if(ind) ind.textContent = '↕';
+    });
+    th.classList.add('sort-on');
+    var curInd = th.querySelector('.sarr');
+    if(curInd) curInd.textContent = dir === 'desc' ? '↓' : '↑';
+  };
+  window.actCopyPitch = function(btn, ev){
+    if(ev) ev.stopPropagation();
+    var txt = btn.getAttribute('data-copy') || '';
+    if(!txt) return;
+    var done = function(){
+      btn.classList.add('ok');
+      btn.textContent = '✓';
+      setTimeout(function(){ btn.classList.remove('ok'); btn.textContent = '@'; }, 1500);
+    };
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(txt).then(done).catch(function(){
+        fallbackCopy(txt, done);
+      });
+    } else {
+      fallbackCopy(txt, done);
+    }
+  };
+  function fallbackCopy(txt, cb){
+    try{
+      var ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      if(cb) cb();
+    }catch(e){}
+  }
 
   // 活动详情表：点击表头排序（默认服务端按生效时间降序）
   window.actSortDetail = function(th){
@@ -1228,9 +1378,15 @@ def _compute(params: dict) -> dict:
             sq=sq,
         )
     else:
+        renew_data = _collect_renewal_candidates(
+            all_keys=keys, acc_keys=acc_keys, labels=labels, items=items,
+            unions=unions, sku_names=sku_names, sku_imgs=sku_imgs,
+            union_sel=union_sel, kw=kw, today_iso=today_iso,
+        )
         body_html = _render_calendar_tab(
             filtered=filtered, hm_counts=hm_counts, hm_mode=hm_mode,
             day_sel=day_sel, cal_groups=cal_groups, today_iso=today_iso,
+            renew_data=renew_data, show_acc=(not sel),
         )
 
     tm_at = str(today_meta.get("fetchedAt") or "")
@@ -2535,7 +2691,7 @@ def _render_signups_tab(acc_keys: list, labels: dict, items: dict, unions: dict,
         'oninput="actSignupQInput(this.value)">'
         '<span class="meta">点击任意活动 → 在上方原地展开订单精确明细</span>'
         '</div></div>'
-        '<div class="act-tblwrap tall"><table><thead><tr>'
+        '<div class="act-tblwrap tall" id="signupTblWrap"><table><thead><tr>'
         '<th class="l">团长</th><th class="l">活动</th><th class="l">账号</th>'
         '<th class="n">报名商品</th><th class="n">生效时间</th>'
         '<th class="n">佣金 / 服务费</th><th class="n">最近报名</th><th class="n">状态</th>'
@@ -2544,8 +2700,345 @@ def _render_signups_tab(acc_keys: list, labels: dict, items: dict, unions: dict,
     return detail_html + statbar + table_card
 
 
+def _fmt_plain_num(v) -> str:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return ""
+    if f == int(f):
+        return str(int(f))
+    return f"{f:.2f}".rstrip("0").rstrip(".")
+
+
+def _collect_renewal_candidates(all_keys: list, acc_keys: list, labels: dict,
+                                items: dict, unions: dict, sku_names: dict,
+                                sku_imgs: dict, union_sel: str, kw: str,
+                                today_iso: str) -> dict:
+    """扫描全账号/全团长近 90 天报名记录，筛出「近期已结束且未续/未切其他团长」的 SKU，
+    同时计算「3 天内即将到期且无后续续报」的预警清单。
+
+    关键口径：
+    - 是否已有进行中或未来预报名，必须跨【全部账号 + 全部团长】全局判定：
+      只要某 SKU 在任一团长处存在 endDate >= today 的有效报名（含已切给其他团长），
+      就不再进入「已结束待续」清单。
+    - 每个 SKU 只保留最近一次结束的报名，避免重复行；附带上期团长效果（单量/GMV/ROI）、
+      当前真实/商智前台价与近 7 天商智销量，方便直接评估是否续上并一键 @ 复制话术。
+    """
+    today_dt = dt.date.fromisoformat(today_iso)
+    since_90 = (today_dt - dt.timedelta(days=90)).isoformat()
+    cutoff_30 = (today_dt - dt.timedelta(days=30)).isoformat()
+    soon_cut = (today_dt + dt.timedelta(days=3)).isoformat()
+
+    all_su = activity.load_signups(all_keys, since=since_90)
+    by_sku: dict[str, list[dict]] = {}
+    for r in all_su:
+        sid = str(r.get("skuId") or "").strip()
+        if sid:
+            by_sku.setdefault(sid, []).append(r)
+
+    def _end_of(r: dict) -> str:
+        return str(r.get("endDate") or r.get("actEnd") or "")[:10]
+
+    def _start_of(r: dict) -> str:
+        return str(r.get("startDate") or r.get("actStart") or "")[:10]
+
+    def _rec_sort_key(r: dict) -> tuple:
+        return (_end_of(r), _rec_rank(r))
+
+    acc_set = set(acc_keys)
+    raw_items: list[tuple[str, int, str, dict]] = []  # (kind, gap_or_left, sid, rec)
+
+    for sid, lst in by_sku.items():
+        if not lst:
+            continue
+        active_recs = [r for r in lst if _end_of(r) >= today_iso]
+        if active_recs:
+            max_end = max(_end_of(r) for r in active_recs)
+            if today_iso <= max_end <= soon_cut:
+                cands = [r for r in active_recs if _end_of(r) == max_end]
+                cands.sort(key=_rec_sort_key, reverse=True)
+                rec = cands[0]
+                left_d = (dt.date.fromisoformat(max_end) - today_dt).days
+                raw_items.append(("soon", left_d, sid, rec))
+            continue
+
+        # 全局没有任何进行中或未来预报名 → 取最近一次结束的活动
+        ended_recs = [r for r in lst if _end_of(r) and _end_of(r) < today_iso]
+        if not ended_recs:
+            continue
+        ended_recs.sort(key=_rec_sort_key, reverse=True)
+        last = ended_recs[0]
+        ed = _end_of(last)
+        if ed >= cutoff_30:
+            gap_d = (today_dt - dt.date.fromisoformat(ed)).days
+            raw_items.append(("lapsed", gap_d, sid, last))
+
+    # 仅在有候选时读取本地缓存：db_sku（上期团长效果）、近 7 天商智销量与最新前台价
+    db_days: dict = {}
+    db_rt: dict = {}
+    if raw_items:
+        try:
+            db_obj = activity.load_db_sku(all_keys, (today_dt - dt.timedelta(days=45)).isoformat(), today_iso) or {}
+            db_days = db_obj.get("days") or {}
+            db_rt = db_obj.get("realtime") or {}
+        except Exception:  # noqa: BLE001
+            pass
+
+    sz_qty7: dict[str, float] = {}
+    sz_price: dict[str, float] = {}
+    if raw_items:
+        for k in all_keys:
+            try:
+                days7 = ds.days_for(k, "sz_product")[-7:]
+            except Exception:  # noqa: BLE001
+                days7 = []
+            for day in reversed(days7):
+                payload = ds.load_day(k, day, "sz_product") or {}
+                for row in payload.get("rows") or []:
+                    sid = str(row.get("sku_id") or "").strip()
+                    if not sid or sid == "合计":
+                        continue
+                    q = _db_num(row.get(SZ_QTY))
+                    a = _db_num(row.get(SZ_AMT))
+                    if q > 0:
+                        sz_qty7[sid] = sz_qty7.get(sid, 0.0) + q
+                        if sid not in sz_price and a > 0:
+                            sz_price[sid] = round(a / q, 2)
+
+    try:
+        un_rows = (unionprice.load_day(today_iso) or {}).get("rows") or {}
+    except Exception:  # noqa: BLE001
+        un_rows = {}
+    try:
+        pr_rows = (itemprobe.load_day(today_iso) or {}).get("rows") or {}
+    except Exception:  # noqa: BLE001
+        pr_rows = {}
+
+    rows_out: list[dict] = []
+    for kind, day_num, sid, r in raw_items:
+        acc = str(r.get("account") or "").strip()
+        if acc_set and acc and acc not in acc_set:
+            continue
+        aid = str(r.get("activityId") or "").strip()
+        info = items.get(aid) or {}
+        uid = str(r.get("cpUnionId") or info.get("cpUnionId") or "").strip()
+        if union_sel and uid != union_sel:
+            continue
+        uname = str(r.get("cpUnionName") or (unions.get(uid) or {}).get("name") or uid or "—").strip()
+        aname = str(r.get("activityName") or info.get("title") or aid or "—").strip()
+        acc_lab = str(r.get("accountLabel") or labels.get(acc, acc) or "").strip()
+        full_name = str(sku_names.get(sid) or r.get("skuName") or sid).strip()
+
+        if kw:
+            hay = " ".join([sid, full_name, uname, aname, acc_lab])
+            if not pop_orders.match_query(hay, kw):
+                continue
+
+        sd = _start_of(r)
+        ed = _end_of(r)
+        try:
+            span_days = (dt.date.fromisoformat(ed) - dt.date.fromisoformat(sd)).days + 1 if (sd and ed and ed >= sd) else 0
+        except ValueError:
+            span_days = 0
+
+        # 上期团长效果（按该 SKU 对应账号在上期生效区间内的看板日明细求和）
+        ord_c = gmv_c = fee_c = 0.0
+        sku_days = ((db_days.get(acc) or {}).get(sid) or {}).get("days") or {}
+        for d_k, m in sku_days.items():
+            if not isinstance(m, dict):
+                continue
+            if (not sd or d_k >= sd) and (not ed or d_k <= ed):
+                ord_c += _db_num(m.get("orderCnt"))
+                gmv_c += _db_num(m.get("orderGmv"))
+                fee_c += _db_num(m.get("preCommAmount"))
+        # 若活动覆盖今天，补上今日实时
+        if kind == "soon" and sd <= today_iso <= ed and today_iso not in sku_days:
+            rt_m = (db_rt.get(acc) or {}).get(sid) or {}
+            if isinstance(rt_m, dict):
+                ord_c += _db_num(rt_m.get("orderCnt"))
+                gmv_c += _db_num(rt_m.get("orderGmv"))
+                fee_c += _db_num(rt_m.get("preCommAmount"))
+        roi = (gmv_c / fee_c) if fee_c > 0 else 0.0
+
+        # 当前真实前台价（联盟券后 > 商品页实测 > 近 7 天商智均价）
+        un_rec = un_rows.get(sid) or {}
+        pr_rec = pr_rows.get(sid) or {}
+        fp = _db_num(un_rec.get("finalPrice")) or _db_num(pr_rec.get("price")) or _db_num(sz_price.get(sid))
+        front_price = round(fp, 2) if fp > 0 else None
+        cpn = str(un_rec.get("couponLabel") or pr_rec.get("couponLabel") or "").strip()
+
+        c_str = _fmt_plain_num(r.get("commission")) or "12"
+        s_str = _fmt_plain_num(r.get("serviceFee")) or "3"
+        rate_short = f"{c_str}+{s_str}"
+        price_line = f"前台价{_fmt_plain_num(front_price)}" if front_price else "前台价—"
+        copy_text = f"https://item.jd.com/{sid}.html\n{full_name}\n{price_line}\n拥服{rate_short}"
+
+        rows_out.append({
+            "kind": kind,           # "lapsed" | "soon"
+            "dayNum": day_num,      # lapsed: 已断档天数 (>=1); soon: 距到期天数 (0~3)
+            "skuId": sid,
+            "name": full_name,
+            "img": sku_imgs.get(sid) or "",
+            "account": acc,
+            "accountLabel": acc_lab,
+            "cpUnionId": uid,
+            "cpUnionName": uname,
+            "activityId": aid,
+            "activityName": aname,
+            "startDate": sd,
+            "endDate": ed,
+            "spanDays": span_days,
+            "commission": c_str,
+            "serviceFee": s_str,
+            "rateShort": rate_short,
+            "orders": int(round(ord_c)),
+            "gmv": round(gmv_c, 2),
+            "fee": round(fee_c, 2),
+            "roi": round(roi, 2),
+            "frontPrice": front_price,
+            "coupon": cpn,
+            "szQty7": int(round(sz_qty7.get(sid, 0.0))),
+            "copyText": copy_text,
+        })
+
+    # 默认排序：lapsed 按结束日从近到远（刚结束的在最上），同日按近 7 天商智销量降序；soon 按到期日从近到远
+    rows_out.sort(key=lambda x: (
+        0 if x["kind"] == "lapsed" else 1,
+        x["dayNum"] if x["kind"] == "soon" else x["dayNum"],
+        -x["szQty7"],
+        -x["gmv"],
+    ))
+
+    cnt_d7 = sum(1 for x in rows_out if x["kind"] == "lapsed" and x["dayNum"] <= 7)
+    cnt_d15 = sum(1 for x in rows_out if x["kind"] == "lapsed" and x["dayNum"] <= 15)
+    cnt_d30 = sum(1 for x in rows_out if x["kind"] == "lapsed" and x["dayNum"] <= 30)
+    cnt_soon = sum(1 for x in rows_out if x["kind"] == "soon")
+    return {
+        "rows": rows_out,
+        "counts": {"d7": cnt_d7, "d15": cnt_d15, "d30": cnt_d30, "soon": cnt_soon},
+    }
+
+
+def _render_renewal_card(renew_data: dict, show_acc: bool = True) -> str:
+    rows = (renew_data or {}).get("rows") or []
+    cnts = (renew_data or {}).get("counts") or {"d7": 0, "d15": 0, "d30": 0, "soon": 0}
+
+    trs = []
+    for x in rows:
+        sid = x["skuId"]
+        kind = x["kind"]
+        dn = x["dayNum"]
+        if kind == "lapsed":
+            gcls = "gap-hot" if dn <= 3 else ("gap-warn" if dn <= 7 else "gap-soft")
+            gtxt = f"已断档 {dn} 天"
+        else:
+            gcls = "gap-hot" if dn == 0 else "gap-warn"
+            gtxt = "今天到期" if dn == 0 else ("明天到期" if dn == 1 else f"{dn}天后到期")
+
+        copy_btn = (
+            f'<button type="button" class="act-copy" data-copy="{_e(x["copyText"])}" '
+            'onclick="actCopyPitch(this,event)" '
+            'title="复制商品链接 / 名称 / 前台价 / 原拥服，直接发团长续报">@</button>'
+        )
+        prod_html = f'<div class="prod-wcopy">{copy_btn}{_prod_cell(sid, x["name"], x["img"])}</div>'
+
+        ed_md = x["endDate"][5:] if len(x["endDate"]) >= 10 else x["endDate"]
+        sd_md = x["startDate"][5:] if len(x["startDate"]) >= 10 else x["startDate"]
+        end_html = (
+            f'<div class="renew-val">{_e(ed_md)}</div>'
+            f'<div style="margin-top:2px"><span class="gap-pill {gcls}">{gtxt}</span></div>'
+        )
+
+        acc_badge = (f'<span class="renew-acc">{_e(x["accountLabel"])}</span>'
+                     if (show_acc and x["accountLabel"]) else "")
+        uid = x["cpUnionId"]
+        aid = x["activityId"]
+        un_btn = (f'<a class="cpbtn" onclick="actSeeCaptain(\'{_e(uid)}\')" '
+                  f'title="筛选该团长全部报名">{_e(x["cpUnionName"])}</a>'
+                  if uid else f'<span class="cpbtn">{_e(x["cpUnionName"])}</span>')
+        act_btn = (f'<a class="actlnk" onclick="actOpenActivity(\'{_e(aid)}\',\'{_e(x["startDate"])}\',\'{_e(x["endDate"])}\')" '
+                   f'title="查看原活动订单精确明细">{_e(x["activityName"])}</a>'
+                   if aid else f'<span class="actlnk">{_e(x["activityName"])}</span>')
+        leader_html = f'<div>{un_btn}{acc_badge}</div><div class="renew-sub" style="max-width:210px;overflow:hidden;text-overflow:ellipsis">{act_btn}</div>'
+
+        span_txt = f"（{x['spanDays']}天）" if x["spanDays"] > 0 else ""
+        period_str = f"{sd_md} ~ {ed_md}" if (sd_md and ed_md and sd_md != ed_md) else (ed_md or "—")
+        rate_html = (
+            f'<div class="renew-val">{_e(x["commission"])}% + {_e(x["serviceFee"])}%</div>'
+            f'<div class="renew-sub">{_e(period_str)}{span_txt}</div>'
+        )
+
+        if x["orders"] > 0 or x["gmv"] > 0:
+            roi_txt = f"ROI {x['roi']:.2f}" if x["roi"] > 0 else "ROI —"
+            eff_html = (
+                f'<div class="renew-val">{_an(x["orders"])} 单 · ¥{_amoney(x["gmv"])}</div>'
+                f'<div class="renew-sub">{roi_txt} · 佣服 ¥{_amoney(x["fee"])}</div>'
+            )
+        else:
+            eff_html = '<div class="renew-sub">上期 0 单</div>'
+
+        fp_txt = f'¥{_amoney(x["frontPrice"])}' if x["frontPrice"] else "—"
+        cpn_txt = f' <span class="tagb wait" style="padding:0 5px;font-size:10px">{_e(x["coupon"])}</span>' if x["coupon"] else ""
+        sz_sub = (f'<div class="renew-sub">近7天商智 <b>{_an(x["szQty7"])}</b> 件</div>'
+                  if x["szQty7"] > 0
+                  else '<div style="margin-top:2px"><span class="sz-warn" title="近 7 天商智无成交，可能已停售或转链">近7天无商智</span></div>')
+        price_html = f'<div class="renew-val">{fp_txt}{cpn_txt}</div>{sz_sub}'
+
+        search_hay = " ".join([
+            sid, x["name"], x["cpUnionName"], x["activityName"],
+            x["accountLabel"], x["endDate"], x["rateShort"],
+        ])
+        trs.append(
+            f'<tr data-renew-row="1" data-kind="{kind}" data-gap="{dn}" '
+            f'data-s-end="{_e(x["endDate"])}" data-s-gmv="{x["gmv"]}" data-s-sz7="{x["szQty7"]}" '
+            f'data-search="{_e(search_hay)}">'
+            f'<td class="l">{prod_html}</td>'
+            f'<td class="l">{end_html}</td>'
+            f'<td class="l">{leader_html}</td>'
+            f'<td class="n">{rate_html}</td>'
+            f'<td class="n">{eff_html}</td>'
+            f'<td class="n">{price_html}</td>'
+            '</tr>'
+        )
+
+    tabs_html = (
+        '<div class="diag-subtabs" id="renewModeTabs">'
+        f'<button type="button" data-rmode="d7" onclick="actRenewMode(\'d7\')">已结束 · 近7天 ({cnts["d7"]})</button>'
+        f'<button type="button" data-rmode="d15" onclick="actRenewMode(\'d15\')">已结束 · 近15天 ({cnts["d15"]})</button>'
+        f'<button type="button" class="on" data-rmode="d30" onclick="actRenewMode(\'d30\')">已结束 · 近30天 ({cnts["d30"]})</button>'
+        f'<button type="button" data-rmode="soon" onclick="actRenewMode(\'soon\')">今日 / 3天内到期 ({cnts["soon"]})</button>'
+        '</div>'
+    )
+
+    return (
+        '<div class="act-card">'
+        '<div class="act-card-h">'
+        f'<h3>近期已结束 · 待续报活动 <span class="cntb" id="renewCount">{cnts["d30"]}</span>'
+        '<span class="meta">已全局排除仍在进行中或已切给其他团长的 SKU · 点左侧 @ 一键复制发团长续上</span></h3>'
+        '</div>'
+        '<div class="renew-bar">'
+        f'{tabs_html}'
+        '<input id="renewQ" class="act-inp" style="min-width:220px" placeholder="搜商品 / SKU / 原团长 / 活动…" '
+        'title="多词筛选：「；」任一命中，「：」同时命中" oninput="actFilterRenew()">'
+        '</div>'
+        '<div class="act-tblwrap tall"><table><thead><tr>'
+        '<th class="l">商品</th>'
+        '<th class="l sortth sort-on" data-sort="end" onclick="actSortRenew(this)" title="按结束/到期日期排序">结束日 / 断档 <span class="sarr">↓</span></th>'
+        '<th class="l">原团长 / 原活动</th>'
+        '<th class="n">原佣服 / 上期生效</th>'
+        '<th class="n sortth" data-sort="gmv" onclick="actSortRenew(this)" title="按上期团长 GMV 排序">上期团长效果 <span class="sarr">↕</span></th>'
+        '<th class="n sortth" data-sort="sz7" onclick="actSortRenew(this)" title="按近 7 天商智成交件数排序">前台价 / 近7天销量 <span class="sarr">↕</span></th>'
+        '</tr></thead><tbody id="renewBody" data-sort-key="end" data-sort-dir="desc">'
+        f'{"".join(trs)}'
+        '<tr id="renewNoMatch" style="display:none"><td colspan="6" style="text-align:center;color:var(--muted);padding:26px">'
+        '<span id="renewNoMatchTxt">暂无待续报活动</span></td></tr>'
+        '</tbody></table></div></div>'
+    )
+
+
 def _render_calendar_tab(filtered: list, hm_counts: dict, hm_mode: str,
-                         day_sel: str, cal_groups: list, today_iso: str) -> str:
+                         day_sel: str, cal_groups: list, today_iso: str,
+                         renew_data: dict | None = None, show_acc: bool = True) -> str:
     monday = _today() - dt.timedelta(days=_today().weekday())
     weeks = [monday - dt.timedelta(days=7), monday, monday + dt.timedelta(days=7)]
     wk_labels = ["上周", "本周", "下周"]
@@ -2629,7 +3122,8 @@ def _render_calendar_tab(filtered: list, hm_counts: dict, hm_mode: str,
             '<th class="n">报名商品</th><th class="n">生效时间</th>'
             '<th class="n">佣金 / 服务费</th><th class="n">最近报名</th><th class="n">状态</th>'
             f'</tr></thead><tbody>{_render_signup_rows(cal_groups, "")}</tbody></table></div></div>')
-    return cal_card + day_list
+    renew_card = _render_renewal_card(renew_data or {}, show_acc=show_acc)
+    return cal_card + day_list + renew_card
 
 
 def render_view_json(params: dict) -> dict:
