@@ -105,7 +105,7 @@ def _fmt_ts(ms) -> str:
 
 
 def account(key: str | None = None) -> dict | None:
-    """取 POP 订单账号：优先显式 key，否则取第一个「只看订单」的账号。"""
+    """取 POP 订单账号：优先显式 key，否则取第一个带 POP订单店 用途的账号。"""
     if key:
         acc = settings.get_account(key)
         return acc if settings.is_order_account(acc) else None
@@ -145,6 +145,11 @@ def short_spec(sku_name: str) -> str:
     # 常见口语简称归一化（参考待出库模板习惯）
     if "草莓西红柿" in core or ("草莓" in raw and "番茄" in raw):
         core = "草莓番茄"
+    elif "七彩花生" in raw:
+        if "新鲜" in raw and "干" not in core:
+            core = "新鲜七彩花生"
+        elif "干" in raw:
+            core = "干七彩花生"
     elif "金耳菌" in core:
         core = "金耳菌"
     elif len(core) > 8:
@@ -553,8 +558,8 @@ def _run(days: list, key: str | None, log: Callable[[str], None] | None) -> None
     try:
         acc = account(key)
         if not acc:
-            raise RuntimeError("没有配置 POP 订单账号：在 accounts.json 给该账号加 "
-                               '"orders_only": true，或账号名里带 pop')
+            raise RuntimeError("没有配置 POP 订单店账号：到 /login 在账号「用途」里勾选 POP订单店"
+                               "（或 accounts.json 里加 purposes/orders_only）")
         done = _fetch_days(acc, days, emit)
         with _JOB_LOCK:
             _JOB.update({"running": False, "finishedAt": settings.now_iso(),
@@ -966,65 +971,94 @@ def fetch_consignees(acc: dict, order_ids: list[str],
             return await r.json();
         }
         """
+        incomplete_oids: list[str] = []
+        hit_limit = False
         for idx, oid in enumerate(missing, 1):
-            try:
-                resp = page.evaluate(js, {
-                    "orderId": oid,
-                    "hdrs": cap_hdrs,
-                    "appId": SFF_APP_ID,
-                    "h5stAppId": H5ST_APP_ID,
-                    "api": SENSITIVE_API,
-                    "data": {
-                        "sensitiveInfoList": [1, 2],
-                        "orderId": int(oid),
-                        "hiddenExtensionNumberInNameAndAddress": False,
-                    },
-                })
-            except Exception as exc:  # noqa: BLE001
-                log(f"[{label}] 订单 {oid} 明文请求异常：{exc}")
-                continue
-            code = resp.get("code")
-            if code != 200:
-                msg = resp.get("msg") or ""
-                log(f"[{label}] 订单 {oid} 接口返回 {code}: {msg}")
-                if code in (302, 401, 403) or "登录" in msg:
-                    raise RuntimeError(f"「{label}」登录态已失效，请先到 /login 重新扫码登录")
-                continue
-            data = resp.get("data") or {}
-            if data.get("plainTextLimitFlag") or data.get("upperLimitFlag"):
-                warning = data.get("plainTextLimitTips") or data.get("upperLimitTips") or "已达到京东每日明文查看上限"
-                log(f"[{label}] 触发明文上限：{warning}")
-                break
-
-            # 若开启虚拟号模式且尚未绑定虚拟号，调用 bindVirtualNumber 绑定获取 11 位虚拟号 + 分机号
-            if bind_virtual and not (data.get("virtualNumber") or "").strip():
+            data: dict = {}
+            max_attempts = 3 if bind_virtual else 1
+            for attempt in range(max_attempts):
                 try:
-                    bresp = page.evaluate(js, {
+                    resp = page.evaluate(js, {
                         "orderId": oid,
                         "hdrs": cap_hdrs,
                         "appId": SFF_APP_ID,
                         "h5stAppId": H5ST_APP_ID,
-                        "api": BIND_VIRTUAL_API,
+                        "api": SENSITIVE_API,
                         "data": {
-                            "orderId": int(oid),
                             "sensitiveInfoList": [1, 2],
+                            "orderId": int(oid),
+                            "hiddenExtensionNumberInNameAndAddress": False,
                         },
                     })
-                    if bresp.get("code") == 200 and isinstance(bresp.get("data"), dict):
-                        bdata = bresp["data"]
-                        if bdata.get("plainTextLimitFlag") or bdata.get("upperLimitFlag"):
-                            warning = (bdata.get("plainTextLimitTips") or bdata.get("upperLimitTips")
-                                       or "已达到京东虚拟号绑定上限")
-                            log(f"[{label}] 触发虚拟号上限：{warning}")
-                            break
-                        # 合并绑定后的虚拟号和带分机号的姓名/地址
-                        for fk in ("virtualNumber", "name", "address", "mobile", "phone", "expiration"):
-                            if bdata.get(fk):
-                                data[fk] = bdata[fk]
-                    else:
-                        log(f"[{label}] 订单 {oid} 绑定虚拟号返回 {bresp.get('code')}: {bresp.get('msg')}")
                 except Exception as exc:  # noqa: BLE001
-                    log(f"[{label}] 订单 {oid} 绑定虚拟号异常：{exc}")
+                    log(f"[{label}] 订单 {oid} 明文请求异常（第 {attempt + 1}/{max_attempts} 次）：{exc}")
+                    if attempt + 1 < max_attempts:
+                        page.wait_for_timeout(400 * (attempt + 1))
+                        continue
+                    break
+                code = resp.get("code")
+                if code != 200:
+                    msg = resp.get("msg") or ""
+                    log(f"[{label}] 订单 {oid} 接口返回 {code}: {msg}")
+                    if code in (302, 401, 403) or "登录" in msg:
+                        raise RuntimeError(f"「{label}」登录态已失效，请先到 /login 重新扫码登录")
+                    if attempt + 1 < max_attempts:
+                        page.wait_for_timeout(400 * (attempt + 1))
+                        continue
+                    break
+                data = resp.get("data") or {}
+                if data.get("plainTextLimitFlag") or data.get("upperLimitFlag"):
+                    warning = data.get("plainTextLimitTips") or data.get("upperLimitTips") or "已达到京东每日明文查看上限"
+                    log(f"[{label}] 触发明文上限：{warning}")
+                    hit_limit = True
+                    break
+
+                # 若开启虚拟号模式且尚未绑定虚拟号，调用 bindVirtualNumber 绑定获取 11 位虚拟号 + 分机号
+                if bind_virtual and not (data.get("virtualNumber") or "").strip():
+                    try:
+                        bresp = page.evaluate(js, {
+                            "orderId": oid,
+                            "hdrs": cap_hdrs,
+                            "appId": SFF_APP_ID,
+                            "h5stAppId": H5ST_APP_ID,
+                            "api": BIND_VIRTUAL_API,
+                            "data": {
+                                "orderId": int(oid),
+                                "sensitiveInfoList": [1, 2],
+                            },
+                        })
+                        if bresp.get("code") == 200 and isinstance(bresp.get("data"), dict):
+                            bdata = bresp["data"]
+                            if bdata.get("plainTextLimitFlag") or bdata.get("upperLimitFlag"):
+                                warning = (bdata.get("plainTextLimitTips") or bdata.get("upperLimitTips")
+                                           or "已达到京东虚拟号绑定上限")
+                                log(f"[{label}] 触发虚拟号上限：{warning}")
+                                hit_limit = True
+                                break
+                            # 合并绑定后的虚拟号和带分机号的姓名/地址
+                            for fk in ("virtualNumber", "name", "address", "mobile", "phone", "expiration"):
+                                if bdata.get(fk):
+                                    data[fk] = bdata[fk]
+                        else:
+                            log(f"[{label}] 订单 {oid} 绑定虚拟号返回 {bresp.get('code')}: {bresp.get('msg')}")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[{label}] 订单 {oid} 绑定虚拟号异常（第 {attempt + 1}/{max_attempts} 次）：{exc}")
+
+                cur_phone = (
+                    (data.get("virtualNumber") or "").strip()
+                    or (data.get("mobile") or "").strip()
+                    or (data.get("phone") or "").strip()
+                    or (data.get("consMobilePhone") or "").strip()
+                )
+                # 校验：开启虚拟号模式时若仍含 * 或为空，自动等待并重新拉取该单详细数据
+                if not bind_virtual or (cur_phone and "*" not in cur_phone):
+                    break
+                if attempt + 1 < max_attempts:
+                    log(f"[{label}] 订单 {oid} 仍为脱敏/空号（{cur_phone or '空'}），第 {attempt + 2}/{max_attempts} 次重试…")
+                    page.wait_for_timeout(500 * (attempt + 1))
+
+            if hit_limit:
+                break
 
             name = (data.get("name") or data.get("consName") or "").strip()
             vnum = (data.get("virtualNumber") or "").strip()
@@ -1040,8 +1074,15 @@ def fetch_consignees(acc: dict, order_ids: list[str],
                     "expiration": data.get("expiration") or "",
                     "fetchedAt": settings.now_str(),
                 }
+            if bind_virtual and (not phone or "*" in phone):
+                incomplete_oids.append(oid)
             if idx < len(missing):
                 page.wait_for_timeout(200)
+
+        if incomplete_oids and not warning:
+            sample = "、".join(incomplete_oids[:5]) + ("…" if len(incomplete_oids) > 5 else "")
+            warning = f"仍有 {len(incomplete_oids)} 单手机号为脱敏/空号（已自动重试 {max_attempts} 次）：{sample}，请重试或到商家后台核对"
+            log(f"[{label}] 导出校验警告：{warning}")
     finally:
         try:
             ctx and ctx.close()

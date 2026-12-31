@@ -16,12 +16,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from pathlib import Path
 
 from fastapi.responses import JSONResponse
 
 from . import (activity, analyze_ai, analyze2, catalog, dailystore as ds, indicators,
-               itemprobe, pricewatch, profit, report2, settings, unionprice)
+               itemprobe, mc_compete, pricewatch, profit, report2, settings, unionprice)
 
 # 列表类接口默认返回多少行（手机一屏能看 10 行上下，翻页再说）
 DEFAULT_LIMIT = 60
@@ -400,6 +401,31 @@ def _ad_skus(keys: list[str], start: str, end: str, limit: int,
 
 
 # ================================================================ 价格
+def _latest_price_day(keys: list) -> str:
+    """最近一天真正有成交价数据的日期（今天实时还没抓、昨天 T+1 还没出数时回退用）。"""
+    best = ""
+    for k in keys:
+        try:
+            snap = pricewatch.latest_snapshot(k) or {}
+        except Exception:  # noqa: BLE001
+            snap = {}
+        day = str(snap.get("day") or "")
+        if day > best:
+            best = day
+    if best:
+        return best
+    for k in keys:
+        try:
+            for day in reversed(ds.days_for(k, "sz_product")[-15:]):
+                if ds.payload_rows(ds.load_day(k, day, "sz_product")) > 0:
+                    if day > best:
+                        best = day
+                    break
+        except Exception:  # noqa: BLE001
+            continue
+    return best
+
+
 def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
     """SKU 前台价（逐日价 + 涨跌 + 商品页实测价 / 联盟券后价）。
 
@@ -523,6 +549,7 @@ def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
 
     up = sum(1 for r in rows if _f(r.get("changeDodPct")) > 0.5)
     down = sum(1 for r in rows if _f(r.get("changeDodPct")) < -0.5)
+    latest_day = _latest_price_day(keys if acc == "all" else [acc])
     return {
         "ok": True,
         "account": acc,
@@ -530,6 +557,7 @@ def _price_payload(account: str, start: str, end: str, limit: int) -> dict:
         "start": start, "end": end,
         "days": days,
         "staleCutoff": stale_cutoff,
+        "latestDataDay": latest_day,
         "realtimeDay": data.get("realtimeDay"),
         "totals": data.get("totals") or {},
         "probe": probe,
@@ -1257,6 +1285,8 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
         act_meta: dict = {}
         eff_s: list[str] = []
         eff_e: list[str] = []
+        sign_s: list[str] = []
+        sign_e: list[str] = []
         for rk in win_order:
             w = win_by_rec[rk]
             r = w["rec"]
@@ -1266,6 +1296,11 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             rs0, re0 = days[0], days[-1]
             eff_s.append(rs0)
             eff_e.append(re0)
+            # 报名区间：报名记录自己的生效期，不被所选区间截断
+            if r.get("startDate"):
+                sign_s.append(str(r["startDate"]))
+            if r.get("endDate"):
+                sign_e.append(str(r["endDate"]))
             uid = str(r.get("cpUnionId") or "")
             uname = r.get("cpUnionName") or uid
             if uid and uname not in cap_names:
@@ -1353,25 +1388,34 @@ def _activity_skus(keys: list[str], start: str, end: str, limit: int
             "activeLeader": active_leader,
             "effectiveStart": min(eff_s) if eff_s else "",
             "effectiveEnd": max(eff_e) if eff_e else "",
+            # 报名区间（报名记录自己的 startDate~endDate），列表上展示这个，
+            # 否则选「今日实时」时所有 SKU 都显示同一天（今天），没有意义
+            "signupStart": min(sign_s) if sign_s else "",
+            "signupEnd": max(sign_e) if sign_e else "",
             "acts": list(((om or {}).get("acts") or {}).values()),
             # 生效活动（含费率），对齐桌面端「活动名 · 佣金% + 服务费%」
             "actMeta": sorted(act_meta.values(),
                               key=lambda a: str(a.get("opt") or ""), reverse=True),
         })
 
-    # 排序：有成交的排前面，再按出单量
-    out.sort(key=lambda x: (x["fiOrderCnt"] or x["orderCnt"], x["fiGmv"]), reverse=True)
+    # 排序：按下单订单量降序（与移动端默认大字口径一致），再按成交件数与下单金额
+    out.sort(key=lambda x: (x["orderCnt"] or 0, x["fiOrderCnt"] or 0,
+                            x["orderGmv"] or 0), reverse=True)
     return out[:limit], rt_fetched_at
 
 
 # ================================================================ 利润（只读缓存）
-def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
+def _profit_payload(account: str, start: str, end: str, limit: int,
+                    scope: str = "all") -> dict:
     """月度利润：**只读本地缓存**，绝不触发抓取。
 
     没有缓存时返回 needRun=True，前端显式点「计算」才调 /api/profit/run
     （那一步会跑浏览器抓商智，必须让用户自己决定）。
+    scope: "all"（默认，全部商品：商智全店成交 + 本账号有花费的 SKU）/
+           "spend"（仅投放 SKU，旧口径）。两套行集都在同一份利润缓存里。
     """
     acc = account or "all"
+    scope = profit.norm_scope(scope)
     cached = None
     try:
         cached = _profit_reader.load_cached(acc, start, end)
@@ -1417,11 +1461,17 @@ def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
                 cached["actualStart"] = pick[0]
                 cached["actualEnd"] = pick[1]
     if not cached:
-        return {"ok": True, "needRun": True, "account": acc,
+        return {"ok": True, "needRun": True, "account": acc, "scope": scope,
                 "range": {"start": start, "end": end},
                 "rows": [], "totals": {}, "accounts": []}
-    rows = cached.get("rows") or []
-    totals = cached.get("totals") or {}
+    blk = (cached.get("byAccount") or {}).get(acc)
+    if blk:
+        rows = profit.block_rows(blk, scope)
+        totals = profit.block_totals(blk, scope)
+    else:
+        # 老结构/单账号顶层兜底：没有 allRows 时退回 rows，不报错
+        rows = profit.block_rows(cached, scope)
+        totals = profit.block_totals(cached, scope)
     out_rows = []
     for r in rows:
         sid = r.get("skuId")
@@ -1438,6 +1488,7 @@ def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
             "szAmt": r.get("szAmt"),
             "frontPrice": r.get("frontPrice"),
             "supply": r.get("supply"),
+            "arrival": r.get("arrival"),
             "grossPerOrder": r.get("grossPerOrder"),
             "gross": r.get("gross"),
             "cpsCost": r.get("cpsCost"),
@@ -1455,6 +1506,7 @@ def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
         "account": cached.get("account") or acc,
         "accountLabel": cached.get("accountLabel") or "",
         "accounts": cached.get("accounts") or [],
+        "scope": scope,
         "range": {"start": cached.get("actualStart") or cached.get("start") or start,
                   "end": cached.get("actualEnd") or cached.get("end") or end},
         "wantRange": {"start": start, "end": end},
@@ -1464,6 +1516,7 @@ def _profit_payload(account: str, start: str, end: str, limit: int) -> dict:
         "totals": {
             "skuCount": totals.get("skuCount") or len(rows),
             "qty": totals.get("qty"),
+            "szAmt": totals.get("szAmt"),
             "arrival": totals.get("arrival"),
             "gross": totals.get("gross"),
             "cpsCost": totals.get("cpsCost"),
@@ -1518,6 +1571,7 @@ def _overview_payload(account: str, start: str, end: str, limit: int) -> dict:
             loss_rows = [r for r in rows_all if _f(r.get("net")) < 0]
             profit_block = {
                 "available": True,
+                "scope": pc.get("scope") or "all",
                 "net": t.get("net"), "netRate": t.get("netRate"),
                 "gross": t.get("gross"), "jztCost": t.get("jztCost"),
                 "cpsCost": t.get("cpsCost"), "skuCount": t.get("skuCount"),
@@ -1612,6 +1666,9 @@ def _overview_payload(account: str, start: str, end: str, limit: int) -> dict:
                       "title": f"{activity_block['endingSoon']} 个团长活动 3 天内到期",
                       "desc": "到期后报名失效，注意排期", "tab": "activity"})
 
+    # 竞品销量：收品池最新快照轻量摘要（零爬虫、零阻塞）
+    compete_block = _compete_summary_block(account)
+
     return {
         "ok": True,
         "range": {"start": start, "end": end, "days": len(ds.day_span(start, end))},
@@ -1624,7 +1681,313 @@ def _overview_payload(account: str, start: str, end: str, limit: int) -> dict:
         "profit": profit_block,
         "price": price_block,
         "activity": activity_block,
+        "compete": compete_block,
         "alerts": alerts,
+    }
+
+
+# ================================================================ 竞品销量精简接口
+def _resolve_pool_account(pool_account: str | None, fallback_account: str | None = None) -> str:
+    cfg = mc_compete.get_config()
+    raw = str(pool_account or "").strip()
+    if raw:
+        return raw
+    fb = str(fallback_account or "").strip()
+    if fb and fb != "all":
+        if mc_compete.list_snapshot_days(fb, cfg["areaId"]):
+            return fb
+    return str(cfg.get("defaultAccount") or "main")
+
+
+def _compete_summary_block(account: str | None = None) -> dict:
+    """概览首页卡片用的极轻量收品池摘要（只读最新快照，不扫 30 天商智明细）。"""
+    try:
+        cfg = mc_compete.get_config()
+        area_id = int(cfg["areaId"])
+        p_acc = _resolve_pool_account(None, account)
+        snap = mc_compete.load_snapshot(p_acc, area_id)
+        if not snap:
+            avail = mc_compete.list_available_pools(area_id)
+            if not avail:
+                return {"available": False}
+            p_acc = avail[0]["account"]
+            snap = mc_compete.load_snapshot(p_acc, area_id)
+        if not snap:
+            return {"available": False}
+        items = snap.get("items") or []
+        pool_ids = {str(it.get("skuId") or "") for it in items if it.get("skuId")}
+        own_ids: set[str] = set()
+        for a in settings.ad_accounts():
+            k = a["key"]
+            if account and account != "all" and k != account:
+                continue
+            try:
+                days = ds.days_for(k, "sz_product")[-30:]
+            except Exception:  # noqa: BLE001
+                days = []
+            for d in days:
+                doc = ds.load_day(k, d, "sz_product") or {}
+                for r in doc.get("rows") or []:
+                    if r.get("$summary"):
+                        continue
+                    if _f(r.get(indicators.SZ_QTY)) <= 0 or _f(r.get(indicators.SZ_AMT)) <= 0:
+                        continue
+                    sid = str(r.get("sku_id") or "").strip()
+                    if sid and sid != "合计":
+                        own_ids.add(sid)
+        active = sum(1 for it in items if _f(it.get("sales7d")) > 0)
+        sales7d = int(sum(_f(it.get("sales7d")) for it in items))
+        opp_cnt = sum(1 for it in items if it.get("opportunity"))
+        return {
+            "available": True,
+            "account": p_acc,
+            "areaId": area_id,
+            "total": len(items),
+            "active": active,
+            "sales7d": sales7d,
+            "opportunity": opp_cnt,
+            "ownInPool": len(own_ids & pool_ids),
+            "day": snap.get("day") or "",
+            "fetchedAt": snap.get("fetchedAt") or "",
+            "shopName": snap.get("shopName") or "",
+        }
+    except Exception:  # noqa: BLE001
+        return {"available": False}
+
+
+def _multi_match_text(hay: str, query: str) -> bool:
+    """多词匹配：「；」分隔 OR，「：」分隔 AND（与桌面端口径一致）。"""
+    q = str(query or "").strip().lower()
+    if not q:
+        return True
+    h = str(hay or "").lower()
+    or_groups = [g.strip() for g in re.split(r"[；;]+", q) if g.strip()]
+    if not or_groups:
+        return True
+    for grp in or_groups:
+        and_parts = [p.strip() for p in re.split(r"[：:\s]+", grp) if p.strip()]
+        if and_parts and all(tok in h for tok in and_parts):
+            return True
+    return False
+
+
+def _slim_pool_item(r: dict) -> dict:
+    return {
+        "skuId": r.get("skuId") or "",
+        "spuId": r.get("spuId") or "",
+        "skuName": r.get("skuName") or "",
+        "shortName": r.get("shortName") or "",
+        "img": r.get("img") or "",
+        "brand": r.get("brand") or "",
+        "cate3": r.get("cate3") or "",
+        "erp": r.get("erp") or "",
+        "pPrice": r.get("pPrice"),
+        "minPrice": r.get("minPrice"),
+        "lowPrice30d": r.get("lowPrice30d"),
+        "sales7d": int(_f(r.get("sales7d"))),
+        "salesDelta": r.get("salesDelta"),
+        "priceDelta": r.get("priceDelta"),
+        "estGmv7d": _r2(r.get("estGmv7d")),
+        "stock": int(_f(r.get("stock"))),
+        "stockDays": r.get("stockDays"),
+        "specG": r.get("specG"),
+        "unitPrice500g": r.get("unitPrice500g"),
+        "opportunity": bool(r.get("opportunity")),
+        "appliedStatus": int(_f(r.get("appliedStatus"))),
+        "appliedSupplier": r.get("appliedSupplier") or "",
+        "appliedReason": r.get("appliedReason") or "",
+        "isOwn": bool(r.get("isOwn")),
+        "ownAccount": r.get("ownAccount") or "",
+    }
+
+
+def _slim_match_item(r: dict) -> dict:
+    out = _slim_pool_item(r)
+    out.update({
+        "isOwnOther": bool(r.get("isOwnOther")),
+        "isPinned": bool(r.get("isPinned")),
+        "matchedTerms": list(r.get("matchedTerms") or [])[:4],
+        "priceDiff": r.get("priceDiff"),
+        "priceDiffPct": r.get("priceDiffPct"),
+        "unitPriceDiffPct": r.get("unitPriceDiffPct"),
+        "history": list(r.get("history") or [])[-14:],
+    })
+    return out
+
+
+def _compete_overview_payload(account: str = "", pool_account: str = "",
+                              day: str = "", area_id: int = 0) -> dict:
+    p_acc = _resolve_pool_account(pool_account, account)
+    view = mc_compete.load_pool_view(
+        account=p_acc,
+        day=day or None,
+        area_id=area_id or None,
+    )
+    own_raw = view.get("ownSkus") or []
+    if account and account != "all":
+        own_filtered = [x for x in own_raw if x.get("accountKey") == account]
+    else:
+        own_filtered = own_raw
+    own_slim = [
+        {
+            "skuId": x.get("skuId") or "",
+            "shortName": x.get("shortName") or "",
+            "skuName": x.get("skuName") or "",
+            "img": x.get("img") or "",
+            "accountKey": x.get("accountKey") or "",
+            "accountLabel": x.get("accountLabel") or "",
+            "ownQty7d": int(_f(x.get("ownQty7d"))),
+            "ownAmt7d": _r2(x.get("ownAmt7d")),
+            "ownPrice": x.get("ownPrice"),
+            "inPool": bool(x.get("inPool")),
+            "poolSales7d": x.get("poolSales7d"),
+            "poolPrice": x.get("poolPrice"),
+            "poolCate3": x.get("poolCate3") or "",
+            "specG": x.get("specG"),
+            "unitPrice500g": x.get("unitPrice500g"),
+            "pinnedCount": int(_f(x.get("pinnedCount"))),
+            "hasCustomKw": bool(x.get("hasCustomKw")),
+        }
+        for x in own_filtered
+    ]
+    return {
+        "ok": True,
+        "meta": {
+            "account": view.get("account") or p_acc,
+            "accountLabel": view.get("accountLabel") or "",
+            "areaId": view.get("areaId"),
+            "activityId": view.get("activityId"),
+            "activityTitle": view.get("activityTitle") or "",
+            "shopName": view.get("shopName") or "",
+            "day": view.get("day") or "",
+            "prevDay": view.get("prevDay") or "",
+            "days": view.get("days") or [],
+            "fetchedAt": view.get("fetchedAt") or "",
+            "accountOptions": view.get("accountOptions") or [],
+        },
+        "summary": view.get("summary") or {},
+        "categories": (view.get("categories") or [])[:15],
+        "ownSkus": own_slim,
+        "job": view.get("job") or {},
+    }
+
+
+def _compete_match_payload(own_sku: str, pool_account: str = "", day: str = "",
+                           area_id: int = 0, keywords: str | None = None,
+                           scope: str = "smart", same_spec: bool = False,
+                           only_sales: bool = False, only_opp: bool = False,
+                           include_own_other: bool = False, limit: int = 80) -> dict:
+    p_acc = _resolve_pool_account(pool_account)
+    kw_list = None
+    if keywords is not None:
+        kw_list = [x.strip() for x in re.split(r"[,，；;]+", keywords) if x.strip()]
+    res = mc_compete.match_competitors(
+        str(own_sku).strip(),
+        account=p_acc,
+        day=day or None,
+        area_id=area_id or None,
+        keywords=kw_list,
+        scope=scope or "smart",
+        include_own_other=include_own_other,
+        same_spec=same_spec,
+        only_sales=only_sales,
+        only_opp=only_opp,
+    )
+    if not res.get("ok"):
+        return res
+    items_all = res.get("items") or []
+    lim = _clamp(limit)
+    # 手机端 SVG 条形图：最多前 8 竞品 + 本店 SKU（若本店不在前 8 内仍保留）
+    raw_bars = res.get("topBar") or []
+    self_bar = [b for b in raw_bars if b.get("isSelf")]
+    other_bars = [b for b in raw_bars if not b.get("isSelf")][:8]
+    top_bar = sorted(other_bars + self_bar, key=lambda x: (-_f(x.get("sales7d")), 0 if x.get("isSelf") else 1))
+    # 手机端 SVG 散点图：保留本店 + 前 59 竞品点，避免密集重叠
+    raw_scat = res.get("scatter") or []
+    self_sc = [s for s in raw_scat if s.get("isSelf")]
+    other_sc = [s for s in raw_scat if not s.get("isSelf")][:59]
+    scatter = self_sc + other_sc
+    return {
+        "ok": True,
+        "own": res.get("own") or {},
+        "poolMeta": res.get("poolMeta") or {},
+        "matching": res.get("matching") or {},
+        "kpi": res.get("kpi") or {},
+        "topBar": top_bar,
+        "scatter": scatter,
+        "totalItems": len(items_all),
+        "items": [_slim_match_item(r) for r in items_all[:lim]],
+    }
+
+
+def _compete_pool_payload(pool_account: str = "", day: str = "", area_id: int = 0,
+                          q: str = "", cate3: str = "", flt: str = "all",
+                          sort: str = "sales7d", offset: int = 0, limit: int = 50) -> dict:
+    p_acc = _resolve_pool_account(pool_account)
+    view = mc_compete.load_pool_view(
+        account=p_acc,
+        day=day or None,
+        area_id=area_id or None,
+    )
+    items = view.get("items") or []
+    f_norm = (flt or "all").strip().lower()
+    c_norm = (cate3 or "").strip()
+    out = []
+    for r in items:
+        if c_norm and (r.get("cate3") or "未分类") != c_norm:
+            continue
+        s7 = _f(r.get("sales7d"))
+        if f_norm == "sales" and s7 <= 0:
+            continue
+        if f_norm == "hot" and s7 < 100:
+            continue
+        if f_norm == "opp" and not r.get("opportunity"):
+            continue
+        if f_norm == "own" and not r.get("isOwn"):
+            continue
+        if f_norm == "comp" and r.get("isOwn"):
+            continue
+        if q:
+            hay = " ".join(str(r.get(k) or "") for k in (
+                "skuId", "spuId", "skuName", "shortName", "brand", "cate3", "erp", "appliedSupplier"
+            ))
+            if not _multi_match_text(hay, q):
+                continue
+        out.append(r)
+
+    s_norm = (sort or "sales7d").strip().lower()
+    if s_norm == "estgmv7d":
+        out.sort(key=lambda x: (-_f(x.get("estGmv7d")), -_f(x.get("sales7d"))))
+    elif s_norm == "price_asc":
+        out.sort(key=lambda x: (_f(x.get("pPrice"), 1e9), -_f(x.get("sales7d"))))
+    elif s_norm == "price_desc":
+        out.sort(key=lambda x: (-_f(x.get("pPrice"), -1), -_f(x.get("sales7d"))))
+    elif s_norm == "unit_asc":
+        out.sort(key=lambda x: (1 if x.get("unitPrice500g") is None else 0,
+                                _f(x.get("unitPrice500g"), 1e9), -_f(x.get("sales7d"))))
+    elif s_norm == "stock":
+        out.sort(key=lambda x: (-_f(x.get("stock")), -_f(x.get("sales7d"))))
+    else:
+        out.sort(key=lambda x: (-_f(x.get("sales7d")), -_f(x.get("estGmv7d"))))
+
+    total = len(out)
+    off = max(0, int(offset or 0))
+    lim = max(1, min(int(limit or 50), 100))
+    page_rows = [_slim_pool_item(r) for r in out[off:off + lim]]
+    return {
+        "ok": True,
+        "meta": {
+            "account": view.get("account") or p_acc,
+            "accountLabel": view.get("accountLabel") or "",
+            "areaId": view.get("areaId"),
+            "day": view.get("day") or "",
+            "prevDay": view.get("prevDay") or "",
+        },
+        "total": total,
+        "offset": off,
+        "limit": lim,
+        "hasMore": (off + lim) < total,
+        "rows": page_rows,
     }
 
 
@@ -1681,9 +2044,9 @@ def register(app) -> None:
 
     @app.get("/api/mobile/profit")
     def mobile_profit(account: str = "all", start: str = "", end: str = "",
-                      days: int = 30, limit: int = DEFAULT_LIMIT):
+                      days: int = 30, limit: int = DEFAULT_LIMIT, scope: str = "all"):
         s, e = _resolve_range(start, end, days, default_days=30)
-        return JSONResponse(_profit_payload(account or "all", s, e, _clamp(limit)),
+        return JSONResponse(_profit_payload(account or "all", s, e, _clamp(limit), scope=scope),
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mobile/price")
@@ -1716,6 +2079,59 @@ def register(app) -> None:
         """常规推广（全店推广 + 单品计划）：与桌面端「常规推广」页签同源同口径。"""
         s, e = _resolve_range(start, end, days)
         data = _regular_payload(account or "all", s, e, _clamp(limit))
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/compete/overview")
+    def mobile_compete_overview(account: str = "", pool_account: str = "",
+                                day: str = "", area_id: int = 0):
+        data = _compete_overview_payload(
+            account=account or "",
+            pool_account=pool_account or "",
+            day=day or "",
+            area_id=area_id or 0,
+        )
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/compete/match")
+    def mobile_compete_match(own_sku: str = "", pool_account: str = "", day: str = "",
+                             area_id: int = 0, keywords: str | None = None,
+                             scope: str = "smart", same_spec: int = 0,
+                             only_sales: int = 0, only_opp: int = 0,
+                             include_own_other: int = 0, limit: int = 80):
+        if not own_sku.strip():
+            return JSONResponse({"ok": False, "error": "缺少 own_sku"}, status_code=400)
+        data = _compete_match_payload(
+            own_sku.strip(),
+            pool_account=pool_account or "",
+            day=day or "",
+            area_id=area_id or 0,
+            keywords=keywords,
+            scope=scope or "smart",
+            same_spec=bool(same_spec),
+            only_sales=bool(only_sales),
+            only_opp=bool(only_opp),
+            include_own_other=bool(include_own_other),
+            limit=limit,
+        )
+        if not data.get("ok"):
+            return JSONResponse(data, status_code=404)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/compete/pool")
+    def mobile_compete_pool(pool_account: str = "", day: str = "", area_id: int = 0,
+                            q: str = "", cate3: str = "", filter: str = "all",
+                            sort: str = "sales7d", offset: int = 0, limit: int = 50):
+        data = _compete_pool_payload(
+            pool_account=pool_account or "",
+            day=day or "",
+            area_id=area_id or 0,
+            q=q or "",
+            cate3=cate3 or "",
+            flt=filter or "all",
+            sort=sort or "sales7d",
+            offset=offset,
+            limit=limit,
+        )
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mobile/meta")

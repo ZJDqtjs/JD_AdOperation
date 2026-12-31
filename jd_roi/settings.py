@@ -224,6 +224,8 @@ SZ_RT_INTERVAL = _env_int("JD_SZ_RT_INTERVAL", 1800)            # 秒（默认 3
 POP_ORDER_ENABLED = _env_bool("JD_POP_ORDER", True)
 POP_ORDER_REFRESH_DAYS = _env_int("JD_POP_ORDER_REFRESH_DAYS", 7)     # 每晚回刷最近 N 天
 POP_ORDER_BACKFILL_DAYS = _env_int("JD_POP_ORDER_BACKFILL_DAYS", 30)  # 首次补多少天
+POP_ORDER_MORNING_HOUR = _env_int("JD_POP_ORDER_MORNING_HOUR", 9)     # 每天早上自动拉取看库存（小时）
+POP_ORDER_MORNING_MINUTE = _env_int("JD_POP_ORDER_MORNING_MINUTE", 0) # 每天早上自动拉取看库存（分钟）
 POP_ORDER_CUTOFF_HOUR = _env_int("JD_POP_ORDER_CUTOFF_HOUR", 15)      # 每天截单前自动拉取（小时）
 POP_ORDER_CUTOFF_MINUTE = _env_int("JD_POP_ORDER_CUTOFF_MINUTE", 59)  # 每天截单前自动拉取（分钟）
 
@@ -280,15 +282,86 @@ LOGIN_TYPE_LABELS = {
     "pop": "POP订单店",
     "union": "普通京东/联盟",
 }
+# 账号「用途」可多选（例如同一店铺同时用作 POP 订单店 + 京东联盟）：
+# 登录态都在同一个浏览器 Profile 里，检查/保活时按用途多访问对应页面即可。
+PURPOSE_LABELS = {
+    "jzt": "京准通",
+    "pop": "POP订单店",
+    "union": "京东联盟",
+}
+
+
+def _clean_purposes(raw) -> list[str]:
+    """把 purposes 参数整理成去重后的合法用途列表（支持数组 / 逗号分隔字符串）。"""
+    if isinstance(raw, str):
+        raw = [x for x in re.split(r"[,，+/\s]+", raw) if x]
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for x in raw:
+        p = str(x or "").strip().lower()
+        if p in LOGIN_TYPES and p not in out:
+            out.append(p)
+    return out
+
+
+def _pick_login_type(purposes: list[str]) -> str:
+    """多用途账号未显式指定登录通道时的默认值：京准通 > 联盟 > POP。"""
+    for p in ("jzt", "union", "pop"):
+        if p in purposes:
+            return p
+    return purposes[0] if purposes else "jzt"
 
 
 def _infer_login_type(a: dict) -> str:
     raw = str(a.get("login_type") or "").strip().lower()
     if raw in LOGIN_TYPES:
         return raw
+    ps = _clean_purposes(a.get("purposes"))
+    if ps:
+        return _pick_login_type(ps)
     if bool(a.get("orders_only")) or "pop" in str(a.get("label") or "").lower():
         return "pop"
     return "jzt"
+
+
+def _infer_purposes(a: dict) -> list[str]:
+    """账号用途列表（可多选）：jzt=京准通商家 / pop=POP订单店 / union=京东联盟。
+
+    没写 purposes 时按老字段推断：
+      · login_type=pop → [pop]
+      · login_type=union → [union]
+      · login_type=jzt → [jzt]（orders_only=true 再加 pop，兼容老配置）
+    """
+    ps = _clean_purposes(a.get("purposes"))
+    if ps:
+        # 兼容老字段：jzt + orders_only=true 等价于同时有 POP 订单店用途
+        if "jzt" in ps and bool(a.get("orders_only")) and "pop" not in ps:
+            ps.append("pop")
+        return ps
+    lt = _infer_login_type(a)
+    out = [lt]
+    if lt == "jzt" and bool(a.get("orders_only")):
+        out.append("pop")
+    return out
+
+
+def account_purposes(acc) -> list[str]:
+    """账号用途列表（多选，顺序稳定）。"""
+    if not isinstance(acc, dict):
+        acc = get_account(str(acc)) if acc else get_account()
+    return _infer_purposes(acc)
+
+
+def has_purpose(acc, purpose: str) -> bool:
+    """账号是否有某个用途（jzt / pop / union）。"""
+    return str(purpose or "").strip().lower() in account_purposes(acc)
+
+
+def account_purposes_label(acc) -> str:
+    """用途的中文展示，例如「POP订单店+京东联盟」。"""
+    return "+".join(PURPOSE_LABELS.get(p, LOGIN_TYPE_LABELS.get(p, p))
+                    for p in account_purposes(acc))
 
 
 def _normalize(accs: list) -> list:
@@ -300,23 +373,23 @@ def _normalize(accs: list) -> list:
         acc = dict(a)
         acc["key"] = key
         acc["label"] = a.get("label") or key
+        purposes = _infer_purposes(acc)
         login_type = _infer_login_type(acc)
+        if login_type not in purposes:
+            login_type = _pick_login_type(purposes)
         acc["login_type"] = login_type
-        acc["account_id"] = 0 if login_type == "union" else int(a.get("account_id") or 0)
+        acc["purposes"] = purposes
+        acc["account_id"] = (int(a.get("account_id") or 0)
+                             if "jzt" in purposes else 0)
         acc["user_data_dir"] = a.get("user_data_dir") or default_profile_dir(key)
         # 「主账号」用显式标记，不再依赖列表第一位：调整显示顺序时主账号不会跟着漂
         acc["main"] = bool(a.get("main"))
         # 可选父账号 key（商家资金户主子关系：用于 /cashflow 等资金口径去重）
         acc["parent"] = str(a.get("parent") or "").strip()
-        # 「只看订单」的店铺（POP 店）：关联 /pop 订单页
-        if login_type == "pop":
-            acc["orders_only"] = True
-        elif login_type == "union":
-            acc["orders_only"] = False
-        else:
-            acc["orders_only"] = bool(a.get("orders_only"))
-        # 是否在控制台与广告/经营报表中展示（普通京东/联盟账号不参与广告报表）
-        if login_type == "union":
+        # 兼容字段：是否 POP 订单店铺（关联 /pop 订单页）
+        acc["orders_only"] = ("pop" in purposes)
+        # 是否在控制台与广告/经营报表中展示（没有京准通用途的账号不参与广告报表）
+        if "jzt" not in purposes:
             acc["show_in_reports"] = False
         elif "show_in_reports" in a and a["show_in_reports"] is not None:
             acc["show_in_reports"] = bool(a["show_in_reports"])
@@ -391,36 +464,26 @@ def account_login_type(acc) -> str:
     """账号登录通道：jzt（京准通商家）/ pop（POP订单店）/ union（普通京东/联盟）。"""
     if not isinstance(acc, dict):
         acc = get_account(str(acc)) if acc else get_account()
-    return _infer_login_type(acc)
+    lt = _infer_login_type(acc)
+    ps = _infer_purposes(acc)
+    return lt if lt in ps else _pick_login_type(ps)
 
 
 def is_union_account(acc) -> bool:
-    """是否普通京东 / 京东联盟账号（走个人 passport.jd.com 登录，不参与广告报表）。"""
-    return account_login_type(acc) == "union"
+    """是否有京东联盟用途（走个人 passport.jd.com 登录，不参与广告报表）。"""
+    return has_purpose(acc, "union")
 
 
 def is_order_account(acc) -> bool:
-    """这个账号是否 POP 订单店铺（在 /pop 订单页使用）。
-
-    显式 login_type=="pop" 或 orders_only 优先；老配置没写标记时，账号名里带 pop 也按 POP 订单账号处理。
-    """
-    if not isinstance(acc, dict):
-        acc = get_account(str(acc)) if acc else get_account()
-    lt = str(acc.get("login_type") or "").strip().lower()
-    if lt == "union":
-        return False
-    if lt == "pop":
-        return True
-    if lt == "jzt":
-        return bool(acc.get("orders_only"))
-    return bool(acc.get("orders_only")) or "pop" in str(acc.get("label") or "").lower()
+    """这个账号是否有 POP 订单店用途（在 /pop 订单页使用）。"""
+    return has_purpose(acc, "pop")
 
 
 def is_report_account(acc) -> bool:
     """是否在控制台与广告/经营报表中展示（并参与夜间广告/商智抓取）。"""
     if not isinstance(acc, dict):
         acc = get_account(str(acc)) if acc else get_account()
-    if is_union_account(acc):
+    if "jzt" not in account_purposes(acc):
         return False
     if "show_in_reports" in acc and acc["show_in_reports"] is not None:
         return bool(acc["show_in_reports"])
@@ -447,9 +510,12 @@ def _accounts_payload(accs: list) -> list:
         key = str(a.get("key") or "").strip()
         if not key:
             continue
+        ps = _infer_purposes(a)
         lt = _infer_login_type(a)
-        orders_only = (lt == "pop") or (lt == "jzt" and bool(a.get("orders_only")))
-        if lt == "union":
+        if lt not in ps:
+            lt = _pick_login_type(ps)
+        orders_only = ("pop" in ps)
+        if "jzt" not in ps:
             show = False
         elif "show_in_reports" in a and a["show_in_reports"] is not None:
             show = bool(a["show_in_reports"])
@@ -457,7 +523,7 @@ def _accounts_payload(accs: list) -> list:
             show = not orders_only
         item = {"key": key,
                 "label": (a.get("label") or key),
-                "account_id": 0 if lt == "union" else int(a.get("account_id") or 0)}
+                "account_id": int(a.get("account_id") or 0) if "jzt" in ps else 0}
         custom_dir = a.get("user_data_dir")
         if custom_dir and str(custom_dir) != default_profile_dir(key):
             item["user_data_dir"] = str(custom_dir)
@@ -467,13 +533,16 @@ def _accounts_payload(accs: list) -> list:
             item["parent"] = str(a["parent"]).strip()
         if lt != "jzt":
             item["login_type"] = lt
+        # 单用途沿用老格式（orders_only）；多用途把 purposes 原样落盘，刷新后不丢
+        default_ps = [lt] + (["pop"] if lt == "jzt" and orders_only else [])
+        if ps != default_ps:
+            item["purposes"] = ps
         if orders_only:
             item["orders_only"] = True
-        # 显式保存与默认不一致的展示设置（或统一在关闭/开启 POP 报表时记录）
-        if show != (not orders_only and lt != "union"):
+        # 显式保存与默认不一致的展示设置
+        default_show = ("jzt" in ps) and (not orders_only)
+        if show != default_show:
             item["show_in_reports"] = show
-        elif lt in ("pop", "union") and not show:
-            item["show_in_reports"] = False
         out.append(item)
     return out
 
@@ -517,29 +586,45 @@ def _next_key() -> str:
 
 
 def add_account(label: str, account_id: int = 0, key: str | None = None,
-                login_type: str = "jzt", show_in_reports: bool | None = None) -> dict:
-    """新增账号（还没登录，登录后 profile 落到 AUTH_DIR/<key>）。"""
+                login_type: str = "jzt", show_in_reports: bool | None = None,
+                purposes: list[str] | None = None) -> dict:
+    """新增账号（还没登录，登录后 profile 落到 AUTH_DIR/<key>）。
+
+    purposes 可传多个用途（如 ["pop", "union"]）；不传则按 login_type 单用途。
+    """
     key = (key or "").strip() or _next_key()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", key):
         raise ValueError("账号 key 只能用字母/数字/下划线/短横线")
     if any(a["key"] == key for a in ACCOUNTS):
         raise ValueError(f"账号 key 已存在：{key}")
+    if purposes is not None:
+        ps = _clean_purposes(purposes)
+        if not ps:
+            raise ValueError("账号用途至少保留一个")
+    else:
+        ps = []
     lt = str(login_type or "jzt").strip().lower()
-    if lt not in LOGIN_TYPES:
-        raise ValueError(f"不支持的账号类型：{login_type}")
+    if not ps:
+        if lt not in LOGIN_TYPES:
+            raise ValueError(f"不支持的账号类型：{login_type}")
+        ps = [lt]
+    if lt not in LOGIN_TYPES or lt not in ps:
+        lt = _pick_login_type(ps)
     label = (label or "").strip() or key
     if show_in_reports is None:
-        show = (lt == "jzt")
+        show = ("jzt" in ps) and ("pop" not in ps)
     else:
-        show = False if lt == "union" else bool(show_in_reports)
+        show = ("jzt" in ps) and bool(show_in_reports)
     item = {
         "key": key,
         "label": label,
-        "account_id": 0 if lt == "union" else int(account_id or 0),
+        "account_id": int(account_id or 0) if "jzt" in ps else 0,
         "login_type": lt,
-        "orders_only": (lt == "pop"),
+        "orders_only": ("pop" in ps),
         "show_in_reports": show,
     }
+    if ps != [lt]:
+        item["purposes"] = ps
     accs = _accounts_payload(ACCOUNTS) + [item]
     save_accounts(accs)
     apply_accounts(accs)
@@ -549,8 +634,12 @@ def add_account(label: str, account_id: int = 0, key: str | None = None,
 def update_account(key: str, *, label: str | None = None,
                    login_type: str | None = None,
                    show_in_reports: bool | None = None,
-                   account_id: int | None = None) -> dict:
-    """更新账号配置（名称 / 登录类型 / 控制台报表展示开关 / 账户ID），立即写回 accounts.json。"""
+                   account_id: int | None = None,
+                   purposes: list[str] | None = None) -> dict:
+    """更新账号配置（名称 / 用途 / 登录通道 / 控制台报表展示开关 / 账户ID），立即写回 accounts.json。
+
+    purposes 传多选用途（如 ["pop", "union"]）；只传 login_type 时沿用单用途切换的老行为。
+    """
     key = str(key or "").strip()
     accs = _accounts_payload(ACCOUNTS)
     hit = next((a for a in accs if a["key"] == key), None)
@@ -562,11 +651,36 @@ def update_account(key: str, *, label: str | None = None,
             raise ValueError("名称不能为空")
         hit["label"] = lb
     prev_lt = _infer_login_type(hit)
-    if login_type is not None:
+    prev_ps = _infer_purposes(hit)
+    prev_has_jzt = "jzt" in prev_ps
+    new_ps: list[str] | None = None
+    if purposes is not None:
+        new_ps = _clean_purposes(purposes)
+        if not new_ps:
+            raise ValueError("账号用途至少保留一个")
+    if new_ps is not None:
+        hit["purposes"] = new_ps
+        hit["orders_only"] = ("pop" in new_ps)
+        cur_lt = str(hit.get("login_type") or "").strip().lower()
+        if login_type is not None:
+            lt = str(login_type).strip().lower()
+            if lt not in LOGIN_TYPES:
+                raise ValueError(f"不支持的账号类型：{login_type}")
+            hit["login_type"] = lt if lt in new_ps else _pick_login_type(new_ps)
+        elif cur_lt not in LOGIN_TYPES or cur_lt not in new_ps:
+            hit["login_type"] = _pick_login_type(new_ps)
+        if "jzt" not in new_ps:
+            hit["show_in_reports"] = False
+            hit["account_id"] = 0
+        elif not prev_has_jzt and show_in_reports is None:
+            # 新增京准通用途：默认进报表（除非同时还是 POP 订单店）
+            hit["show_in_reports"] = ("pop" not in new_ps)
+    elif login_type is not None:
         lt = str(login_type).strip().lower()
         if lt not in LOGIN_TYPES:
             raise ValueError(f"不支持的账号类型：{login_type}")
         hit["login_type"] = lt
+        hit["purposes"] = [lt]
         if lt == "pop":
             hit["orders_only"] = True
             if show_in_reports is None and prev_lt != "pop":
@@ -579,10 +693,16 @@ def update_account(key: str, *, label: str | None = None,
             hit["orders_only"] = False
             if show_in_reports is None and prev_lt == "union":
                 hit["show_in_reports"] = True
+    cur_ps = _infer_purposes(hit)
     cur_lt = _infer_login_type(hit)
+    if cur_lt not in cur_ps:
+        hit["login_type"] = _pick_login_type(cur_ps)
+    if "jzt" not in cur_ps:
+        hit["show_in_reports"] = False
+        hit["account_id"] = 0
     if show_in_reports is not None:
-        hit["show_in_reports"] = False if cur_lt == "union" else bool(show_in_reports)
-    if account_id is not None and cur_lt != "union":
+        hit["show_in_reports"] = bool(show_in_reports) if "jzt" in cur_ps else False
+    if account_id is not None and "jzt" in cur_ps:
         hit["account_id"] = max(int(account_id or 0), 0)
     save_accounts(accs)
     apply_accounts(accs)

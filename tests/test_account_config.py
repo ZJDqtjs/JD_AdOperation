@@ -76,12 +76,40 @@ def main() -> int:
     check("新增 union 账号默认不进报表", acc_new["show_in_reports"], False)
     check("新增 union 账号 login_type=union", acc_new["login_type"], "union")
 
+    print("\n[2.5] 多用途账号：同一账号同时用作 POP订单店 + 京东联盟")
+    dual = settings.add_account("沛沛佳pop", login_type="union", purposes=["pop", "union"])
+    check("多用途账号 purposes 保留 pop+union", dual["purposes"], ["pop", "union"])
+    check("多用途账号 login_type=union", dual["login_type"], "union")
+    check("多用途账号默认不进报表", dual["show_in_reports"], False)
+    check("多用途账号既在 order_accounts",
+          dual["key"] in [a["key"] for a in settings.order_accounts()], True)
+    check("多用途账号也在 union_accounts",
+          dual["key"] in [a["key"] for a in settings.union_accounts()], True)
+    check("is_order_account / is_union_account 同时为真",
+          (settings.is_order_account(dual), settings.is_union_account(dual)), (True, True))
+    check("account_purposes 返回双用途",
+          settings.account_purposes(settings.get_account(dual["key"])), ["pop", "union"])
+
+    settings.update_account("pop1", purposes=["pop", "union"])
+    p1 = settings.get_account("pop1")
+    check("老 POP 账号追加联盟用途后 purposes=pop+union", p1["purposes"], ["pop", "union"])
+    check("老 POP 账号追加联盟用途后登录通道保持 pop", p1["login_type"], "pop")
+    check("pop1 同时在 union_accounts",
+          "pop1" in [a["key"] for a in settings.union_accounts()], True)
+    settings.update_account("pop1", purposes=["pop"])
+    check("去掉联盟用途后 pop1 不再在 union_accounts",
+          "pop1" in [a["key"] for a in settings.union_accounts()], False)
+
     print("\n[3] 持久化落盘后重新 load_accounts 一致")
     reloaded = settings.load_accounts()
     check("重新加载后 ad_accounts 一致",
           [a["key"] for a in settings.ad_accounts(reloaded)], ["main"])
     check("重新加载后 union_accounts 一致",
-          [a["key"] for a in settings.union_accounts(reloaded)], ["uni1", acc_new["key"]])
+          [a["key"] for a in settings.union_accounts(reloaded)],
+          ["uni1", acc_new["key"], dual["key"]])
+    dual_re = next((a for a in reloaded if a["key"] == dual["key"]), {})
+    check("重新加载后多用途 purposes 保留", dual_re.get("purposes"), ["pop", "union"])
+    check("重新加载后多用途 login_type 保留", dual_re.get("login_type"), "union")
 
     print("\n[4] 普通京东 / 京东联盟扫码登录流程（打桩 passport.jd.com → union.jd.com）")
     state = {"scanned": False}
@@ -160,6 +188,62 @@ def main() -> int:
         check("扫码跳转 union.jd.com/overview 后变为 logged_in", snap["state"], "logged_in")
         check("账号态快照同步更新为 logged_in",
               login.accounts_snapshot()["accounts"]["uni1"]["state"], "logged_in")
+    finally:
+        browser.launch_persistent = orig
+
+    print("\n[5] 多用途账号登录态检查：同时请求 POP 订单页与京东联盟页")
+    visited = []
+
+    class _FakePage:
+        def __init__(self):
+            self.url = "about:blank"
+
+        def set_viewport_size(self, *_a, **_k):
+            pass
+
+        def goto(self, url, **_k):
+            self.url = url
+            visited.append(url)
+
+        def wait_for_timeout(self, _ms):
+            pass
+
+        def evaluate(self, _js):
+            return False
+
+    class _FakeCtx:
+        def __init__(self, page):
+            self.pages = [page]
+
+        def cookies(self):
+            return [{"name": "thor", "value": "tok", "domain": ".jd.com", "path": "/"}]
+
+        def close(self):
+            pass
+
+    class _FakePW:
+        def stop(self):
+            pass
+
+    fake_page = _FakePage()
+
+    def fake_launch_dual(headless=None, account=None):
+        return _FakePW(), _FakeCtx(fake_page)
+
+    browser.launch_persistent = fake_launch_dual
+    try:
+        login_dual = webapp.LoginSession()
+        check("start_check 返回 True", login_dual.start_check(dual["key"], force=True), True)
+        snap_dual = {}
+        for _ in range(40):
+            time.sleep(0.2)
+            snap_dual = login_dual.accounts_snapshot()
+            if snap_dual.get("checkState") == "done":
+                break
+        st_dual = (snap_dual.get("accounts") or {}).get(dual["key"]) or {}
+        check("多用途账号检查结果 logged_in", st_dual.get("state"), "logged_in")
+        check("检查访问了京东联盟页", any("union.jd.com" in u for u in visited), True)
+        check("检查访问了 POP 订单页", any("shop.jd.com" in u for u in visited), True)
     finally:
         browser.launch_persistent = orig
 
