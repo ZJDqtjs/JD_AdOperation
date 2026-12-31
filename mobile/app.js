@@ -22,6 +22,7 @@
     account: localStorage.getItem('m.acct') || 'all',
     viewRanges: {},       // 每个页签各自记住选的区间（利润页选上月，切到广告页不受影响）
     actTab: 'leader',    // 活动页的子页签：团长活动 / 常规推广
+    priceTab: 'price',   // 价格页的子页签：SKU 前台价 / 竞品销量
     profitScope: 'all',  // 利润页行集口径：all=全部商品（默认） / spend=仅投放 SKU
     custom: null,         // 利润页自定义区间 {start, end}
     ranges: {},
@@ -30,6 +31,27 @@
     busy: false,
     sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'orderCnt', reg: 'gmv' },
     q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
+    // 竞品销量状态
+    mc: {
+      sub: 'own',            // own | pool
+      poolAccount: '',       // 空 = 服务端默认（main）
+      day: '',               // 快照日期
+      sku: '',               // 非空时进入单品对标下钻页
+      scope: 'smart',        // smart | cate3 | pinned
+      tempKw: null,          // null 表示沿用 custom/auto
+      flags: { onlySales: false, onlyOpp: false, sameSpec: false, includeOwnOther: false },
+      chart: 'bar',          // bar | scatter
+      scatterX: 'price',     // price | unitPrice
+      ownSort: 'pool7d',     // pool7d | qty7d | amt7d
+      ownPoolOnly: false,
+      ownQ: '',
+      overview: null,
+      match: null,
+      pool: { q: '', cate3: '', filter: 'all', sort: 'sales7d', rows: [], total: 0, offset: 0, hasMore: false, loading: false },
+      pollTimer: null,
+      pollErrs: 0,
+      job: null,
+    },
   };
 
   // 构建标记：每次改动前端都顺手 +1，页面上能看到当前是哪个版本。
@@ -37,7 +59,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20261227-2';
+  const BUILD = 'b20261231-1';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -316,6 +338,19 @@
 
   function renderChips() {
     const box = $('#rangeChips');
+    if (S.view === 'price' && S.priceTab === 'compete') {
+      const mc = S.mc;
+      const meta = (mc.overview && mc.overview.meta) || {};
+      const poolLab = meta.accountLabel ? short(meta.accountLabel, 6) : '换池';
+      const dayLab = meta.day ? md(meta.day) : '快照';
+      const running = mc.job && mc.job.running;
+      box.innerHTML =
+        '<button class="chip' + (mc.sub === 'own' ? ' on' : '') + '" type="button" data-mc-sub="own">我的SKU</button>' +
+        '<button class="chip' + (mc.sub === 'pool' ? ' on' : '') + '" type="button" data-mc-sub="pool">全池榜单</button>' +
+        '<button class="chip" type="button" data-mc-act="pick-pool">' + esc(poolLab + '·' + dayLab) + '</button>' +
+        '<button class="chip" type="button" data-mc-act="run-fetch">' + (running ? '抓取中…' : '拉取') + '</button>';
+      return;
+    }
     const keys = CHIP_SETS[S.view] || CHIP_SETS.home;
     const cur = S.viewRanges[S.view];
     box.innerHTML = keys.map((k) => {
@@ -510,6 +545,21 @@
       (act.available ? (act.endingSoon || 0) : '—') + '</div><div class="d flat">' +
       (act.available ? '3 天内到期' : '暂无数据') + '</div></div>';
     h += '</div>';
+
+    // 竞品销量快捷入口
+    const cp = d.compete || {};
+    if (cp.available) {
+      h += '<button class="mc-sumcard" type="button" data-mc-jump="" style="margin-top:11px">' +
+        '<div class="sc-ico"><svg viewBox="0 0 24 24" aria-hidden="true">' +
+        '<path d="M4 19V5m0 14h16M8 14l3-4 3.5 3L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>' +
+        '<div class="sc-mid">' +
+        '<div class="sc-t">竞品销量 · 收品池对标</div>' +
+        '<div class="sc-s">池 ' + kMoney(cp.total) + ' SKU · 本店在池 ' + kMoney(cp.ownInPool) +
+        ' · 快照 ' + esc(md(cp.day)) + '</div>' +
+        '</div>' +
+        '<div class="sc-r"><b>' + money(cp.sales7d) + '</b><span>7日总销量</span></div>' +
+        '</button>';
+    }
 
     // 账号明细
     if ((a.accounts || []).length > 1) {
@@ -804,8 +854,15 @@
     return hay.indexOf(q.toLowerCase()) >= 0;
   }
 
+  function priceTabBar() {
+    return '<div class="segbar">' +
+      '<button class="seg' + (S.priceTab === 'price' ? ' on' : '') + '" type="button" data-price-tab="price">SKU 前台价</button>' +
+      '<button class="seg' + (S.priceTab === 'compete' ? ' on' : '') + '" type="button" data-price-tab="compete">竞品销量</button>' +
+      '</div>';
+  }
+
   function renderPrice(d) {
-    let h = '';
+    let h = priceTabBar();
     const s = d.summary || {};
     h += '<div class="kpis k4">';
     h += kpi('在售 SKU', kMoney(s.skuCount));
@@ -881,7 +938,7 @@
           && Math.abs(real - latest) > 0.15)
           ? '<span class="tag grey">商智¥' + latest.toFixed(2) + '</span>' : '';
         h += '<div class="row" data-price-row="' + esc(r.skuId) + '">' +
-          (r.img ? '<img class="thumb" loading="lazy" src="' + esc(r.img) + '" alt="">' : '') +
+          (r.img ? '<img class="thumb" loading="lazy" referrerpolicy="no-referrer" src="' + esc(r.img) + '" alt="">' : '') +
           '<div class="grow"><div class="t">' + esc(r.shortName || r.name) + '</div>' +
           '<div class="s">' + esc(r.skuId) + ' · 均价 ' +
           (num(r.priceAvg) == null ? '—' : '¥' + num(r.priceAvg).toFixed(2)) + '</div>' +
@@ -900,6 +957,751 @@
         ' 行，完整明细在桌面端「SKU前台价」页查看。</p>';
     }
     $('#priceWrap').innerHTML = h;
+  }
+
+  /* ------------------------------------------------------------------ 竞品销量 */
+  function mcSpec(g) {
+    const n = num(g);
+    if (!n || n <= 0) return '—';
+    if (n >= 500 && n % 250 === 0) return (n / 500) + '斤';
+    if (n >= 1000 && n % 100 === 0) return (n / 1000) + 'kg';
+    return Math.round(n) + 'g';
+  }
+  function mcMoney(v, dec) {
+    const n = num(v);
+    if (n == null || n <= 0 || n >= 999999) return '—';
+    return '¥' + n.toFixed(dec == null ? 2 : dec);
+  }
+  function mcDays(d) {
+    const n = num(d);
+    if (n == null || n < 0) return '—';
+    return n > 999 ? '999+天' : (n.toFixed(n >= 100 ? 0 : 1) + '天');
+  }
+  function mcDelta(v) {
+    const n = num(v);
+    if (n == null) return '';
+    if (n > 0) return '<span class="mc-delta up">+' + kMoney(n) + '</span>';
+    if (n < 0) return '<span class="mc-delta dn">' + kMoney(n) + '</span>';
+    return '<span class="mc-delta flat">0</span>';
+  }
+  function mcJdUrl(sid) {
+    return 'https://item.jd.com/' + encodeURIComponent(String(sid || '')) + '.html';
+  }
+  function mcThumb(src, cls) {
+    if (!src) return '<div class="' + cls + '" style="display:grid;place-items:center;font-size:10px;color:var(--muted2)">无图</div>';
+    return '<img class="' + cls + '" loading="lazy" referrerpolicy="no-referrer" src="' + esc(src) + '" alt="">';
+  }
+  function mcMultiMatch(hay, q) {
+    const s = String(q || '').trim().toLowerCase();
+    if (!s) return true;
+    const h = String(hay || '').toLowerCase();
+    const orG = s.split(/[；;]+/).map((x) => x.trim()).filter(Boolean);
+    if (!orG.length) return true;
+    return orG.some((g) => g.split(/[：:\s]+/).map((x) => x.trim()).filter(Boolean).every((t) => h.indexOf(t) >= 0));
+  }
+
+  // 自绘 SVG 横向条形图（TOP 8 竞品 + 本店 SKU）
+  function competeBarSVG(bars) {
+    if (!bars || !bars.length) return '<div class="empty"><div class="s">暂无销量对比数据</div></div>';
+    const W = 340, rowH = 26, padT = 8, padB = 8, labelW = 116, rightW = 54;
+    const H = padT + padB + bars.length * rowH;
+    const maxV = Math.max.apply(null, bars.map((b) => num(b.sales7d) || 0).concat([1]));
+    const trackW = W - labelW - rightW;
+    let body = '';
+    bars.forEach((b, i) => {
+      const y = padT + i * rowH;
+      const val = num(b.sales7d) || 0;
+      const bw = Math.max(val > 0 ? 3 : 0, (val / maxV) * trackW);
+      const rawNm = String(b.name || b.skuId || '').replace(/^★\s*/, '');
+      const nm = (b.isSelf ? '★ ' : '') + short(rawNm, b.isSelf ? 8 : 9);
+      const cls = b.isSelf ? 'mc-svgbar-self' : (b.isOwnOther ? 'mc-svgbar-other' : 'mc-svgbar-comp');
+      const attr = !b.isSelf ? ' class="mc-svg-hit" data-mc-item="' + esc(b.skuId) + '"' : '';
+      body += '<g' + attr + '>' +
+        '<text class="mc-svgtxt" x="' + (labelW - 6) + '" y="' + (y + 16) + '" text-anchor="end"' +
+        (b.isSelf ? ' style="fill:var(--primary-a);font-weight:700"' : '') + '>' + esc(nm) + '</text>' +
+        '<rect x="' + labelW + '" y="' + (y + 6) + '" width="' + trackW + '" height="13" rx="4" fill="var(--soft)"/>' +
+        '<rect class="' + cls + '" x="' + labelW + '" y="' + (y + 6) + '" width="' + bw.toFixed(1) + '" height="13" rx="4"/>' +
+        '<text class="mc-svgnum" x="' + (W - 2) + '" y="' + (y + 16) + '" text-anchor="end">' + kMoney(val) + '</text>' +
+        '</g>';
+    });
+    return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H +
+      '" role="img" aria-label="TOP竞品销量对比">' + body + '</svg>' +
+      '<div class="legend"><span><i style="background:var(--primary)"></i>我的SKU</span>' +
+      '<span><i style="background:var(--strong);opacity:.78"></i>竞品</span>' +
+      '<span><i style="background:var(--teal)"></i>本店其他</span></div>';
+  }
+
+  // 自绘 SVG 价格 × 销量 四象限散点图
+  function competeScatterSVG(scatter, kpiObj, xMode) {
+    const pts = (scatter || []).filter((p) => {
+      const xv = num(xMode === 'unitPrice' ? p.unitPrice : p.price);
+      return xv != null && xv > 0 && xv < 999999;
+    });
+    if (!pts.length) return '<div class="empty"><div class="s">当前模式下暂无可绘图价格点</div></div>';
+    const W = 340, H = 210, padL = 40, padR = 14, padT = 16, padB = 28;
+    const iw = W - padL - padR, ih = H - padT - padB;
+    const xs = pts.map((p) => num(xMode === 'unitPrice' ? p.unitPrice : p.price));
+    const ys = pts.map((p) => num(p.sales7d) || 0);
+    const gmvMax = Math.max.apply(null, pts.map((p) => num(p.gmv7d) || 0).concat([100]));
+    let xMin = Math.min.apply(null, xs), xMax = Math.max.apply(null, xs);
+    let yMax = Math.max.apply(null, ys.concat([10]));
+    const xPad = (xMax - xMin) * 0.12 || 1;
+    xMin = Math.max(0, xMin - xPad); xMax = xMax + xPad; yMax = yMax * 1.15;
+    const sx = (v) => padL + ((v - xMin) / ((xMax - xMin) || 1)) * iw;
+    const sy = (v) => padT + ih - (v / (yMax || 1)) * ih;
+
+    let out = '';
+    for (let g = 0; g <= 3; g++) {
+      const gy = padT + (ih / 3) * g;
+      const yv = Math.round(yMax * (1 - g / 3));
+      out += '<line class="mc-svggrid" x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '"/>' +
+        '<text class="mc-svgaxis" x="' + (padL - 5) + '" y="' + (gy + 3).toFixed(1) + '" text-anchor="end">' +
+        (yv >= 1000 ? (yv / 1000).toFixed(1) + 'k' : yv) + '</text>';
+    }
+    for (let t = 0; t <= 3; t++) {
+      const xv = xMin + ((xMax - xMin) / 3) * t;
+      out += '<text class="mc-svgaxis" x="' + sx(xv).toFixed(1) + '" y="' + (H - 8) +
+        '" text-anchor="middle">¥' + xv.toFixed(xv >= 100 ? 0 : 1) + '</text>';
+    }
+    const medX = num(xMode === 'unitPrice' ? (kpiObj || {}).medianUnitPrice : (kpiObj || {}).medianPrice);
+    const medY = num((kpiObj || {}).medianSales);
+    if (medX != null && medX >= xMin && medX <= xMax) {
+      out += '<line class="mc-svgmark" x1="' + sx(medX).toFixed(1) + '" y1="' + padT +
+        '" x2="' + sx(medX).toFixed(1) + '" y2="' + (padT + ih) + '"/>' +
+        '<text class="mc-svgaxis" x="' + (sx(medX) + 3).toFixed(1) + '" y="' + (padT + 9) + '">中位¥' + medX.toFixed(1) + '</text>';
+    }
+    if (medY != null && medY > 0 && medY <= yMax) {
+      out += '<line class="mc-svgmark" x1="' + padL + '" y1="' + sy(medY).toFixed(1) +
+        '" x2="' + (W - padR) + '" y2="' + sy(medY).toFixed(1) + '"/>';
+    }
+    // 先画普通竞品，最后画我的 SKU 保证最顶层
+    const ordered = pts.filter((p) => !p.isSelf).concat(pts.filter((p) => p.isSelf));
+    ordered.forEach((p) => {
+      const xv = num(xMode === 'unitPrice' ? p.unitPrice : p.price);
+      const yv = num(p.sales7d) || 0;
+      const cx = sx(xv).toFixed(1), cy = sy(yv).toFixed(1);
+      const r = p.isSelf ? 7.5 : (3.6 + Math.sqrt((num(p.gmv7d) || 0) / gmvMax) * 6.5);
+      const fill = p.isSelf ? 'var(--primary)' : (p.isOwnOther ? 'var(--teal)' : (p.opportunity ? '#d4a017' : 'var(--strong)'));
+      const op = p.isSelf ? 1 : 0.7;
+      const attr = !p.isSelf ? ' class="mc-svg-hit" data-mc-item="' + esc(p.skuId) + '"' : '';
+      out += '<g' + attr + '><circle cx="' + cx + '" cy="' + cy + '" r="' + r.toFixed(1) +
+        '" fill="' + fill + '" fill-opacity="' + op + '" stroke="' + (p.isSelf ? '#fff' : 'var(--card)') +
+        '" stroke-width="' + (p.isSelf ? 2 : 1) + '"><title>' +
+        esc((p.isSelf ? '【我的】' : '') + p.name + ' ' + yv + '件 ¥' + xv) + '</title></circle></g>';
+    });
+    return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H +
+      '" role="img" aria-label="价格销量散点图">' + out + '</svg>' +
+      '<div class="legend"><span><i style="background:var(--primary)"></i>我的SKU</span>' +
+      '<span><i style="background:#d4a017"></i>机会竞品</span>' +
+      '<span><i style="background:var(--strong);opacity:.7"></i>竞品</span>' +
+      '<span><i style="background:var(--teal)"></i>本店其他</span></div>';
+  }
+
+  function mcProgressHtml() {
+    const j = S.mc.job;
+    if (!j) return '';
+    if (!j.running && !j.error) return '';
+    if (j.running) {
+      return '<div class="mc-pprog"><div class="sp"></div>' +
+        '<div class="pm">' + esc(j.progress || '正在拉取收品池…') + '</div>' +
+        '<button class="rtbtn" type="button" data-mc-act="cancel-fetch" style="background:transparent;color:#faf9f5;border-color:rgba(255,255,255,.3)">取消</button></div>';
+    }
+    return '<div class="mc-pprog err"><div class="pm">' + esc(j.progress || j.error) + '</div></div>';
+  }
+
+  function renderCompeteShell() {
+    if (S.mc.sku) {
+      renderCompeteMatchView();
+      return;
+    }
+    if (S.mc.sub === 'pool') {
+      renderCompetePoolView();
+      return;
+    }
+    renderCompeteOwnListView();
+  }
+
+  function renderCompeteOwnListView() {
+    const mc = S.mc;
+    const ov = mc.overview;
+    if (!ov) { $('#priceWrap').innerHTML = priceTabBar() + skeleton(4); return; }
+    const meta = ov.meta || {};
+    const sum = ov.summary || {};
+    let h = priceTabBar() + mcProgressHtml();
+
+    // 收品池状态条
+    if (!sum.total) {
+      h += '<div class="card"><div class="empty"><div class="ic">◔</div>' +
+        '<div class="t">还没有收品池快照</div>' +
+        '<div class="s">点下方按钮自动拉取「便宜包邮-长期资源位」全部可报名商品近 7 天销量并缓存到本地。</div>' +
+        '<button class="btn" type="button" data-mc-act="run-fetch">立即拉取收品池</button></div></div>';
+    } else {
+      const ft = (meta.fetchedAt || '').replace('T', ' ').slice(11, 16);
+      h += '<div class="mc-poolbar"><div class="pb-main">' +
+        '<div class="pb-t">' + esc(meta.accountLabel || '收品池') + ' · ' + kMoney(sum.total) + ' SKU</div>' +
+        '<div class="pb-s">有销 ' + kMoney(sum.active) + ' · 在池 ' + kMoney(sum.ownInPool) +
+        ' · ' + esc(md(meta.day)) + (ft ? ' ' + esc(ft) : '') + '</div></div>' +
+        '<div class="pb-acts"><button class="rtbtn" type="button" data-mc-act="pick-pool">换池</button>' +
+        '<button class="rtbtn" type="button" data-mc-act="run-fetch"' + (mc.job && mc.job.running ? ' disabled' : '') + '>拉取</button></div></div>';
+      h += '<div class="kpis k3" style="margin-bottom:11px">' +
+        kpi('池内总销量', money(sum.sales7d), undefined, '近7天') +
+        kpi('估算GMV', yuan(sum.estGmv7d), undefined, '近7天') +
+        kpi('本店在池', kMoney(sum.ownInPool) + '<small>/' + kMoney(sum.ownTotal) + '</small>', undefined, '机会品 ' + kMoney(sum.opportunity)) +
+        '</div>';
+    }
+
+    // 搜索与筛选
+    h += '<div class="searchbar">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" id="mcOwnSearch" placeholder="搜我的 SKU / 商品名 / 类目" value="' + esc(mc.ownQ) + '" autocomplete="off">' +
+      (mc.ownQ ? '<button class="ib-x" type="button" data-mc-act="clear-own-q" aria-label="清除">×</button>' : '') +
+      '</div>';
+    h += '<div class="sortbar">' +
+      '<button class="chip' + (mc.ownSort === 'pool7d' ? ' on' : '') + '" type="button" data-mc-ownsort="pool7d">按池7日销</button>' +
+      '<button class="chip' + (mc.ownSort === 'qty7d' ? ' on' : '') + '" type="button" data-mc-ownsort="qty7d">按商智7日</button>' +
+      '<button class="chip' + (mc.ownSort === 'amt7d' ? ' on' : '') + '" type="button" data-mc-ownsort="amt7d">按成交额</button>' +
+      '<button class="chip' + (mc.ownPoolOnly ? ' on' : '') + '" type="button" data-mc-act="toggle-own-pool">仅看池内</button>' +
+      '</div>';
+
+    let rows = (ov.ownSkus || []).slice();
+    if (mc.ownPoolOnly) rows = rows.filter((x) => x.inPool);
+    if (mc.ownQ) {
+      rows = rows.filter((x) => mcMultiMatch([x.skuId, x.shortName, x.skuName, x.accountLabel, x.poolCate3].join(' '), mc.ownQ));
+    }
+    rows.sort((a, b) => {
+      if (mc.ownSort === 'amt7d') return (num(b.ownAmt7d) || 0) - (num(a.ownAmt7d) || 0);
+      if (mc.ownSort === 'qty7d') return (num(b.ownQty7d) || 0) - (num(a.ownQty7d) || 0);
+      return (b.inPool ? (num(b.poolSales7d) || 0) : -1) - (a.inPool ? (num(a.poolSales7d) || 0) : -1);
+    });
+
+    if (!rows.length) {
+      h += emptyBox('没有匹配的自有商品', '试试清空搜索词或取消「仅看池内」筛选。');
+    } else {
+      h += '<div class="card"><div class="list">';
+      rows.slice(0, 120).forEach((x) => {
+        const sales = x.inPool ? x.poolSales7d : x.ownQty7d;
+        const slabel = x.inPool ? '池7日' : '商智7日';
+        const priceRef = x.poolPrice || x.ownPrice;
+        h += '<button class="mc-crow" type="button" data-mc-own="' + esc(x.skuId) + '">' +
+          mcThumb(x.img, 'mc-cthumb') +
+          '<div class="mc-cmid">' +
+          '<div class="mc-ctitle">' + esc(x.shortName || x.skuName) + '</div>' +
+          '<div class="mc-cmeta">' +
+          '<span class="tag grey">' + esc(x.accountLabel) + '</span>' +
+          (x.inPool ? '<span class="tag green">池内</span>' : '<span class="tag grey">池外</span>') +
+          (x.pinnedCount ? '<span class="tag amber">★' + x.pinnedCount + '</span>' : '') +
+          (x.poolCate3 ? '<span>' + esc(x.poolCate3) + '</span>' : '') +
+          '</div></div>' +
+          '<div class="mc-cright">' +
+          '<div class="mc-csales">' + kMoney(sales) + '<small>件</small></div>' +
+          '<div class="mc-cprice">' + mcMoney(priceRef) + '</div>' +
+          '<div class="ms" style="font-size:10px;color:var(--muted2)">' + slabel + '</div>' +
+          '</div></button>';
+      });
+      h += '</div></div>';
+      if (rows.length > 120) h += '<p class="note">共 ' + rows.length + ' 款，显示前 120 款，可搜索缩小范围。</p>';
+    }
+    $('#priceWrap').innerHTML = h;
+  }
+
+  function renderCompeteMatchView() {
+    const mc = S.mc;
+    const d = mc.match;
+    if (!d) {
+      $('#priceWrap').innerHTML =
+        '<div class="mc-backbar">' +
+        '<button class="mc-backbtn" type="button" data-mc-act="back">' +
+        '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>返回</button>' +
+        '<div class="mc-backtitle">加载竞品对标…</div></div>' + skeleton(4);
+      return;
+    }
+    const own = d.own || {};
+    const k = d.kpi || {};
+    const m = d.matching || {};
+    const priceRef = own.poolPrice || own.ownPrice;
+    const pvPct = num(k.priceVsMedianPct);
+    const pvTxt = pvPct == null ? '暂无中位价' : (pvPct > 0 ? '贵 ' + pvPct.toFixed(1) + '%' : (pvPct < 0 ? '低 ' + Math.abs(pvPct).toFixed(1) + '%' : '持平'));
+    const pvCls = pvPct == null ? '' : (pvPct <= 0 ? 'good' : 'bad');
+    const top = k.topComp;
+
+    let h = '<div class="mc-backbar">' +
+      '<button class="mc-backbtn" type="button" data-mc-act="back">' +
+      '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>我的商品</button>' +
+      '<div class="mc-backtitle">' + esc(own.shortName || own.skuId) + '</div>' +
+      '<a class="mc-jdlink" href="' + mcJdUrl(own.skuId) + '" target="_blank" rel="noopener noreferrer">京东 ↗</a>' +
+      '</div>' + mcProgressHtml();
+
+    // 深墨英雄卡
+    h += '<div class="mc-mhero">' +
+      '<div class="mc-mhero-top">' +
+      mcThumb(own.img, 'mc-mhero-thumb') +
+      '<div class="mc-mhero-info">' +
+      '<div class="mc-mhero-nm">' + esc(own.skuName || own.shortName || own.skuId) + '</div>' +
+      '<div class="mc-mhero-meta">' +
+      '<code>' + esc(own.skuId) + '</code>' +
+      '<span>' + esc(own.accountLabel || '') + '</span>' +
+      (own.inPool ? '<span class="tag green">在池</span>' : '<span class="tag grey">池外</span>') +
+      (own.poolCate3 ? '<span>' + esc(own.poolCate3) + '</span>' : '') +
+      '<span>' + esc(mcSpec(own.specG)) + '</span>' +
+      '</div></div></div>' +
+      '<div class="mc-mkpis">' +
+      '<div class="mc-mkpi"><div class="lb">我的7日销 · 排名</div>' +
+      '<div class="vl coral">' + kMoney(k.ownSales7d) + '<small>件</small></div>' +
+      '<div class="sb">第 <b>' + kMoney(k.ownRank) + '</b> / ' + kMoney(k.totalWithOwn) + ' · ' + esc(own.salesSource || '') + '</div></div>' +
+      '<div class="mc-mkpi"><div class="lb">我的价格 vs 中位价</div>' +
+      '<div class="vl">' + mcMoney(priceRef) + '</div>' +
+      '<div class="sb">' + (own.unitPrice500g ? mcMoney(own.unitPrice500g) + '/斤 · ' : '') + '<span class="' + pvCls + '">' + esc(pvTxt) + '</span></div></div>' +
+      '<div class="mc-mkpi"><div class="lb">估算同类份额</div>' +
+      '<div class="vl">' + (num(k.ownSharePct) != null ? num(k.ownSharePct).toFixed(1) + '%' : '—') + '</div>' +
+      '<div class="sb">竞品 ' + kMoney(k.compCount) + ' 款 · 总销 ' + money(k.compTotalSales) + '</div></div>' +
+      '<div class="mc-mkpi"><div class="lb">头部竞品标杆</div>' +
+      '<div class="vl">' + (top ? kMoney(top.sales7d) + '<small>件</small>' : '—') + '</div>' +
+      '<div class="sb">' + (top ? esc(short(top.shortName, 8)) + ' ' + mcMoney(top.pPrice, 1) : '无匹配竞品') + '</div></div>' +
+      '</div></div>';
+
+    // 匹配关键词 + 范围 + 过滤
+    const kws = m.activeKeywords || [];
+    h += '<div class="mc-kwcard"><div class="mc-kwrow"><span class="mc-kwlbl">词</span>' +
+      kws.map((w) => '<span class="mc-kwpill">' + esc(w) +
+        '<button type="button" data-mc-rmkw="' + esc(w) + '" aria-label="移除">×</button></span>').join('') +
+      '<form class="mc-kwform" id="mcKwForm"><input id="mcKwInput" type="text" placeholder="+ 加词" autocomplete="off">' +
+      '<button class="mc-kwact" type="submit">+</button></form>' +
+      (m.keywordSource === 'temp' ? '<button class="mc-kwact pri" type="button" data-mc-act="save-kw">记住</button>' : '') +
+      (m.keywordSource === 'temp' || m.keywordSource === 'custom' ? '<button class="mc-kwact" type="button" data-mc-act="reset-kw">恢复</button>' : '') +
+      '</div>' +
+      '<div class="mc-hscroll">' +
+      '<button class="chip' + (mc.scope === 'smart' ? ' on' : '') + '" type="button" data-mc-scope="smart">智能匹配</button>' +
+      '<button class="chip' + (mc.scope === 'cate3' ? ' on' : '') + '" type="button" data-mc-scope="cate3">同三级类目</button>' +
+      '<button class="chip' + (mc.scope === 'pinned' ? ' on' : '') + '" type="button" data-mc-scope="pinned">★已锁定(' + ((m.pinned || []).length) + ')</button>' +
+      '<button class="chip' + (mc.flags.onlySales ? ' on' : '') + '" type="button" data-mc-flag="onlySales">有销量</button>' +
+      '<button class="chip' + (mc.flags.onlyOpp ? ' on' : '') + '" type="button" data-mc-flag="onlyOpp">机会品</button>' +
+      '<button class="chip' + (mc.flags.sameSpec ? ' on' : '') + '" type="button" data-mc-flag="sameSpec">同规格±30%</button>' +
+      '<button class="chip' + (mc.flags.includeOwnOther ? ' on' : '') + '" type="button" data-mc-flag="includeOwnOther">含本店其他</button>' +
+      '</div>' +
+      ((m.excluded && m.excluded.length) ? '<div style="margin-top:6px;font-size:11px;color:var(--muted2)">已排除 ' + m.excluded.length +
+        ' 款 · <button type="button" data-mc-act="clear-excl" style="border:0;background:transparent;color:var(--primary-a);font-weight:700;padding:0;cursor:pointer">全部恢复</button></div>' : '') +
+      '</div>';
+
+    // 纯 SVG 图表卡片（销量排行 / 价格×销量象限）
+    h += '<div class="card"><div class="card-h"><h3>竞品对比图</h3>' +
+      (mc.chart === 'scatter'
+        ? '<span class="sub" style="display:flex;gap:4px">' +
+          '<button class="chip' + (mc.scatterX === 'price' ? ' on' : '') + '" style="height:24px;padding:0 8px;font-size:11px" type="button" data-mc-sx="price">京东价</button>' +
+          '<button class="chip' + (mc.scatterX === 'unitPrice' ? ' on' : '') + '" style="height:24px;padding:0 8px;font-size:11px" type="button" data-mc-sx="unitPrice">元/斤</button></span>'
+        : '<span class="sub">点条可看详情</span>') +
+      '</div><div class="card-b">' +
+      '<div class="segbar" style="margin-bottom:8px">' +
+      '<button class="seg' + (mc.chart === 'bar' ? ' on' : '') + '" style="height:28px;font-size:12px" type="button" data-mc-chart="bar">销量排行</button>' +
+      '<button class="seg' + (mc.chart === 'scatter' ? ' on' : '') + '" style="height:28px;font-size:12px" type="button" data-mc-chart="scatter">价格×销量象限</button>' +
+      '</div>' +
+      (mc.chart === 'scatter' ? competeScatterSVG(d.scatter, k, mc.scatterX) : competeBarSVG(d.topBar)) +
+      '</div></div>';
+
+    // 竞品明细卡片列表（含当前选中我的 SKU，按真实排名高亮插入）
+    const compItems = d.items || [];
+    const ownSalesVal = num(own.effectiveSales7d != null ? own.effectiveSales7d : k.ownSales7d) || 0;
+    const rows = compItems.slice();
+    if (own.skuId) {
+      rows.push({
+        skuId: String(own.skuId), spuId: String(own.skuId),
+        skuName: own.skuName || own.shortName || own.skuId,
+        shortName: own.shortName || own.skuId,
+        img: own.img || '', brand: own.poolBrand || '', cate3: own.poolCate3 || '',
+        erp: own.poolErp || '', pPrice: priceRef, minPrice: own.poolMinPrice,
+        lowPrice30d: own.poolLow30d, stock: own.poolStock,
+        stockDays: (own.poolStock != null && ownSalesVal > 0) ? Math.round(own.poolStock / (ownSalesVal / 7) * 10) / 10 : null,
+        specG: own.specG, unitPrice500g: own.unitPrice500g,
+        sales7d: ownSalesVal, salesDelta: own.salesDelta != null ? own.salesDelta : null,
+        estGmv7d: (priceRef && ownSalesVal > 0) ? Math.round(priceRef * ownSalesVal * 100) / 100 : 0,
+        opportunity: !!own.poolOpportunity, appliedStatus: own.poolAppliedStatus || 0,
+        appliedReason: own.poolAppliedReason || '', appliedSupplier: own.poolAppliedSupplier || '',
+        priceDiff: 0, priceDiffPct: 0, isSelf: true, isOwnOther: false, isPinned: false,
+        history: own.history || [],
+      });
+      rows.sort((a, b) => (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0) || (num(b.sales7d) || 0) - (num(a.sales7d) || 0));
+    }
+    const maxS = Math.max.apply(null, rows.map((r) => num(r.sales7d) || 0).concat([1]));
+    h += '<div class="sec-title">竞品明细（含我的SKU · ' + kMoney(compItems.length) + ' 竞品）</div>';
+    if (!compItems.length && !own.skuId) {
+      h += emptyBox('暂无匹配竞品', '试试切换「同三级类目」、放宽筛选或添加更宽泛的匹配词。');
+    } else {
+      h += '<div class="card"><div class="list">';
+      rows.forEach((r, idx) => {
+        const rk = idx + 1;
+        const rCls = r.isSelf ? 'self' : (rk === 1 ? 'r1' : (rk === 2 ? 'r2' : (rk === 3 ? 'r3' : '')));
+        const w = Math.max(2, Math.round(((num(r.sales7d) || 0) / maxS) * 100));
+        const dp = num(r.priceDiffPct);
+        const dCls = dp == null ? '' : (dp < 0 ? 'dn' : (dp > 0 ? 'up' : ''));
+        h += '<button class="mc-crow' + (r.isSelf ? ' selfrow' : '') + (r.isPinned ? ' pinned' : '') + (r.isOwnOther ? ' ownrow' : '') +
+          '" type="button" data-mc-item="' + esc(r.skuId) + '">' +
+          '<span class="mc-crank ' + rCls + '">' + rk + '</span>' +
+          mcThumb(r.img, 'mc-cthumb') +
+          '<div class="mc-cmid">' +
+          '<div class="mc-ctitle">' + (r.isSelf ? '★ ' : '') + esc(r.skuName || r.shortName) + '</div>' +
+          '<div class="mc-cmeta">' +
+          (r.isSelf ? '<span class="tag" style="background:var(--primary);color:#fff">我的SKU</span>' : '') +
+          (r.isPinned ? '<span class="tag amber">★锁定</span>' : '') +
+          (r.opportunity ? '<span class="tag amber">机会</span>' : '') +
+          (r.isOwnOther ? '<span class="tag blue">本店</span>' : '') +
+          (r.brand ? '<span class="tag grey">' + esc(r.brand) + '</span>' : '') +
+          (r.appliedStatus === 1 ? '<span class="tag red">已提报</span>' : '<span class="tag green">可报名</span>') +
+          (r.appliedSupplier ? '<span>' + esc(short(r.appliedSupplier, 6)) + '</span>' : '') +
+          '</div>' +
+          '<div class="mc-sbar"><i style="width:' + w + '%"></i></div>' +
+          '</div>' +
+          '<div class="mc-cright">' +
+          '<div class="mc-csales">' + kMoney(r.sales7d) + mcDelta(r.salesDelta) + '</div>' +
+          '<div class="mc-cprice">' + mcMoney(r.pPrice) + '</div>' +
+          '<div class="mc-cdiff ' + dCls + '">' +
+          (r.isSelf ? '基准' : (dp != null ? ((dp > 0 ? '+' : '') + dp.toFixed(1) + '%') : (r.unitPrice500g ? mcMoney(r.unitPrice500g, 1) + '/斤' : '—'))) +
+          '</div></div></button>';
+      });
+      h += '</div></div>';
+      if ((d.totalItems || 0) > rows.length) {
+        h += '<p class="note">共 ' + d.totalItems + ' 款，手机端展示销量最高的 ' + rows.length + ' 款。</p>';
+      }
+    }
+    $('#priceWrap').innerHTML = h;
+  }
+
+  function renderCompetePoolView() {
+    const mc = S.mc;
+    const ov = mc.overview;
+    const pl = mc.pool;
+    if (!ov) { $('#priceWrap').innerHTML = priceTabBar() + skeleton(4); return; }
+    const sum = ov.summary || {};
+    const cates = (ov.categories || []).slice(0, 8);
+    const maxCat = Math.max.apply(null, cates.map((c) => num(c.sales7d) || 0).concat([1]));
+
+    let h = priceTabBar() + mcProgressHtml();
+    h += '<div class="kpis k3" style="margin-bottom:9px">' +
+      kpi('池内SKU', kMoney(sum.total)) +
+      kpi('有销SKU', kMoney(sum.active)) +
+      kpi('7日总销', money(sum.sales7d)) +
+      '</div><div class="kpis k3" style="margin-bottom:11px">' +
+      kpi('估算GMV', yuan(sum.estGmv7d)) +
+      kpi('机会商品', kMoney(sum.opportunity)) +
+      kpi('本店在池', kMoney(sum.ownInPool)) +
+      '</div>';
+
+    if (cates.length) {
+      h += '<details class="card"' + (pl.cate3 ? ' open' : '') + '><summary class="mc-fold-h">' +
+        '<span><span class="fc">▶</span>三级类目销量分布</span>' +
+        '<span class="sub" style="font-size:11px;color:var(--muted2);font-family:var(--sans);font-weight:500">' +
+        (pl.cate3 ? '当前：' + esc(pl.cate3) + '（再点取消）' : '点类目筛选') + '</span></summary>' +
+        '<div class="card-b" style="padding-top:0"><div class="mc-catlist">' +
+        cates.map((c) => {
+          const w = Math.max(3, Math.round(((num(c.sales7d) || 0) / maxCat) * 100));
+          return '<button class="mc-catbtn' + (pl.cate3 === c.name ? ' on' : '') + '" type="button" data-mc-cate="' + esc(c.name) + '">' +
+            '<span class="mc-catnm">' + esc(c.name) + '</span>' +
+            '<span class="mc-cattrack"><i class="mc-catfill" style="width:' + w + '%"></i></span>' +
+            '<span class="mc-catval">' + money(c.sales7d) + '</span></button>';
+        }).join('') +
+        '</div></div></details>';
+    }
+
+    h += '<div class="searchbar">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" id="mcPoolSearch" placeholder="搜 SKU / 商品名 / 品牌 / 采销（；或 ：与）" value="' + esc(pl.q) + '" autocomplete="off">' +
+      (pl.q ? '<button class="ib-x" type="button" data-mc-act="clear-pool-q" aria-label="清除">×</button>' : '') +
+      '</div>';
+
+    h += '<div class="mc-hscroll" style="margin:0 0 8px">' +
+      [['all', '全部'], ['sales', '有销'], ['hot', '≥100件'], ['opp', '机会品'], ['own', '本店'], ['comp', '竞品']].map((x) =>
+        '<button class="chip' + (pl.filter === x[0] ? ' on' : '') + '" type="button" data-mc-pflt="' + x[0] + '">' + x[1] + '</button>'
+      ).join('') + '</div>';
+    h += '<div class="mc-hscroll" style="margin:0 0 11px">' +
+      [['sales7d', '销量↓'], ['estGmv7d', 'GMV↓'], ['price_asc', '价↑'], ['price_desc', '价↓'], ['unit_asc', '斤价↑'], ['stock', '库存↓']].map((x) =>
+        '<button class="chip' + (pl.sort === x[0] ? ' on' : '') + '" type="button" data-mc-psort="' + x[0] + '">' + x[1] + '</button>'
+      ).join('') + '</div>';
+
+    const rows = pl.rows || [];
+    if (pl.loading && !rows.length) {
+      h += skeleton(4);
+    } else if (!rows.length) {
+      h += emptyBox('暂无符合条件的商品', '试试切换筛选标签、取消类目或更换关键词。');
+    } else {
+      const maxS = Math.max.apply(null, rows.slice(0, 20).map((r) => num(r.sales7d) || 0).concat([1]));
+      h += '<div class="sec-title">全池榜单（筛选 ' + kMoney(pl.total) + ' 条）</div>';
+      h += '<div class="card"><div class="list">';
+      rows.forEach((r, idx) => {
+        const rk = idx + 1;
+        const rCls = rk === 1 ? 'r1' : (rk === 2 ? 'r2' : (rk === 3 ? 'r3' : ''));
+        const w = Math.max(2, Math.round(((num(r.sales7d) || 0) / maxS) * 100));
+        h += '<button class="mc-crow' + (r.isOwn ? ' ownrow' : '') + '" type="button" data-mc-poolitem="' + esc(r.skuId) + '">' +
+          '<span class="mc-crank ' + rCls + '">' + rk + '</span>' +
+          mcThumb(r.img, 'mc-cthumb') +
+          '<div class="mc-cmid">' +
+          '<div class="mc-ctitle">' + esc(r.skuName || r.shortName) + '</div>' +
+          '<div class="mc-cmeta">' +
+          (r.isOwn ? '<span class="tag blue">本店</span>' : '') +
+          (r.brand ? '<span class="tag grey">' + esc(r.brand) + '</span>' : '') +
+          (r.opportunity ? '<span class="tag amber">机会</span>' : '') +
+          (r.cate3 ? '<span>' + esc(r.cate3) + '</span>' : '') +
+          '</div>' +
+          '<div class="mc-sbar"><i style="width:' + w + '%"></i></div>' +
+          '</div>' +
+          '<div class="mc-cright">' +
+          '<div class="mc-csales">' + kMoney(r.sales7d) + mcDelta(r.salesDelta) + '</div>' +
+          '<div class="mc-cprice">' + mcMoney(r.pPrice) + '</div>' +
+          '<div class="ms" style="font-size:10px;color:var(--muted2)">' +
+          (r.unitPrice500g ? mcMoney(r.unitPrice500g, 1) + '/斤' : mcSpec(r.specG)) + '</div>' +
+          '</div></button>';
+      });
+      h += '</div>' +
+        (pl.hasMore ? '<button class="mc-loadmore" type="button" data-mc-act="load-more"' +
+          (pl.loading ? ' disabled' : '') + '>' + (pl.loading ? '加载中…' : '加载更多（剩余 ' + (pl.total - rows.length) + ' 条）') + '</button>' : '') +
+        '</div>';
+    }
+    $('#priceWrap').innerHTML = h;
+  }
+
+  function competeItemSheet(r, isMatchCtx) {
+    if (!r) return;
+    const hist = r.history || [];
+    let h = '<div class="kpis k3" style="margin-bottom:11px">' +
+      kpi('近7天销量', kMoney(r.sales7d)) +
+      kpi('京东价', mcMoney(r.pPrice)) +
+      kpi('折合斤价', r.unitPrice500g ? mcMoney(r.unitPrice500g) : '—') + '</div>';
+
+    if (hist.length >= 2) {
+      h += '<div class="card"><div class="card-h"><h3>历史快照销量走势</h3><span class="sub">' + hist.length + ' 天</span></div>' +
+        '<div class="card-b">' + lineChart(hist.map((x) => x.sales7d), hist.map((x) => x.day), 340, 120) + '</div></div>';
+    }
+
+    h += '<div class="card"><div class="card-b tight"><div class="mini-table">' +
+      '<div class="r"><span class="k">SKU / SPU</span><span class="v">' + esc(r.skuId) + (r.spuId && r.spuId !== r.skuId ? ' / ' + esc(r.spuId) : '') + '</span></div>' +
+      '<div class="r"><span class="k">估算7日GMV</span><span class="v">' + yuan(r.estGmv7d) + '</span></div>' +
+      '<div class="r"><span class="k">较本店价差</span><span class="v">' +
+        (num(r.priceDiffPct) != null ? ((num(r.priceDiffPct) > 0 ? '+' : '') + num(r.priceDiffPct).toFixed(1) + '%（' + mcMoney(Math.abs(r.priceDiff)) + '）') : '—') + '</span></div>' +
+      '<div class="r"><span class="k">门槛 / 30日低</span><span class="v">' + mcMoney(r.minPrice) + ' / ' + mcMoney(r.lowPrice30d) + '</span></div>' +
+      '<div class="r"><span class="k">库存 / 可售</span><span class="v">' + kMoney(r.stock) + ' · ' + mcDays(r.stockDays) + '</span></div>' +
+      '<div class="r"><span class="k">品牌 / 类目</span><span class="v">' + esc((r.brand || '—') + ' · ' + (r.cate3 || '—')) + '</span></div>' +
+      '<div class="r"><span class="k">所属采销</span><span class="v">' + esc(r.erp || '—') + '</span></div>' +
+      (r.matchedTerms && r.matchedTerms.length ? '<div class="r"><span class="k">命中词</span><span class="v">' + esc(r.matchedTerms.join('、')) + '</span></div>' : '') +
+      (r.appliedSupplier ? '<div class="r"><span class="k">已报供应商</span><span class="v">' + esc(r.appliedSupplier) + '</span></div>' : '') +
+      '<div class="r" style="align-items:flex-start"><span class="k">提报状态</span><span class="v" style="max-width:72%;font-family:var(--sans);font-weight:500;font-size:12px">' +
+        esc(r.appliedReason || (r.appliedStatus === 1 ? '已提报/周期重复' : '当前场次可正常报名')) + '</span></div>' +
+      '</div></div></div>';
+
+    if (isMatchCtx && S.mc.sku) {
+      h += '<div class="mc-sheet-acts">' +
+        '<button class="btn' + (r.isPinned ? ' ghost' : '') + '" type="button" data-mc-custom="' + (r.isPinned ? 'unpin' : 'pin') + '" data-mc-comp="' + esc(r.skuId) + '">' +
+        (r.isPinned ? '取消锁定' : '★ 锁定核心竞品') + '</button>' +
+        '<button class="btn ghost" type="button" data-mc-custom="exclude" data-mc-comp="' + esc(r.skuId) + '">× 排除误匹配</button>' +
+        '</div>';
+    }
+    h += '<div class="mc-sheet-acts">' +
+      '<button class="btn ghost" type="button" data-mc-jump="' + esc(r.skuId) + '">以此品对标同类</button>' +
+      '<a class="btn ghost" style="text-decoration:none" href="' + mcJdUrl(r.skuId) + '" target="_blank" rel="noopener noreferrer">京东商品页 ↗</a>' +
+      '</div>';
+    openSheet(r.shortName || r.skuName || r.skuId, h);
+  }
+
+  function openPoolPickerSheet() {
+    const ov = S.mc.overview;
+    const meta = (ov && ov.meta) || {};
+    const accOpts = [{ key: 'all', label: '全部已抓账号（合并）', hasData: true }].concat(meta.accountOptions || []);
+    const days = meta.days || [];
+    let h = '<div class="card"><div class="card-h"><h3>选择收品池账号</h3></div><div class="list">' +
+      accOpts.map((a) => '<button class="row" type="button" data-mc-poolacc="' + esc(a.key) + '">' +
+        '<div class="grow"><div class="t">' + esc(a.label) + '</div>' +
+        '<div class="s">' + (a.hasData ? '已有快照' : '尚未抓取') + '</div></div>' +
+        ((S.mc.poolAccount || meta.account) === a.key ? '<div class="m"><div class="mv" style="color:var(--primary)">✓</div></div>' : '') +
+        '</button>').join('') + '</div></div>';
+    if (days.length) {
+      h += '<div class="card"><div class="card-h"><h3>选择快照日期</h3></div><div class="card-b"><div class="quickrow" style="margin-top:0">' +
+        days.map((dy) => '<button class="chip' + ((S.mc.day || meta.day) === dy ? ' on' : '') + '" type="button" data-mc-day="' + esc(dy) + '">' + esc(dy) + '</button>').join('') +
+        '</div></div></div>';
+    }
+    openSheet('切换收品池 / 快照', h);
+  }
+
+  async function loadCompeteOverview(keepMatch) {
+    const mc = S.mc;
+    try {
+      const d = await api('/mobile/compete/overview', {
+        account: S.account === 'all' ? '' : S.account,
+        pool_account: mc.poolAccount,
+        day: mc.day,
+      });
+      mc.overview = d;
+      mc.job = d.job || null;
+      if (d.meta && d.meta.day && !mc.day) mc.day = d.meta.day;
+      renderChips();
+      if (mc.job && mc.job.running) startCompetePoll();
+      if (keepMatch && mc.sku) {
+        await loadCompeteMatch(mc.sku);
+      } else if (mc.sub === 'pool') {
+        await loadCompetePool(true);
+      } else {
+        renderCompeteShell();
+      }
+    } catch (e) {
+      $('#priceWrap').innerHTML = priceTabBar() + errBox(e.message || '加载收品池失败', true);
+    }
+  }
+
+  async function loadCompeteMatch(skuId) {
+    const mc = S.mc;
+    mc.sku = String(skuId || '');
+    if (!mc.sku) { renderCompeteShell(); return; }
+    renderCompeteMatchView(); // 先显示返回栏和骨架屏
+    try {
+      const params = {
+        own_sku: mc.sku,
+        pool_account: mc.poolAccount,
+        day: mc.day,
+        scope: mc.scope,
+        same_spec: mc.flags.sameSpec ? 1 : 0,
+        only_sales: mc.flags.onlySales ? 1 : 0,
+        only_opp: mc.flags.onlyOpp ? 1 : 0,
+        include_own_other: mc.flags.includeOwnOther ? 1 : 0,
+        limit: 80,
+      };
+      if (mc.tempKw !== null) params.keywords = mc.tempKw.join(',');
+      const d = await api('/mobile/compete/match', params);
+      mc.match = d;
+      renderCompeteMatchView();
+      window.scrollTo(0, 0);
+    } catch (e) {
+      $('#priceWrap').innerHTML =
+        '<div class="mc-backbar"><button class="mc-backbtn" type="button" data-mc-act="back">' +
+        '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>返回</button>' +
+        '<div class="mc-backtitle">' + esc(mc.sku) + '</div></div>' + errBox(e.message || '对标加载失败', true);
+    }
+  }
+
+  async function loadCompetePool(reset) {
+    const mc = S.mc;
+    const pl = mc.pool;
+    if (reset) { pl.offset = 0; pl.rows = []; }
+    pl.loading = true;
+    renderCompetePoolView();
+    try {
+      const d = await api('/mobile/compete/pool', {
+        pool_account: mc.poolAccount,
+        day: mc.day,
+        q: pl.q,
+        cate3: pl.cate3,
+        filter: pl.filter,
+        sort: pl.sort,
+        offset: pl.offset,
+        limit: 50,
+      });
+      pl.rows = reset ? (d.rows || []) : pl.rows.concat(d.rows || []);
+      pl.total = d.total || 0;
+      pl.hasMore = !!d.hasMore;
+      pl.offset = pl.rows.length;
+    } catch (e) {
+      toast('榜单加载失败：' + e.message);
+    } finally {
+      pl.loading = false;
+      if (S.view === 'price' && S.priceTab === 'compete' && !mc.sku && mc.sub === 'pool') {
+        const hadFocus = document.activeElement && document.activeElement.id === 'mcPoolSearch';
+        const curVal = hadFocus ? document.activeElement.value : '';
+        renderCompetePoolView();
+        if (hadFocus) {
+          const box = document.getElementById('mcPoolSearch');
+          if (box) { box.focus(); try { box.setSelectionRange(curVal.length, curVal.length); } catch (err) {} }
+        }
+      }
+    }
+  }
+
+  async function mcCustomAction(action, compSku, keywords) {
+    try {
+      const res = await fetch(API + '/mc-compete/custom', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ own_sku: S.mc.sku, action: action, comp_sku: compSku || '', keywords: keywords }),
+      });
+      const j = await res.json();
+      if (!j.ok) { toast(j.error || '操作失败'); return; }
+      const tip = { pin: '已锁定核心竞品 ★', unpin: '已取消锁定', exclude: '已排除该商品',
+        unexclude: '已恢复排除', set_keywords: '已记住自定义词', clear_keywords: '已恢复自动词' };
+      toast(tip[action] || '已更新');
+      // 同步更新自有列表上的 pinnedCount 角标
+      if (S.mc.overview && j.custom) {
+        const hit = (S.mc.overview.ownSkus || []).filter((x) => x.skuId === S.mc.sku)[0];
+        if (hit) hit.pinnedCount = (j.custom.pinned || []).length;
+      }
+      if (action === 'set_keywords' || action === 'clear_keywords') S.mc.tempKw = null;
+      await loadCompeteMatch(S.mc.sku);
+    } catch (e) {
+      toast('操作失败：' + e.message);
+    }
+  }
+
+  async function runCompeteFetch() {
+    const mc = S.mc;
+    const body = (mc.poolAccount && mc.poolAccount !== 'all') ? { accounts: [mc.poolAccount] } : {};
+    try {
+      const res = await fetch(API + '/mc-compete/run', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const j = await res.json();
+      if (!j.ok) { toast(j.error || '启动抓取失败'); return; }
+      mc.job = { running: true, progress: '已启动，正在连接京东营销中心…' };
+      toast('已开始拉取收品池销量');
+      renderChips();
+      renderCompeteShell();
+      startCompetePoll();
+    } catch (e) {
+      toast('启动失败：' + e.message);
+    }
+  }
+
+  function startCompetePoll() {
+    const mc = S.mc;
+    if (mc.pollTimer) clearInterval(mc.pollTimer);
+    mc.pollErrs = 0;
+    mc.pollTimer = setInterval(async () => {
+      try {
+        const st = await api('/mc-compete/status', {});
+        mc.pollErrs = 0;
+        mc.job = st;
+        if (S.view === 'price' && S.priceTab === 'compete') {
+          renderChips();
+          const pm = $('.mc-pprog .pm');
+          if (pm && st.running) pm.textContent = st.progress || '抓取中…';
+        }
+        if (!st.running) {
+          clearInterval(mc.pollTimer);
+          mc.pollTimer = null;
+          if (!st.error && !st.cancelled) {
+            toast('收品池拉取完成');
+            mc.day = '';
+            loadCompeteOverview(!!mc.sku);
+          } else {
+            toast(st.progress || st.error || '抓取已结束');
+            renderChips();
+            if (S.view === 'price' && S.priceTab === 'compete') renderCompeteShell();
+          }
+        }
+      } catch (e) {
+        mc.pollErrs++;
+        if (mc.pollErrs >= 8) {
+          clearInterval(mc.pollTimer);
+          mc.pollTimer = null;
+        }
+      }
+    }, 2000);
+  }
+
+  function openCompeteFromOutside(skuId) {
+    closeSheet();
+    S.priceTab = 'compete';
+    S.mc.sub = 'own';
+    if (skuId) {
+      S.mc.sku = String(skuId);
+      S.mc.tempKw = null;
+      S.mc.match = null;
+    } else {
+      S.mc.sku = '';
+    }
+    // setView('price') 会自动调用一次 load('price')，按 S.mc.overview / S.mc.sku 拉取所需接口，避免重复请求
+    setView('price');
   }
 
   /* ------------------------------------------------------------------ 常规推广
@@ -1233,8 +2035,12 @@
       '<div class="r"><span class="k">访客</span><span class="v">' + kMoney(r.uv) + '</span></div>' +
       '</div></div></div>';
     if (r.url) {
-      h += '<a class="btn ghost" style="display:flex;text-decoration:none;margin:0 auto 8px" ' +
-        'href="' + esc(r.url) + '" target="_blank" rel="noopener">在京东打开商品页</a>';
+      h += '<div class="mc-sheet-acts" style="margin-bottom:8px">' +
+        '<button class="btn" type="button" data-mc-jump="' + esc(r.skuId) + '">对标同款竞品销量</button>' +
+        '<a class="btn ghost" style="text-decoration:none" href="' + esc(r.url) + '" target="_blank" rel="noopener">京东商品页 ↗</a>' +
+        '</div>';
+    } else {
+      h += '<button class="btn" style="width:100%;margin-bottom:8px" type="button" data-mc-jump="' + esc(r.skuId) + '">对标同款竞品销量</button>';
     }
     openSheet(short(r.name, 16) || '商品详情', h);
     // 价格页默认只看「今天」，区间里只有一天、画不出走势。
@@ -1354,6 +2160,7 @@
         (bad ? ' style="color:var(--red)"' : '') + '>' + esc(x[1]) + '</span></div>';
     });
     h += '</div></div></div>';
+    h += '<button class="btn" style="width:100%" type="button" data-mc-jump="' + esc(r.skuId) + '">看同款竞品销量</button>';
     openSheet(short(r.itemName, 18) || 'SKU 利润', h);
   }
 
@@ -1424,6 +2231,13 @@
     const v = VIEWS[view];
     const wrap = $('#' + view + 'Wrap');
     if (!wrap) return;
+    if (view === 'price' && S.priceTab === 'compete') {
+      if (force || !S.mc.overview) await loadCompeteOverview(!!S.mc.sku);
+      else if (S.mc.sku && !S.mc.match) await loadCompeteMatch(S.mc.sku);
+      else if (S.mc.sub === 'pool' && !S.mc.pool.rows.length) await loadCompetePool(true);
+      else renderCompeteShell();
+      return;
+    }
     if (!force && S.data[view]) return;
     wrap.innerHTML = skeleton(4);
     // 利润页可能被用户点名了某个已有缓存的区间，那种情况下用它而不是顶栏区间
@@ -1472,7 +2286,7 @@
       else if (view === 'price') renderPrice(d);
       else if (view === 'activity') renderActivity(d);
     } catch (e) {
-      wrap.innerHTML = errBox(e.message || '未知错误', true);
+      wrap.innerHTML = (view === 'price' ? priceTabBar() : '') + errBox(e.message || '未知错误', true);
     }
   }
 
@@ -1485,7 +2299,7 @@
   /* ------------------------------------------------------------------ 视图切换 */
   function setView(view) {
     S.view = view;
-    $('#pageTitle').textContent = VIEWS[view].title;
+    $('#pageTitle').textContent = (view === 'price' && S.priceTab === 'compete') ? '竞品销量' : VIEWS[view].title;
     $$('.tab').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
     $$('.view').forEach((s) => { s.hidden = s.id !== 'view-' + view; });
     renderChips();
@@ -1498,8 +2312,23 @@
     // 底部标签
     $$('.tab').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
-    // 区间 chips
+    // 区间 chips / 竞品顶栏 chips
     $('#rangeChips').addEventListener('click', (e) => {
+      const mcSub = e.target.closest('[data-mc-sub]');
+      if (mcSub) {
+        S.mc.sub = mcSub.dataset.mcSub;
+        S.mc.sku = '';
+        renderChips();
+        if (S.mc.sub === 'pool') loadCompetePool(true);
+        else renderCompeteShell();
+        return;
+      }
+      const mcAct = e.target.closest('[data-mc-act]');
+      if (mcAct) {
+        if (mcAct.dataset.mcAct === 'pick-pool') openPoolPickerSheet();
+        else if (mcAct.dataset.mcAct === 'run-fetch') runCompeteFetch();
+        return;
+      }
       const b = e.target.closest('[data-range]');
       if (!b) return;
       const key = b.dataset.range;
@@ -1614,6 +2443,139 @@
         else if (v === 'profit') renderProfit(S.data.profit);
         else if (v === 'price') renderPrice(S.data.price);
         else if (v === 'activity') renderActivity(S.data.activity);
+        return;
+      }
+      // 价格页子页签：SKU 前台价 / 竞品销量
+      const ptab = e.target.closest('[data-price-tab]');
+      if (ptab) {
+        const next = ptab.dataset.priceTab === 'compete' ? 'compete' : 'price';
+        if (next !== S.priceTab) {
+          S.priceTab = next;
+          S.mc.sku = '';
+          $('#pageTitle').textContent = next === 'compete' ? '竞品销量' : VIEWS.price.title;
+          renderChips();
+          load('price', next === 'compete' && !S.mc.overview);
+        }
+        return;
+      }
+      // 跨页直达竞品销量 / 对标某个 SKU
+      const mcJump = e.target.closest('[data-mc-jump]');
+      if (mcJump) {
+        openCompeteFromOutside(mcJump.dataset.mcJump || '');
+        return;
+      }
+      // 竞品页交互
+      const mcOwn = e.target.closest('[data-mc-own]');
+      if (mcOwn) {
+        S.mc.tempKw = null; S.mc.match = null;
+        loadCompeteMatch(mcOwn.dataset.mcOwn);
+        return;
+      }
+      const mcItem = e.target.closest('[data-mc-item]');
+      if (mcItem) {
+        const sid = mcItem.dataset.mcItem || mcItem.getAttribute('data-mc-item');
+        const list = (S.mc.match && S.mc.match.items) || [];
+        let hit = list.filter((x) => String(x.skuId) === String(sid))[0];
+        if (hit) { competeItemSheet(hit, true); return; }
+        const own = S.mc.match && S.mc.match.own;
+        if (own && String(own.skuId) === String(sid)) {
+          competeItemSheet({
+            skuId: own.skuId, spuId: own.skuId, skuName: own.skuName, shortName: own.shortName,
+            brand: own.poolBrand, cate3: own.poolCate3, erp: own.poolErp,
+            pPrice: own.poolPrice || own.ownPrice, minPrice: own.poolMinPrice, lowPrice30d: own.poolLow30d,
+            stock: own.poolStock, unitPrice500g: own.unitPrice500g,
+            sales7d: own.effectiveSales7d || own.ownQty7d || 0,
+            estGmv7d: (own.poolPrice || own.ownPrice || 0) * (own.effectiveSales7d || own.ownQty7d || 0),
+            appliedStatus: own.poolAppliedStatus || 0, appliedReason: own.poolAppliedReason || '',
+            appliedSupplier: own.poolAppliedSupplier || '', history: own.history || [], isSelf: true,
+          }, false);
+        }
+        return;
+      }
+      const mcPoolIt = e.target.closest('[data-mc-poolitem]');
+      if (mcPoolIt) {
+        const sid = mcPoolIt.dataset.mcPoolitem;
+        const hit = (S.mc.pool.rows || []).filter((x) => String(x.skuId) === String(sid))[0];
+        if (hit) competeItemSheet(hit, false);
+        return;
+      }
+      const mcOwnSort = e.target.closest('[data-mc-ownsort]');
+      if (mcOwnSort) { S.mc.ownSort = mcOwnSort.dataset.mcOwnsort; renderCompeteOwnListView(); return; }
+      const mcScope = e.target.closest('[data-mc-scope]');
+      if (mcScope) { S.mc.scope = mcScope.dataset.mcScope; loadCompeteMatch(S.mc.sku); return; }
+      const mcFlag = e.target.closest('[data-mc-flag]');
+      if (mcFlag) {
+        const fk = mcFlag.dataset.mcFlag;
+        S.mc.flags[fk] = !S.mc.flags[fk];
+        loadCompeteMatch(S.mc.sku);
+        return;
+      }
+      const mcChart = e.target.closest('[data-mc-chart]');
+      if (mcChart) { S.mc.chart = mcChart.dataset.mcChart; renderCompeteMatchView(); return; }
+      const mcSx = e.target.closest('[data-mc-sx]');
+      if (mcSx) { S.mc.scatterX = mcSx.dataset.mcSx; renderCompeteMatchView(); return; }
+      const mcRmKw = e.target.closest('[data-mc-rmkw]');
+      if (mcRmKw) {
+        const cur = ((S.mc.match && S.mc.match.matching && S.mc.match.matching.activeKeywords) || []).slice();
+        S.mc.tempKw = cur.filter((w) => w !== mcRmKw.dataset.mcRmkw);
+        loadCompeteMatch(S.mc.sku);
+        return;
+      }
+      const mcCustom = e.target.closest('[data-mc-custom]');
+      if (mcCustom) {
+        closeSheet();
+        mcCustomAction(mcCustom.dataset.mcCustom, mcCustom.dataset.mcComp || '');
+        return;
+      }
+      const mcCate = e.target.closest('[data-mc-cate]');
+      if (mcCate) {
+        const cn = mcCate.dataset.mcCate;
+        S.mc.pool.cate3 = S.mc.pool.cate3 === cn ? '' : cn;
+        loadCompetePool(true);
+        return;
+      }
+      const mcPflt = e.target.closest('[data-mc-pflt]');
+      if (mcPflt) { S.mc.pool.filter = mcPflt.dataset.mcPflt; loadCompetePool(true); return; }
+      const mcPsort = e.target.closest('[data-mc-psort]');
+      if (mcPsort) { S.mc.pool.sort = mcPsort.dataset.mcPsort; loadCompetePool(true); return; }
+      const mcPacc = e.target.closest('[data-mc-poolacc]');
+      if (mcPacc) {
+        S.mc.poolAccount = mcPacc.dataset.mcPoolacc;
+        S.mc.day = '';
+        closeSheet();
+        loadCompeteOverview(!!S.mc.sku);
+        return;
+      }
+      const mcDay = e.target.closest('[data-mc-day]');
+      if (mcDay) {
+        S.mc.day = mcDay.dataset.mcDay;
+        closeSheet();
+        loadCompeteOverview(!!S.mc.sku);
+        return;
+      }
+      const mcAct = e.target.closest('[data-mc-act]');
+      if (mcAct && !mcAct.closest('#rangeChips')) {
+        const a = mcAct.dataset.mcAct;
+        if (a === 'back') { S.mc.sku = ''; S.mc.tempKw = null; renderCompeteShell(); window.scrollTo(0, 0); }
+        else if (a === 'pick-pool') openPoolPickerSheet();
+        else if (a === 'run-fetch') runCompeteFetch();
+        else if (a === 'cancel-fetch') fetch(API + '/mc-compete/cancel', { method: 'POST' }).then(() => toast('已请求取消'));
+        else if (a === 'toggle-own-pool') { S.mc.ownPoolOnly = !S.mc.ownPoolOnly; renderCompeteOwnListView(); }
+        else if (a === 'clear-own-q') { S.mc.ownQ = ''; renderCompeteOwnListView(); }
+        else if (a === 'clear-pool-q') { S.mc.pool.q = ''; loadCompetePool(true); }
+        else if (a === 'load-more') loadCompetePool(false);
+        else if (a === 'save-kw') {
+          const cur = ((S.mc.match && S.mc.match.matching && S.mc.match.matching.activeKeywords) || []).slice();
+          mcCustomAction('set_keywords', '', cur);
+        } else if (a === 'reset-kw') {
+          mcCustomAction('clear_keywords', '');
+        } else if (a === 'clear-excl') {
+          const ex = ((S.mc.match && S.mc.match.matching && S.mc.match.matching.excluded) || []).slice();
+          Promise.all(ex.map((sid) => fetch(API + '/mc-compete/custom', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ own_sku: S.mc.sku, action: 'unexclude', comp_sku: sid }),
+          }))).then(() => { toast('已恢复全部排除商品'); loadCompeteMatch(S.mc.sku); });
+        }
         return;
       }
       // 活动页的子页签：团长活动 / 常规推广
@@ -1766,24 +2728,45 @@
       if (e.key === 'Escape') closeSheet();
     });
 
-    // 价格页 / 利润页搜索：输入即过滤（前端过滤，不再打接口）
+    // 竞品关键词行内表单提交
+    document.addEventListener('submit', (e) => {
+      if (e.target && e.target.id === 'mcKwForm') {
+        e.preventDefault();
+        const inp = $('#mcKwInput');
+        const val = inp ? inp.value.trim() : '';
+        if (!val) return;
+        const cur = ((S.mc.match && S.mc.match.matching && S.mc.match.matching.activeKeywords) || []).slice();
+        if (cur.indexOf(val) < 0) cur.push(val);
+        S.mc.tempKw = cur;
+        S.mc.scope = 'smart';
+        loadCompeteMatch(S.mc.sku);
+      }
+    });
+
+    // 价格页 / 利润页 / 竞品页搜索：输入即过滤
     let searchTimer = null;
     document.addEventListener('input', (e) => {
       const id = e.target && e.target.id;
-      if (id !== 'priceSearch' && id !== 'profitSearch') return;
+      if (id !== 'priceSearch' && id !== 'profitSearch' && id !== 'mcOwnSearch' && id !== 'mcPoolSearch') return;
       const v = e.target.value;
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
         if (id === 'priceSearch') {
           S.q.price = v.trim();
           if (S.data.price) renderPrice(S.data.price);
-        } else {
+        } else if (id === 'profitSearch') {
           S.q.profit = v.trim();
           if (S.data.profit) renderProfit(S.data.profit);
+        } else if (id === 'mcOwnSearch') {
+          S.mc.ownQ = v.trim();
+          renderCompeteOwnListView();
+        } else if (id === 'mcPoolSearch') {
+          S.mc.pool.q = v.trim();
+          loadCompetePool(true);
         }
         const box = document.getElementById(id);
         if (box) { box.focus(); box.setSelectionRange(v.length, v.length); }
-      }, 220);
+      }, id === 'mcPoolSearch' ? 320 : 220);
     });
   }
 
