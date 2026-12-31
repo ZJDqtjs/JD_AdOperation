@@ -64,9 +64,9 @@ from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
                                RedirectResponse, Response, StreamingResponse)
 
 from . import (activity, activity_ui, aijobs, ai_page, analyze2, analyze_ai, cashflow, compete, config,
-               dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, midmonth, mobile_api,
-               paycomm, plan_review, pop_orders, pricewatch, profile_lock, profit, report2, scrape_day, settings,
-               unionprice, vs)
+               dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, mc_compete, mc_compete_ui,
+               midmonth, mobile_api, paycomm, plan_review, pop_orders, pricewatch, profile_lock, profit,
+               report2, scrape_day, settings, unionprice, vs)
 
 settings.ensure_dirs()
 app = FastAPI(title="京东广告运营分析服务", docs_url="/api/docs", redoc_url=None)
@@ -84,7 +84,7 @@ _ATTR_RE = re.compile(r'\b(href|src|action)=(["\'])/(?!/)')
 # 只给已知的首段路径补前缀，避免误伤 JS 里的 split('/') 之类的普通字符串
 _URL_STR_RE = re.compile(
     r'(["\'])/(?=(?:api|login|report|vs|ai|assets|healthz|favicon\.ico'
-    r'|cashflow|paycomm|profit|price|cache|pop|phone)\b)')
+    r'|cashflow|paycomm|profit|price|compete-sales|cache|pop|phone)\b)')
 
 
 @app.middleware("http")
@@ -2236,12 +2236,13 @@ def api_cps_skus(account: str = "", start: str = "", end: str = ""):
 # 四类缓存各自的落盘文件：paycomm_*.json / paycomm_spend_*.json / profit_*.json / industry_*.json
 CACHE_KINDS = [("all", "全部"), ("cps", "CPS 花费"), ("spend", "京准通花费"),
                ("profit", "月度利润"), ("industry", "行业大盘"),
-               ("cashflow", "广告费流水")]
+               ("cashflow", "广告费流水"), ("mc_compete", "竞品销量")]
 CACHE_LABELS = {"cps": "CPS 花费", "spend": "京准通花费",
                 "profit": "月度利润", "industry": "行业大盘",
-                "cashflow": "广告费流水"}
+                "cashflow": "广告费流水", "mc_compete": "竞品销量"}
 CACHE_HREF = {"cps": "/paycomm", "spend": "/paycomm/spend",
-              "profit": "/profit", "industry": "/report", "cashflow": "/cashflow"}
+              "profit": "/profit", "industry": "/report",
+              "cashflow": "/cashflow", "mc_compete": "/compete-sales"}
 
 CACHE_CSS = """
 .cgGrp{margin-bottom:18px}
@@ -2472,7 +2473,10 @@ def api_cache_list():
     for en in cashflow.cache_entries():
         en["kind"] = "cashflow"
         entries.append(en)
-    counts = {"cps": 0, "spend": 0, "profit": 0, "industry": 0, "cashflow": 0}
+    for en in mc_compete.cache_entries():
+        en["kind"] = "mc_compete"
+        entries.append(en)
+    counts = {"cps": 0, "spend": 0, "profit": 0, "industry": 0, "cashflow": 0, "mc_compete": 0}
     for en in entries:
         en["kindLabel"] = CACHE_LABELS.get(en["kind"], en["kind"])
         counts[en["kind"]] = counts.get(en["kind"], 0) + 1
@@ -2494,8 +2498,10 @@ def api_cache_delete(kind: str = "", account: str = "", start: str = "",
         return industry.delete_cache(account, start, end)
     if kind == "cashflow":
         return cashflow.delete_cache(account, start, end)
+    if kind == "mc_compete":
+        return mc_compete.delete_cache(account, start, end, file=file)
     return {"ok": False,
-            "error": "未知的缓存类型（kind 只能是 cps / spend / profit / industry / cashflow）"}
+            "error": "未知的缓存类型（kind 只能是 cps / spend / profit / industry / cashflow / mc_compete）"}
 
 
 @app.get("/cache", response_class=HTMLResponse)
@@ -7837,6 +7843,7 @@ def price_page(request: Request):
     <span>按页签分栏展示，点击商品直接看曲线</span>
   </div>
   <div class="actions">
+    <a class="btn ghost mini" href="/compete-sales">竞品销量 →</a>
     <a class="btn ghost mini" href="/profit">月度利润 →</a>
     <a class="btn ghost mini" href="/report">分析报表 →</a>
     <a class="btn ghost mini" href="/cache?kind=sz_product">缓存管理 →</a>
@@ -10199,6 +10206,164 @@ def api_compete_ai(sku: str, account: str | None = None):
 
     threading.Thread(target=_work, daemon=True, name=f"compete-ai-{sku}").start()
     return {"ok": True, "jobId": job.id}
+
+
+# ================================================================ 竞品销量分析台（营销中心收品池）
+@app.get("/compete-sales", response_class=HTMLResponse)
+def compete_sales_page(request: Request):
+    return HTMLResponse(
+        mc_compete_ui.render_page(dict(request.query_params), DASH_CSS),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/mc-compete/overview")
+def api_mc_compete_overview(account: str = "", day: str = "", area_id: int = 0):
+    data = mc_compete.load_pool_view(
+        account=account or None,
+        day=day or None,
+        area_id=area_id or None,
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/mc-compete/match")
+def api_mc_compete_match(own_sku: str = "", account: str = "", day: str = "",
+                         area_id: int = 0, keywords: str | None = None,
+                         scope: str = "smart", include_own_other: int = 0,
+                         same_spec: int = 0, only_sales: int = 0, only_opp: int = 0):
+    if not own_sku.strip():
+        return JSONResponse({"ok": False, "error": "缺少 own_sku"}, status_code=400)
+    kw_list = None
+    if keywords is not None:
+        kw_list = [x.strip() for x in re.split(r"[,，；;]+", keywords) if x.strip()]
+    data = mc_compete.match_competitors(
+        own_sku.strip(),
+        account=account or None,
+        day=day or None,
+        area_id=area_id or None,
+        keywords=kw_list,
+        scope=scope or "smart",
+        include_own_other=bool(include_own_other),
+        same_spec=bool(same_spec),
+        only_sales=bool(only_sales),
+        only_opp=bool(only_opp),
+    )
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/mc-compete/custom")
+async def api_mc_compete_custom(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        res = mc_compete.update_custom_match(
+            str(body.get("own_sku") or ""),
+            action=str(body.get("action") or ""),
+            comp_sku=str(body.get("comp_sku") or ""),
+            keywords=body.get("keywords") if isinstance(body.get("keywords"), list) else None,
+        )
+        return JSONResponse({"ok": True, "custom": res})
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/mc-compete/run")
+async def api_mc_compete_run(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    accs = body.get("accounts") if isinstance(body.get("accounts"), list) else None
+    if not accs and body.get("account"):
+        accs = [str(body["account"])]
+    act_id = int(body["activityId"]) if str(body.get("activityId") or "").isdigit() else None
+    area_id = int(body["areaId"]) if str(body.get("areaId") or "").isdigit() else None
+    return mc_compete.run_background(
+        accounts=accs,
+        activity_id=act_id,
+        area_id=area_id,
+        start_time=body.get("startTime") or None,
+        duration=body.get("duration") or None,
+    )
+
+
+@app.get("/api/mc-compete/status")
+def api_mc_compete_status():
+    return JSONResponse(mc_compete.runtime_status(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/mc-compete/cancel")
+def api_mc_compete_cancel():
+    return mc_compete.cancel()
+
+
+@app.get("/api/mc-compete/config")
+def api_mc_compete_config_get():
+    cfg = mc_compete.get_config()
+    accs = [{"key": a["key"], "label": a.get("label") or a["key"]}
+            for a in settings.ad_accounts() if a["key"] != "b"]
+    return JSONResponse({"ok": True, "config": cfg, "accounts": accs},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/mc-compete/config")
+async def api_mc_compete_config_set(request: Request):
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    try:
+        saved = mc_compete.save_config(body if isinstance(body, dict) else {})
+        return JSONResponse({"ok": True, "config": saved})
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.get("/api/mc-compete/export")
+def api_mc_compete_export(mode: str = "pool", account: str = "", day: str = "",
+                          area_id: int = 0, own_sku: str = "", keywords: str | None = None,
+                          scope: str = "smart", include_own_other: int = 0,
+                          same_spec: int = 0, only_sales: int = 0, only_opp: int = 0):
+    from urllib.parse import quote as _quote
+    if mode == "match" and own_sku.strip():
+        kw_list = None
+        if keywords is not None:
+            kw_list = [x.strip() for x in re.split(r"[,，；;]+", keywords) if x.strip()]
+        res = mc_compete.match_competitors(
+            own_sku.strip(),
+            account=account or None,
+            day=day or None,
+            area_id=area_id or None,
+            keywords=kw_list,
+            scope=scope or "smart",
+            include_own_other=bool(include_own_other),
+            same_spec=bool(same_spec),
+            only_sales=bool(only_sales),
+            only_opp=bool(only_opp),
+        )
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=400)
+        rows = res.get("items") or []
+        label = (res.get("own") or {}).get("shortName") or own_sku.strip()
+        fn = f"竞品对标_{label}_{res['poolMeta'].get('day') or 'latest'}.xlsx"
+        xlsx = mc_compete.export_xlsx(rows, title=f"竞品对标_{own_sku}", mode="match")
+    else:
+        view = mc_compete.load_pool_view(account=account or None, day=day or None, area_id=area_id or None)
+        rows = view.get("items") or []
+        fn = f"收品池全量销量_{view.get('accountLabel') or 'pool'}_{view.get('day') or 'latest'}.xlsx"
+        xlsx = mc_compete.export_xlsx(rows, title="收品池全量销量", mode="pool")
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(fn)}"},
+    )
 
 
 @app.post("/api/price/backfill")
