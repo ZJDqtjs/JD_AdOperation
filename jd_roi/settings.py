@@ -224,6 +224,8 @@ SZ_RT_INTERVAL = _env_int("JD_SZ_RT_INTERVAL", 1800)            # 秒（默认 3
 POP_ORDER_ENABLED = _env_bool("JD_POP_ORDER", True)
 POP_ORDER_REFRESH_DAYS = _env_int("JD_POP_ORDER_REFRESH_DAYS", 7)     # 每晚回刷最近 N 天
 POP_ORDER_BACKFILL_DAYS = _env_int("JD_POP_ORDER_BACKFILL_DAYS", 30)  # 首次补多少天
+POP_ORDER_MORNING_HOUR = _env_int("JD_POP_ORDER_MORNING_HOUR", 9)     # 每天早上自动拉取看库存（小时）
+POP_ORDER_MORNING_MINUTE = _env_int("JD_POP_ORDER_MORNING_MINUTE", 0) # 每天早上自动拉取看库存（分钟）
 POP_ORDER_CUTOFF_HOUR = _env_int("JD_POP_ORDER_CUTOFF_HOUR", 15)      # 每天截单前自动拉取（小时）
 POP_ORDER_CUTOFF_MINUTE = _env_int("JD_POP_ORDER_CUTOFF_MINUTE", 59)  # 每天截单前自动拉取（分钟）
 

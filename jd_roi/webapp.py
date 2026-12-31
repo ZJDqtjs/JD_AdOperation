@@ -9526,7 +9526,11 @@ function downloadBlobResp(resp, fallbackName){
     document.body.appendChild(a);
     a.click();
     setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 1500);
-    msg('已导出 Excel：' + fname + (warn ? '（提示：' + decodeURIComponent(warn) + '）' : ''));
+    var warnText = warn ? decodeURIComponent(warn) : '';
+    msg('已导出 Excel：' + fname + (warnText ? '（提示：' + warnText + '）' : ''));
+    if(warnText){
+      showBanner('<span><b>导出校验提醒：</b>' + esc(warnText) + '</span>');
+    }
   });
 }
 
@@ -13133,12 +13137,12 @@ def _pop_orders_nightly() -> None:
         _log_progress(f"POP 店订单抓取失败：{type(exc).__name__}: {exc}")
 
 
-def _pop_orders_cutoff() -> None:
-    """POP 店订单：每天 15:59 截单前自动拉取昨天与今天（最近 2 天），不受 10 小时防重限制。"""
+def _pop_orders_scheduled(label: str) -> None:
+    """POP 店订单：按定时任务拉取昨天与今天（最近 2 天），不受 10 小时防重限制。"""
     if not settings.POP_ORDER_ENABLED or not settings.order_accounts():
         return
     if pop_orders.status().get("running"):
-        _log_progress("POP 店订单 15:59 定时拉取：已有抓取在运行，本次跳过")
+        _log_progress(f"POP 店订单 {label} 定时拉取：已有抓取在运行，本次跳过")
         return
     try:
         end = ds.today()
@@ -13146,11 +13150,21 @@ def _pop_orders_cutoff() -> None:
         days = ds.day_span(start.isoformat(), end.isoformat())
         res = pop_orders.start(days, log=_log_progress)
         _log_progress(
-            f"POP 店订单定时拉取（{settings.POP_ORDER_CUTOFF_HOUR:02d}:{settings.POP_ORDER_CUTOFF_MINUTE:02d}）："
+            f"POP 店订单定时拉取（{label}）："
             f"{'开始抓取 ' + ' / '.join(days) if res.get('ok') else res.get('error')}"
         )
     except Exception as exc:  # noqa: BLE001
-        _log_progress(f"POP 店订单定时拉取失败：{type(exc).__name__}: {exc}")
+        _log_progress(f"POP 店订单定时拉取（{label}）失败：{type(exc).__name__}: {exc}")
+
+
+def _pop_orders_morning() -> None:
+    """POP 店订单：每天早上自动拉取昨天与今天，方便核对库存。"""
+    _pop_orders_scheduled(f"{settings.POP_ORDER_MORNING_HOUR:02d}:{settings.POP_ORDER_MORNING_MINUTE:02d}")
+
+
+def _pop_orders_cutoff() -> None:
+    """POP 店订单：每天 15:59 截单前自动拉取昨天与今天（最近 2 天），不受 10 小时防重限制。"""
+    _pop_orders_scheduled(f"{settings.POP_ORDER_CUTOFF_HOUR:02d}:{settings.POP_ORDER_CUTOFF_MINUTE:02d}")
 
 
 def _spawn_pop_orders(delay: int = 0) -> None:
@@ -13503,6 +13517,12 @@ def _startup():
                             max_instances=1, coalesce=True, misfire_grace_time=3600)
             if settings.POP_ORDER_ENABLED and settings.order_accounts():
                 from apscheduler.triggers.cron import CronTrigger
+                sch.add_job(_pop_orders_morning,
+                            CronTrigger(hour=settings.POP_ORDER_MORNING_HOUR,
+                                        minute=settings.POP_ORDER_MORNING_MINUTE,
+                                        timezone=settings.TZ),
+                            id="pop-orders-morning", replace_existing=True,
+                            max_instances=1, coalesce=True, misfire_grace_time=600)
                 sch.add_job(_pop_orders_cutoff,
                             CronTrigger(hour=settings.POP_ORDER_CUTOFF_HOUR,
                                         minute=settings.POP_ORDER_CUTOFF_MINUTE,
@@ -13546,6 +13566,7 @@ def _startup():
                       f"补最近 2 天", flush=True)
             if settings.POP_ORDER_ENABLED and settings.order_accounts():
                 print(f"[webapp] POP 店订单定时拉取已启动：每天 "
+                      f"{settings.POP_ORDER_MORNING_HOUR:02d}:{settings.POP_ORDER_MORNING_MINUTE:02d}、"
                       f"{settings.POP_ORDER_CUTOFF_HOUR:02d}:{settings.POP_ORDER_CUTOFF_MINUTE:02d} "
                       f"自动拉取昨天与今天（{settings.TZ}）", flush=True)
             if settings.MIDMONTH_ENABLED:
