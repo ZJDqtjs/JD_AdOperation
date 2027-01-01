@@ -22,7 +22,7 @@ from pathlib import Path
 from fastapi.responses import JSONResponse
 
 from . import (activity, analyze_ai, analyze2, catalog, dailystore as ds, indicators,
-               itemprobe, mc_compete, pricewatch, profit, report2, settings, unionprice)
+               itemprobe, mc_compete, pop_orders, pricewatch, profit, report2, settings, unionprice)
 
 # 列表类接口默认返回多少行（手机一屏能看 10 行上下，翻页再说）
 DEFAULT_LIMIT = 60
@@ -1992,9 +1992,105 @@ def _compete_pool_payload(pool_account: str = "", day: str = "", area_id: int = 
 
 
 # ================================================================ 路由
+def _pop_orders_payload(start: str, end: str, account: str = "all", keyword: str = "",
+                        status: str = "", offset: int = 0, limit: int = 30) -> dict:
+    """移动订单列表只返回查看所需字段，收件人信息不进入响应。"""
+    try:
+        first, last = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "日期格式应为 YYYY-MM-DD"}
+    count = (last - first).days + 1
+    if count < 1 or count > 200:
+        return {"ok": False, "error": "请选择有效区间，最长 200 天"}
+    start, end = first.isoformat(), last.isoformat()
+    accounts = [{"key": a["key"], "label": a.get("label") or a["key"]}
+                for a in settings.order_accounts()]
+    keys = {a["key"] for a in accounts}
+    if account and account != "all" and account not in keys:
+        return {"ok": False, "error": "未找到 POP 订单账号"}
+    selected = [a for a in accounts if not account or account == "all" or a["key"] == account]
+    if not selected:
+        return {"ok": True, "accounts": accounts, "rows": [], "statuses": [],
+                "totals": {"orders": 0, "items": 0, "amount": 0},
+                "missingDays": [], "missingAccounts": [], "hasMore": False, "total": 0}
+    days = [(first + dt.timedelta(days=i)).isoformat() for i in range(count)]
+    # 直接读取按天缓存，移动查询无需加载收件人明文缓存或商品汇总。
+    q = (keyword or "").strip().casefold()
+    rows = []
+    seen = set()
+    missing_accounts = []
+    missing_days = set()
+    for acc in selected:
+        missing = []
+        for day in days:
+            payload = ds.load_day(acc["key"], day, pop_orders.KIND)
+            if payload is None:
+                missing.append(day)
+                continue
+            for row in payload.get("rows") or []:
+                oid = str(row.get("orderId") or "")
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                created = row.get("orderTime") or ""
+                if not (start + " 00:00:00" <= created <= end + " 23:59:59"):
+                    continue
+                items = [{"skuId": str(it.get("skuId") or ""), "name": it.get("name") or "",
+                          "num": _int_order_qty(it.get("num"))} for it in (row.get("items") or [])]
+                safe = {"orderId": oid, "orderTime": created, "status": row.get("status") or "",
+                        "amount": _f(row.get("amount")), "skuTotalNum": _int_order_qty(row.get("skuTotalNum")),
+                        "accountKey": acc["key"], "accountLabel": acc["label"], "items": items}
+                # 搜索范围与展示字段一致。
+                hay = " ".join(str(safe[k]) for k in ("orderId", "status", "accountLabel"))
+                hay += " " + " ".join(it["name"] + " " + it["skuId"] for it in items)
+                if not q or q in hay.casefold():
+                    rows.append(safe)
+        if missing:
+            missing_days.update(missing)
+            missing_accounts.append({"key": acc["key"], "label": acc["label"], "days": len(missing)})
+    rows.sort(key=lambda r: (r["orderTime"], r["orderId"]), reverse=True)
+    statuses = {}
+    for row in rows:
+        name = row.get("status") or "其他"
+        statuses[name] = statuses.get(name, 0) + 1
+    if status:
+        rows = [r for r in rows if (r.get("status") or "其他") == status]
+    total = len(rows)
+    offset, limit = max(0, offset), max(1, min(limit, 100))
+    return {"ok": True, "accounts": accounts, "rows": rows[offset:offset + limit],
+            "statuses": [{"status": k, "orders": v} for k, v in
+                         sorted(statuses.items(), key=lambda x: (-x[1], x[0]))],
+            "totals": {"orders": total, "items": sum(_int_order_qty(r.get("skuTotalNum")) for r in rows),
+                       "amount": round(sum(_f(r.get("amount")) for r in rows), 2)},
+            "missingDays": sorted(missing_days), "missingAccounts": missing_accounts,
+            "total": total, "hasMore": offset + limit < total}
+
+
+def _int_order_qty(value) -> int:
+    try:
+        return int(value or 0)
+    except (ValueError, TypeError):
+        return 0
+
+
 def register(app) -> None:
-    """把移动端接口挂到 FastAPI app 上（由 webapp 调用，避免循环导入）。"""
+    """把移动端接口挂到 FastAPI app 上。"""
     from fastapi import Query
+
+    @app.get("/api/mobile/pop/orders")
+    def mobile_pop_orders(start: str = "", end: str = "", account: str = "all",
+                          keyword: str = "", status: str = "", offset: int = 0,
+                          limit: int = 30):
+        data = _pop_orders_payload(start, end, account, keyword, status, offset, limit)
+        return JSONResponse(data, status_code=200 if data["ok"] else 400,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mobile/pop/status")
+    def mobile_pop_status():
+        job = pop_orders.status()
+        return JSONResponse({"ok": True, "running": bool(job.get("running")),
+                             "message": job.get("message") or "", "error": job.get("error")},
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mobile/overview")
     def mobile_overview(account: str = "", days: int = 7, start: str = "",

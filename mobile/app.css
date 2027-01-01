@@ -356,7 +356,7 @@ main{padding-bottom:calc(var(--tab-h) + var(--sab) + 12px)}
 /* ------------------------------------------------------------------ 标签栏 */
 .tabbar{
   position:fixed;left:0;right:0;bottom:0;z-index:70;
-  display:grid;grid-template-columns:repeat(5,1fr);
+  display:grid;grid-template-columns:repeat(6,minmax(0,1fr));
   background:var(--canvas);border-top:1px solid var(--hair);
   padding-bottom:var(--sab);
 }
@@ -836,3 +836,44 @@ details[open] .mc-fold-h .fc{transform:rotate(90deg)}
 }
 .mc-loadmore:active{opacity:.75}
 .mc-loadmore:disabled{color:var(--muted2);cursor:default}
+
+/* POP 店订单 */
+.order-intro{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:2px 0 12px}
+.order-eyebrow{font-size:11px;font-weight:700;letter-spacing:1.5px;color:var(--primary-a)}
+.order-intro h2{font-family:var(--serif);font-size:23px;line-height:1.3;color:var(--ink);margin:2px 0 0}
+.order-fetch{flex:none}
+.order-summary{display:grid;grid-template-columns:1fr 1fr 1.4fr;padding:13px 10px}
+.order-summary>div{min-width:0;padding:0 8px;display:flex;flex-direction:column;gap:2px}
+.order-summary>div+div{border-left:1px solid var(--hair)}
+.order-summary span{font-size:11.5px;color:var(--muted)}
+.order-summary strong{font-family:var(--mono);font-size:clamp(14px,4vw,21px);color:var(--ink);overflow-wrap:anywhere}
+.order-summary>div:last-child strong{color:var(--primary-a)}
+.order-notice,.order-job{font-size:12px;line-height:1.6;color:var(--amber);background:var(--amberbg);
+  border:1px solid var(--amberbd);border-radius:var(--r-sm);padding:8px 11px;margin:0 0 10px}
+.order-job[hidden]{display:none}
+.order-statuses{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 0 12px;padding:2px 0}
+.order-statuses::-webkit-scrollbar{display:none}
+.order-card{display:block;width:100%;padding:12px 14px;text-align:left;color:var(--body);
+  font-family:var(--sans);cursor:pointer}
+.order-card:active{background:var(--soft)}
+.order-card-top,.order-card-bottom,.order-detail-item{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.order-card-top{font-size:12px;color:var(--muted);font-family:var(--mono)}
+.order-badge{font-family:var(--sans);font-size:11px;font-weight:700;border-radius:999px;padding:3px 9px;
+  white-space:nowrap;background:var(--soft);color:var(--muted)}
+.order-badge.pending{background:var(--amberbg);color:var(--amber)}
+.order-badge.done{background:var(--greenbg);color:var(--green)}
+.order-badge.active{background:var(--tealbg);color:var(--teal)}
+.order-name{font-size:15px;font-weight:650;color:var(--ink);line-height:1.5;margin:9px 0 6px;
+  overflow-wrap:anywhere}
+.order-name small{font-size:11px;color:var(--muted)}
+.order-card-bottom{font-size:12px;color:var(--muted)}
+.order-card-bottom b{font-family:var(--mono);font-size:16px;color:var(--ink)}
+.order-id{font-family:var(--mono);font-size:11px;color:var(--muted2);border-top:1px solid var(--hair2);
+  margin-top:9px;padding-top:7px;overflow-wrap:anywhere}
+.order-detail-item{padding:9px 0;font-size:13px;align-items:flex-start}
+.order-detail-item+ .order-detail-item{border-top:1px solid var(--hair2)}
+.order-detail-item span{color:var(--muted);flex:none}
+.order-detail-item b{color:var(--ink);overflow-wrap:anywhere}
+.order-detail-id{user-select:text;font-family:var(--mono)}
+.order-more{width:100%;margin:4px 0 10px}
+.order-selected{color:var(--primary-a);font-weight:700}

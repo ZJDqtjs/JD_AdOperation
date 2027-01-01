@@ -6,7 +6,7 @@
  *   - 静态资源 cache-first + 后台更新。
  * 改版记得把 VERSION 加 1，否则老壳会一直发下去。
  * ========================================================================== */
-const VERSION = 'm14';
+const VERSION = 'm15';
 const SHELL_CACHE = 'jdroi-shell-' + VERSION;
 const DATA_CACHE = 'jdroi-data-' + VERSION;
 
@@ -65,6 +65,10 @@ self.addEventListener('fetch', (e) => {
 
   // Service Worker 自身不缓存，避免更新卡住
   if (url.pathname.endsWith('/sw.js')) return;
+
+  // 订单与抓取状态包含经营信息，离线缓存不保存这些响应。
+  if (url.pathname.includes('/api/mobile/pop/') ||
+      url.pathname.includes('/api/pop/orders')) return;
 
   // 接口：network-first，断网回落缓存
   if (url.pathname.indexOf('/api/') >= 0) {

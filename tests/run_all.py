@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
 
 SUITES = [
+    ("移动端 POP 订单查询与隐私", "tests/test_mobile_pop_orders.py"),
     ("区间聚合（按天入库 → 任意区间加总）", "tests/test_range_agg.py"),
     ("按 SKU 真实成本（收入口径/单位换算/回落/加权保本线）", "tests/test_sku_costs.py"),
     ("利润页花费归属（按京准通投放账号，不按商智成交搬运）", "tests/test_profit_attribution.py"),
