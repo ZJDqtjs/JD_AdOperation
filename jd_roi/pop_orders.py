@@ -689,7 +689,7 @@ _STATUS_ORDER = ["待出库", "锁定", "未付款", "已出库", "已完成", "
 
 def summary(start: str, end: str, keyword: str = "", status: str = "",
             key: str | None = None, start_time: str = "", end_time: str = "",
-            sku: str = "") -> dict:
+            sku: str = "", include_consignees: bool = True) -> dict:
     """读本地缓存，按区间 + 时刻 + 商品/关键词/状态过滤后汇总（纯本地，不发请求）。
     sku 传单个 skuId，或用逗号拼接多个 skuId 做多选（命中所选 SKU 任一即算）。
     status 同理：单个状态名，或逗号拼接多个状态名（命中任一即算）。"""
@@ -713,8 +713,9 @@ def summary(start: str, end: str, keyword: str = "", status: str = "",
 
     # 预加载已缓存的明文收件人信息
     cons_cache: dict = {}
-    for acc in accs:
-        cons_cache.update(load_consignees(acc["key"]))
+    if include_consignees:
+        for acc in accs:
+            cons_cache.update(load_consignees(acc["key"]))
 
     per_day: dict = {}
     cached: set = set()
@@ -735,7 +736,13 @@ def summary(start: str, end: str, keyword: str = "", status: str = "",
                 if oid in seen_orders:
                     continue
                 seen_orders.add(oid)
-                o = dict(raw_o)
+                o = dict(raw_o) if include_consignees else {
+                    k: raw_o.get(k) for k in ("orderId", "orderTime", "day", "status",
+                                              "amount", "skuTotalNum", "items", "skuText")}
+                if not include_consignees:
+                    o["skuText"] = " ".join(
+                        str(it.get(k) or "") for it in (o.get("items") or [])
+                        for k in ("name", "skuId"))
                 if not o.get("day"):
                     o["day"] = day
                 # 合并已缓存的明文收件人信息

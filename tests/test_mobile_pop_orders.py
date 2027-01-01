@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""移动端 POP 订单查询使用虚构缓存，不访问商家后台。"""
+"""移动端 POP 订单与 Web 统计口径对账，使用虚构缓存。"""
 import sys
 import tempfile
 import unittest
@@ -25,15 +25,20 @@ class MobilePopOrdersTest(unittest.TestCase):
                   patch.object(pop_orders, "load_consignees", return_value={})):
             p.start()
             self.addCleanup(p.stop)
-        self.day = "2026-12-01"
-        for key, oid, status in (("a", "101", "待出库"), ("b", "102", "已完成")):
-            ds.save_day(key, self.day, pop_orders.KIND, {"rows": [{
-                "orderId": oid, "orderTime": self.day + " 12:00:00",
-                "status": status, "amount": 12.5, "skuTotalNum": 2,
-                "consName": "私密姓名", "consPhone": "私密电话",
-                "consAddress": "私密地址", "userPin": "私密账号",
-                "items": [{"skuId": "500", "name": "番茄", "num": 2}],
-            }]})
+        def order(oid, when, status, items):
+            return {"orderId": oid, "orderTime": when, "status": status, "amount": 12.5,
+                    "skuTotalNum": len(items), "consName": "私密姓名", "consPhone": "私密电话",
+                    "consAddress": "私密地址", "userPin": "私密账号", "items": [
+                        {"skuId": sku, "name": name, "num": 1, "jdPrice": 5} for sku, name in items]}
+        tomato, potato = ("500", "番茄3斤"), ("600", "土豆5斤")
+        ds.save_day("a", "2026-12-01", pop_orders.KIND, {"rows": [
+            order("100", "2026-12-01 15:59:59", "已取消", [tomato]),
+            order("101", "2026-12-01 16:00:00", "待出库", [tomato, potato])]})
+        ds.save_day("a", "2026-12-02", pop_orders.KIND, {"rows": [
+            order("102", "2026-12-02 15:59:59", "已完成", [tomato]),
+            order("103", "2026-12-02 16:00:01", "待出库", [potato])]})
+        ds.save_day("b", "2026-12-02", pop_orders.KIND, {"rows": [
+            order("201", "2026-12-02 12:00:00", "待出库", [potato])]})
         app = FastAPI()
         mobile_api.register(app)
         self.client = TestClient(app)
@@ -41,43 +46,43 @@ class MobilePopOrdersTest(unittest.TestCase):
 
     def query(self, **kwargs):
         return self.client.get("/api/mobile/pop/orders", params={
-            "start": self.day, "end": self.day, **kwargs})
+            "start": "2026-12-01", "end": "2026-12-02", **kwargs})
 
-    def test_pagination_and_privacy(self):
-        res = self.query(limit=1)
-        self.assertEqual(res.headers["cache-control"], "no-store")
+    def test_web_parity_and_default_account(self):
+        web = pop_orders.summary("2026-12-01", "2026-12-02", key="a",
+                                 start_time="16:00:00", end_time="16:00:00")
+        res = self.query(details=True, limit=1)
         data = res.json()
-        self.assertEqual(data["total"], 2)
+        self.assertEqual(res.headers["cache-control"], "no-store")
+        self.assertEqual(data["account"], "a")
+        self.assertEqual(data["totals"]["orders"], 2)
+        self.assertEqual(data["totals"]["orders"], web["totals"]["orders"])
+        self.assertEqual(data["products"], web["byProduct"])
+        self.assertEqual(data["statuses"], web["byStatus"])
         self.assertTrue(data["hasMore"])
-        self.assertEqual(data["totals"]["amount"], 25)
-        self.assertNotIn("私密", res.text)
-        self.assertNotIn("consPhone", res.text)
-        second = self.query(limit=1, offset=1).json()
+        second = self.query(details=True, limit=1, offset=1).json()
         self.assertNotEqual(data["rows"][0]["orderId"], second["rows"][0]["orderId"])
         self.assertFalse(second["hasMore"])
+        self.assertEqual(self.query().json()["rows"], [])
+        self.assertNotIn("私密", res.text)
 
-    def test_filters_and_missing_days(self):
-        data = self.query(account="a", keyword="番茄", status="待出库",
-                          end="2026-12-02").json()
-        self.assertEqual(data["total"], 1)
-        self.assertEqual(data["rows"][0]["accountLabel"], "测试甲")
-        self.assertEqual(data["missingDays"], ["2026-12-02"])
-        self.assertEqual(data["missingAccounts"][0]["key"], "a")
-        self.assertEqual(self.query(keyword="私密姓名").json()["total"], 0)
-        self.assertEqual(self.query(keyword="500").json()["total"], 2)
-        self.assertEqual(self.query(status="待出库").json()["statuses"].__len__(), 2)
+    def test_filters_and_privacy(self):
+        with patch.object(pop_orders, "load_consignees", side_effect=AssertionError("private read")):
+            data = self.query(account="a", sku="600", details=True).json()
+            self.assertEqual(data["total"], 1)
+            self.assertEqual(data["rows"][0]["orderId"], "101")
+            self.assertEqual(len(data["products"]), 2)
+            self.assertEqual(self.query(keyword="私密姓名").json()["total"], 0)
+            self.assertEqual(self.query(keyword="500").json()["total"], 2)
+            self.assertEqual(self.query(status="已完成").json()["total"], 1)
+            self.assertEqual(self.query(account="b").json()["total"], 1)
 
-    def test_invalid_queries(self):
-        for args in ({"start": "bad"}, {"end": "2025-01-01"},
-                     {"end": "2028-01-01"}, {"account": "unknown"}):
+    def test_invalid_queries_and_empty_accounts(self):
+        for args in ({"start": "bad"}, {"end": "2025-01-01"}, {"end": "2028-01-01"},
+                     {"account": "unknown"}, {"start_time": "25:00"}):
             self.assertEqual(self.query(**args).status_code, 400)
-
-    def test_no_accounts(self):
         with patch.object(settings, "order_accounts", return_value=[]):
-            data = self.query().json()
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["accounts"], [])
-        self.assertEqual(data["rows"], [])
+            self.assertEqual(self.query().json()["products"], [])
 
     def test_status_excludes_job_log(self):
         with patch.object(pop_orders, "status", return_value={

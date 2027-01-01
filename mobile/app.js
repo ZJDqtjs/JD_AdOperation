@@ -31,7 +31,7 @@
     busy: false,
     sort: { ads: 'cost', profit: 'net', price: 'amt', act: 'orderCnt', reg: 'gmv' },
     q: { price: '', profit: '' },   // 价格页 / 利润页搜索词
-    orders: { account: 'all', range: null, preset: 'today', q: '', status: '',
+    orders: { account: '', range: null, preset: 'cutoff', q: '', status: '', skus: [], details: false,
       accounts: [], data: null, serial: 0, fetching: false, jobTimer: null },
     // 竞品销量状态
     mc: {
@@ -61,7 +61,7 @@
   // 拿的是本地缓存，不是服务端没更新。
   // 注意：index.html 里 app.js / app.css 的 ?v= 也要同步改成这个号
   // （旧缓存条目是按完整 URL 存的，换 URL 才能强制绕过它）。
-  const BUILD = 'b20270101-1';
+  const BUILD = 'b20270101-2';
 
   const VIEWS = {
     home: { title: '概览', api: '/mobile/overview' },
@@ -343,7 +343,7 @@
     const box = $('#rangeChips');
     if (S.view === 'orders') {
       const o = S.orders;
-      const labels = [['today', '今天'], ['yesterday', '昨天'], ['week', '近7天'],
+      const labels = [['cutoff', '24h 截单'], ['yesterday', '昨日截单'], ['natural', '今天自然日'], ['week', '近7天'], ['month', '近30天'],
         ['custom', o.preset === 'custom' && o.range ? md(o.range.start) + '~' + md(o.range.end) : '自选日期']];
       box.innerHTML = labels.map(([key, label]) =>
         '<button class="chip' + (o.preset === key ? ' on' : '') +
@@ -388,7 +388,7 @@
     if (S.view === 'orders') {
       const o = S.orders;
       const a = o.accounts.find((x) => x.key === o.account);
-      $('#acctLabel').textContent = a ? a.label : '全部 POP 店';
+      $('#acctLabel').textContent = a ? a.label : 'POP 店';
       return;
     }
     if (S.account === 'all') { $('#acctLabel').textContent = '全部账号'; return; }
@@ -2209,11 +2209,12 @@
   /* ------------------------------------------------------------------ POP 订单 */
   function orderRange() {
     const o = S.orders;
-    const today = todayStr();
+    const today = (S.meta && S.meta.serverTime || '').slice(0, 10) || todayStr();
     if (o.preset === 'custom' && o.range) return o.range;
-    if (o.preset === 'yesterday') return { start: addDays(today, -1), end: addDays(today, -1) };
-    if (o.preset === 'week') return { start: addDays(today, -6), end: today };
-    return { start: today, end: today };
+    if (o.preset === 'natural') return { start: today, end: today, startTime: '00:00:00', endTime: '23:59:59' };
+    const n = o.preset === 'yesterday' ? 1 : o.preset === 'week' ? 7 : o.preset === 'month' ? 30 : 0;
+    const end = addDays(today, o.preset === 'yesterday' ? -1 : 0);
+    return { start: addDays(end, -(n || 1)), end, startTime: '16:00:00', endTime: '16:00:00' };
   }
 
   function orderShell() {
@@ -2221,16 +2222,20 @@
     if ($('#orderSearch', wrap)) return;
     wrap.innerHTML = '<div class="order-intro"><div><div class="order-eyebrow">订单查询</div>' +
       '<h2>POP 店订单</h2></div><button class="btn ghost order-fetch" type="button" data-order-act="fetch">抓取订单</button></div>' +
-      '<div class="order-job" id="orderJob" hidden></div>' +
+      '<div class="order-job" id="orderJob" hidden></div><div id="orderWindow" class="order-window"></div>' +
+      '<div id="orderSummary"></div><div id="orderStatuses" class="order-statuses"></div>' +
+      '<div class="card order-products"><div class="card-b"><div class="order-products-head">' +
+      '<h3>货物单量分布</h3><span id="orderProductCount"></span></div>' +
       '<div class="searchbar"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
-      '<input id="orderSearch" type="search" placeholder="搜索订单号、商品或状态" aria-label="搜索订单" value="' + esc(S.orders.q) + '"></div>' +
-      '<div id="orderSummary"></div><div id="orderStatuses" class="order-statuses"></div><div id="orderList"></div>';
+      '<input id="orderSearch" type="search" placeholder="搜索商品、规格、SKU 或订单号" aria-label="搜索订单" value="' + esc(S.orders.q) + '"></div>' +
+      '<p class="hint">点选货物筛选订单明细，可多选。</p><div id="orderProducts"></div></div></div>' +
+      '<div id="orderList"></div>';
     paintOrderJob();
   }
 
   function orderTone(status) {
     if (/取消|关闭|退款/.test(status || '')) return 'muted';
-    if (/待|未付款|处理中/.test(status || '')) return 'pending';
+    if (/待|未付款|处理中|锁定/.test(status || '')) return 'pending';
     if (/完成|签收/.test(status || '')) return 'done';
     return 'active';
   }
@@ -2240,47 +2245,74 @@
   }
 
   function paintOrderJob() {
-    const box = $('#orderJob');
-    const btn = $('[data-order-act="fetch"]');
+    const box = $('#orderJob'), btn = $('[data-order-act="fetch"]');
     if (btn) { btn.disabled = S.orders.fetching; btn.textContent = S.orders.fetching ? '抓取中…' : '抓取订单'; }
-    if (box) {
-      box.hidden = !S.orders.jobMessage;
-      box.textContent = S.orders.jobMessage || '';
-    }
+    if (box) { box.hidden = !S.orders.jobMessage; box.textContent = S.orders.jobMessage || ''; }
+  }
+
+  function productKey(p) { return String(p.skuId || p.name || ''); }
+
+  function orderImage(src) {
+    try {
+      const u = new URL(String(src || '').startsWith('//') ? 'https:' + src : src);
+      if (u.protocol === 'https:' && (u.hostname === '360buyimg.com' || u.hostname.endsWith('.360buyimg.com') ||
+          u.hostname === 'jd.com' || u.hostname.endsWith('.jd.com'))) {
+        return '<img class="order-product-img" loading="lazy" alt="" src="' + esc(u.href) + '">';
+      }
+    } catch (_) { /* 无可用图片 */ }
+    return '<span class="order-product-img order-product-placeholder" aria-hidden="true">货</span>';
   }
 
   function paintOrders() {
     const o = S.orders, d = o.data;
     if (!d) return;
-    const t = d.totals || {};
+    const r = orderRange(), t = d.totals || {};
+    $('#orderWindow').textContent = r.start + ' ' + r.startTime + ' 至 ' + r.end + ' ' + r.endTime;
     $('#orderSummary').innerHTML = '<div class="card order-summary">' +
       '<div><span>订单数</span><strong>' + kMoney(t.orders) + '</strong></div>' +
       '<div><span>商品件数</span><strong>' + kMoney(t.items) + '</strong></div>' +
       '<div><span>实付金额</span><strong>' + yuan2(t.amount) + '</strong></div></div>' +
-      ((d.missingAccounts || []).length ? '<div class="order-notice">部分日期尚无本地缓存，可抓取所选日期。' +
-        esc(d.missingAccounts.map((a) => a.label + ' ' + a.days + ' 天').join(' · ')) + '</div>' : '');
-    const statuses = [{ status: '', orders: null }].concat(d.statuses || []);
-    if (o.status && !statuses.some((s) => s.status === o.status)) statuses.push({ status: o.status });
-    $('#orderStatuses').innerHTML = statuses.map((s) =>
+      ((d.missingDays || []).length ? '<div class="order-notice">所选区间有 ' +
+        kMoney(d.missingDays.length) + ' 天尚无缓存，可点击抓取订单。</div>' : '');
+    const statuses = d.statuses || [];
+    const all = statuses.reduce((n, x) => n + (x.orders || 0), 0);
+    $('#orderStatuses').innerHTML = [{ status: '', orders: all }].concat(statuses).map((s) =>
       '<button type="button" class="chip' + (o.status === s.status ? ' on' : '') +
       '" data-order-status="' + esc(s.status) + '">' +
-      esc(s.status ? s.status + (s.orders == null ? '' : ' ' + s.orders) : '全部状态') + '</button>').join('');
+      esc((s.status || '全部状态') + ' ' + kMoney(s.orders)) + '</button>').join('');
+    const products = d.products || [];
+    const sums = products.reduce((a, p) => ({ orders: a.orders + (p.orders || 0),
+      items: a.items + (p.items || 0), amount: a.amount + (p.amount || 0) }), { orders: 0, items: 0, amount: 0 });
+    $('#orderProductCount').textContent = products.length + ' 种 · ' + kMoney(sums.orders) + ' 单';
+    const max = Math.max(1, ...products.map((p) => p.orders || 0));
+    $('#orderProducts').innerHTML = (o.skus.length ? '<button type="button" class="chip order-clear" data-order-act="clear-sku">已选 ' +
+      o.skus.length + ' 种 · 清除</button>' : '') + (products.length ? products.map((p, i) => {
+        const selected = o.skus.includes(productKey(p));
+        const tags = Object.entries(p.statusCounts || {}).map(([st, n]) =>
+          '<span class="order-badge ' + orderTone(st) + '">' + esc(st) + ' ' + kMoney(n) + '</span>').join('');
+        return '<button type="button" class="order-product' + (selected ? ' selected' : '') +
+          '" data-order-product="' + i + '" aria-pressed="' + selected + '">' +
+          '<div class="order-product-top">' + orderImage(p.img) + '<div class="order-product-title"><b>' +
+          esc(p.shortSpec || p.name || p.skuId) + '</b><small>' + esc(p.name) + '</small></div>' +
+          '<div class="order-product-num"><b>' + kMoney(p.orders) + '</b> 单</div></div>' +
+          '<div class="order-product-meta">' + kMoney(p.items) + ' 件 · ' + yuan2(p.amount) + '</div>' +
+          '<div class="order-product-bar"><i style="width:' + Math.round((p.orders || 0) * 100 / max) + '%"></i></div>' +
+          '<div class="order-product-tags">' + tags + (selected ? '<span class="order-selected">已选 ✓</span>' : '') +
+          '</div></button>';
+      }).join('') : '<p class="hint">暂无货物数据，请检查日期、店铺或抓取缓存。</p>');
     const rows = d.rows || [];
-    let h = '<div class="sec-title">订单明细 · ' + kMoney(d.total) + ' 单</div>';
-    if (!o.accounts.length) {
-      h += emptyBox('尚未配置 POP 店', '请在桌面端登录管理中为账号勾选 POP订单店。');
-    } else if (!rows.length) {
-      h += emptyBox('暂无订单', '试试其他日期或搜索条件，也可以抓取所选日期。');
-    } else {
-      h += rows.map((r, i) => {
-        const items = r.items || [];
-        const title = items.length ? (items[0].name || items[0].skuId) : (r.shortSpec || '商品');
+    let h = '<button class="btn ghost order-more" type="button" data-order-act="details">' +
+      (o.details ? '收起订单明细' : '查看订单明细 · ' + kMoney(d.total) + ' 单') + '</button>';
+    if (o.details) {
+      h += rows.map((row, i) => {
+        const items = row.items || [];
         return '<button type="button" class="card order-card" data-order-row="' + i + '">' +
-          '<div class="order-card-top"><span>' + esc(r.orderTime || '—') + '</span>' + orderBadge(r.status) + '</div>' +
-          '<div class="order-name">' + esc(title) + (items.length > 1 ? ' <small>+' + (items.length - 1) + ' 种</small>' : '') + '</div>' +
-          '<div class="order-card-bottom"><span>' + esc(r.accountLabel || '') + ' · ' + kMoney(r.skuTotalNum) + ' 件</span>' +
-          '<b>' + yuan2(r.amount) + '</b></div><div class="order-id">单号 ' + esc(r.orderId) + '</div></button>';
+          '<div class="order-card-top"><span>' + esc(row.orderTime) + '</span>' + orderBadge(row.status) + '</div>' +
+          '<div class="order-name">' + esc(items.length ? items[0].name || items[0].skuId : '商品') + '</div>' +
+          '<div class="order-card-bottom"><span>' + kMoney(row.skuTotalNum) + ' 件</span><b>' + yuan2(row.amount) + '</b></div>' +
+          '<div class="order-id">单号 ' + esc(row.orderId) + '</div></button>';
       }).join('');
+      if (!rows.length) h += emptyBox('暂无订单', '请调整筛选条件。');
       if (d.hasMore) h += '<button class="btn ghost order-more" type="button" data-order-act="more">加载更多</button>';
     }
     $('#orderList').innerHTML = h;
@@ -2294,17 +2326,19 @@
       $('#orderList').innerHTML = skeleton(3);
       $('#orderSummary').innerHTML = '';
       $('#orderStatuses').innerHTML = '';
+      $('#orderProducts').innerHTML = skeleton(2);
+      $('#orderProductCount').textContent = '';
     } else {
       const b = $('[data-order-act="more"]');
       if (b) { b.disabled = true; b.textContent = '加载中…'; }
     }
     try {
-      const d = await api('/mobile/pop/orders', { start: r.start, end: r.end,
-        account: o.account, keyword: o.q, status: o.status, offset, limit: 30 });
+      const d = await api('/mobile/pop/orders', { start: r.start, end: r.end, start_time: r.startTime,
+        end_time: r.endTime, account: o.account, keyword: o.q, status: o.status, sku: o.skus.join(','),
+        details: o.details, offset, limit: 30 });
       if (serial !== o.serial) return;
       if (append && o.data) d.rows = (o.data.rows || []).concat(d.rows || []);
-      o.data = d;
-      o.accounts = d.accounts || [];
+      o.data = d; o.accounts = d.accounts || []; o.account = d.account || '';
       if (S.view === 'orders') renderAccountLabel();
       paintOrders();
     } catch (e) {
@@ -2322,7 +2356,8 @@
     openSheet('订单详情', '<div class="card"><div class="card-b">' +
       '<div class="order-card-top"><span>' + esc(r.orderTime) + '</span>' + orderBadge(r.status) + '</div>' +
       '<div class="order-detail-item"><span>订单号</span><b class="order-detail-id">' + esc(r.orderId) + '</b></div>' +
-      '<div class="order-detail-item"><span>店铺</span><b>' + esc(r.accountLabel) + '</b></div>' +
+      '<div class="order-detail-item"><span>店铺</span><b>' +
+      esc((S.orders.accounts.find((a) => a.key === S.orders.account) || {}).label || '') + '</b></div>' +
       '<div class="order-detail-item"><span>实付金额</span><b>' + yuan2(r.amount) + '</b></div></div></div>' +
       '<div class="sec-title">商品明细</div><div class="card"><div class="card-b">' +
       (items || '暂无商品明细') + '</div></div>' +
@@ -2334,14 +2369,16 @@
     const r = orderRange();
     openSheet('选择订单日期', '<div class="card"><div class="card-b">' +
       '<div class="daterow"><label for="orderStart">开始</label><input type="date" id="orderStart" value="' + esc(r.start) + '" max="' + todayStr() + '"></div>' +
+      '<div class="daterow"><label for="orderStartTime">时刻</label><input type="time" step="1" id="orderStartTime" value="' + esc(r.startTime) + '"></div>' +
       '<div class="daterow"><label for="orderEnd">结束</label><input type="date" id="orderEnd" value="' + esc(r.end) + '" max="' + todayStr() + '"></div>' +
-      '<p class="hint">按下单日期查询，最长 200 天。</p></div></div>' +
+      '<div class="daterow"><label for="orderEndTime">时刻</label><input type="time" step="1" id="orderEndTime" value="' + esc(r.endTime) + '"></div>' +
+      '<p class="hint">按下单时间查询，默认截单时刻为 16:00，最长 200 天。</p></div></div>' +
       '<button class="btn order-more" type="button" data-order-act="date-apply">查看这个区间</button>');
   }
 
   function orderAccountSheet() {
     const o = S.orders;
-    const rows = [{ key: 'all', label: '全部 POP 店' }].concat(o.accounts);
+    const rows = o.accounts;
     openSheet('选择 POP 店', '<div class="card"><div class="list">' + rows.map((a) =>
       '<button class="row" type="button" data-order-account="' + esc(a.key) + '">' +
       '<div class="grow"><div class="t">' + esc(a.label) + '</div></div>' +
@@ -2555,6 +2592,7 @@
         if (ob.dataset.orderRange === 'custom') { orderDateSheet(); return; }
         S.orders.preset = ob.dataset.orderRange;
         S.orders.status = '';
+        S.orders.skus = [];
         renderChips();
         loadOrders(false);
         return;
@@ -2625,10 +2663,19 @@
       if (oa) {
         S.orders.account = oa.dataset.orderAccount;
         S.orders.status = '';
+        S.orders.skus = [];
         closeSheet(); renderAccountLabel(); loadOrders(false); return;
       }
       const os = e.target.closest('[data-order-status]');
       if (os) { S.orders.status = os.dataset.orderStatus; loadOrders(false); return; }
+      const op = e.target.closest('[data-order-product]');
+      if (op) {
+        const p = (S.orders.data.products || [])[Number(op.dataset.orderProduct)];
+        if (!p) return;
+        const key = productKey(p), list = S.orders.skus;
+        S.orders.skus = list.includes(key) ? list.filter((x) => x !== key) : list.concat(key);
+        loadOrders(false); return;
+      }
       const orow = e.target.closest('[data-order-row]');
       if (orow) { orderDetail(Number(orow.dataset.orderRow)); return; }
       const ofa = e.target.closest('[data-order-fetch-account]');
@@ -2638,13 +2685,18 @@
         const act = oact.dataset.orderAct;
         if (act === 'fetch') fetchOrders();
         else if (act === 'more') loadOrders(true);
+        else if (act === 'details') { S.orders.details = !S.orders.details; loadOrders(false); }
+        else if (act === 'clear-sku') { S.orders.skus = []; loadOrders(false); }
         else if (act === 'date-apply') {
           const start = $('#orderStart').value, end = $('#orderEnd').value;
+          const startTime = $('#orderStartTime').value, endTime = $('#orderEndTime').value;
           if (!start || !end || start > end || end > todayStr() ||
+              !startTime || !endTime || (start === end && startTime > endTime) ||
               Math.round((parseDay(end) - parseDay(start)) / 86400000) + 1 > 200) {
             toast('请选择有效日期，最长 200 天'); return;
           }
-          S.orders.range = { start, end }; S.orders.preset = 'custom'; S.orders.status = '';
+          S.orders.range = { start, end, startTime, endTime }; S.orders.preset = 'custom';
+          S.orders.status = ''; S.orders.skus = [];
           closeSheet(); renderChips(); loadOrders(false);
         } else if (act === 'copy') {
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -3033,6 +3085,7 @@
         clearTimeout(orderSearchTimer);
         orderSearchTimer = setTimeout(() => {
           S.orders.status = '';
+          S.orders.skus = [];
           loadOrders(false);
         }, 300);
         return;

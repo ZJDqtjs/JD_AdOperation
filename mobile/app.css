@@ -877,3 +877,26 @@ details[open] .mc-fold-h .fc{transform:rotate(90deg)}
 .order-detail-id{user-select:text;font-family:var(--mono)}
 .order-more{width:100%;margin:4px 0 10px}
 .order-selected{color:var(--primary-a);font-weight:700}
+.order-window{font-family:var(--mono);font-size:11px;color:var(--muted);margin:-3px 0 9px;overflow-wrap:anywhere}
+.order-products-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px}
+.order-products-head h3{font-family:var(--serif);font-size:17px;color:var(--ink);margin:0}
+.order-products-head span{font-size:11px;color:var(--muted);text-align:right}
+#orderProducts{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-top:10px}
+.order-product{display:block;width:100%;border:1px solid var(--hair);border-radius:12px;padding:10px;
+  background:var(--soft);color:var(--body);text-align:left;font-family:var(--sans);cursor:pointer}
+.order-product.selected{border-color:var(--primary);box-shadow:0 0 0 1px var(--primary);background:var(--card)}
+.order-product-top{display:flex;align-items:center;gap:9px;min-width:0}
+.order-product-img{width:40px;height:40px;object-fit:cover;border-radius:7px;flex:none;background:var(--cream)}
+.order-product-placeholder{display:grid;place-items:center;color:var(--muted);font-size:13px}
+.order-product-title{min-width:0;flex:1;display:flex;flex-direction:column}
+.order-product-title b{font-size:15px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.order-product-title small{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.order-product-num{flex:none;color:var(--muted);font-size:11px}
+.order-product-num b{font-family:var(--mono);font-size:19px;color:var(--ink)}
+.order-product-meta{font-size:11px;color:var(--muted);text-align:right;margin-top:3px}
+.order-product-bar{height:4px;border-radius:9px;background:var(--hair2);overflow:hidden;margin:6px 0}
+.order-product-bar i{display:block;height:100%;background:var(--primary);border-radius:9px}
+.order-product-tags{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.order-product-tags .order-selected{margin-left:auto;font-size:11px}
+.order-clear{justify-self:start}
+@media(min-width:520px){#orderProducts{grid-template-columns:repeat(2,minmax(0,1fr))}}
