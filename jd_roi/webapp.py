@@ -413,24 +413,32 @@ tbody .det td{background:var(--soft);padding:12px 11px}
 .qrbox img{display:block;max-width:320px;image-rendering:pixelated}
 .warn{background:var(--amberbg);border-left:3px solid var(--amber);padding:12px 16px;
   border-radius:0 var(--r-sm) var(--r-sm) 0;font-size:12.5px;color:var(--amberink);margin:12px 0;line-height:1.75}
-/* 控制台登录状态卡片（紧凑状态点胶囊） */
-.lg-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;line-height:1.2}
-.lg-ratio{font-size:13px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
-.lg-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}
-.lg-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 6px;border-radius:999px;
-  font-size:11.5px;line-height:1.45;background:var(--canvas);border:1px solid var(--hair);
-  color:var(--strong);text-decoration:none;transition:border-color .15s,background .15s;max-width:100%}
-.lg-chip:hover{border-color:var(--primary);text-decoration:none}
-.lg-chip i{width:6px;height:6px;border-radius:50%;flex:none;background:#c2bbb0}
+/* 控制台通栏账号登录状态条 */
+.login-strip{margin-top:14px;background:var(--surface-card);border:1px solid var(--hair);
+  border-radius:var(--r-md);padding:14px 18px}
+.lg-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.lg-bar-l{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.lg-bar-r{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.lg-ttl{font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.02em}
+.lg-head{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;line-height:1.2}
+.lg-ratio{font-size:13px;font-weight:600;color:var(--strong);font-variant-numeric:tabular-nums}
+.lg-dot{width:3px;height:3px;border-radius:50%;background:var(--muted2);flex:none}
+.lg-meta{font-size:12px;color:var(--muted);line-height:1.4}
+.lg-chips{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:10px}
+.lg-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 11px 4px 9px;border-radius:999px;
+  font-size:12.5px;line-height:1.35;background:var(--canvas);border:1px solid var(--hair);
+  color:var(--ink);text-decoration:none;transition:border-color .15s,background .15s,transform .12s;white-space:nowrap}
+.lg-chip:hover{border-color:var(--primary);text-decoration:none;transform:translateY(-1px)}
+.lg-chip i{width:7px;height:7px;border-radius:50%;flex:none;background:#c2bbb0}
 .lg-chip.ok i{background:var(--green)}
 .lg-chip.bad{border-color:#e8b9b2;background:#fdf2f0;color:var(--red);font-weight:600}
 .lg-chip.bad i{background:var(--red)}
 .lg-chip.warn{border-color:#e3cf9d;background:var(--amberbg);color:var(--amberink)}
 .lg-chip.warn i{background:var(--amber)}
-.lg-chip.more{background:transparent;border-style:dashed;color:var(--muted)}
-.lg-chip.more.bad{border-style:solid;border-color:#e8b9b2;background:#fdf2f0;color:var(--red)}
-.lg-meta{margin-top:8px;font-size:11.5px;color:var(--muted);line-height:1.5}
-.lg-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.lg-tag{font-style:normal;font-size:10.5px;padding:0 5px;border-radius:4px;
+  background:var(--soft);color:var(--muted);border:1px solid var(--hair);font-weight:500}
+.lg-chip.bad .lg-tag{background:rgba(192,57,43,.08);border-color:#e8b9b2;color:var(--red)}
+.lg-sep{width:1px;height:18px;background:var(--hair);margin:0 3px;flex:none}
 details>summary{cursor:pointer}
 """
 
@@ -564,7 +572,7 @@ def dashboard(request: Request):
 </div></header>
 <div class="wrap">
 
-<div class="grid g4">
+<div class="grid g3">
   <div class="kpi">
     <div class="lbl">最近一次自动抓取</div>
     <div class="val" style="font-size:15px;line-height:1.45">{lr_html}</div>
@@ -576,21 +584,27 @@ def dashboard(request: Request):
     <div class="sub" style="color:var(--primary);font-weight:600">查看任务中心 →</div>
   </div>
   <div class="kpi">
-    <div class="lbl">登录状态</div>
-    <div class="val lg-head" style="font-size:17px" id="loginVal"><span class="badge b-idle">未检查</span></div>
-    <div class="lg-chips" id="loginChips"></div>
-    <div class="lg-meta" id="keepHint">保活状态加载中…</div>
-    <div class="lg-acts">
-      <button class="btn sec mini" onclick="checkLogin()">检查</button>
-      <button class="btn sec mini" onclick="keepNow()">续期</button>
-      <a class="btn ghost mini" href="/login">登录 →</a>
-    </div>
-  </div>
-  <div class="kpi">
     <div class="lbl">抓取回刷窗口</div>
     <div class="val">最近 {settings.REFRESH_DAYS} 天</div>
     <div class="sub">每晚重刷以修正归因延迟</div>
   </div>
+</div>
+
+<div class="login-strip" id="loginStrip">
+  <div class="lg-bar">
+    <div class="lg-bar-l">
+      <span class="lg-ttl">账号登录状态</span>
+      <span class="lg-head" id="loginVal"><span class="badge b-idle">未检查</span></span>
+      <span class="lg-dot"></span>
+      <span class="lg-meta" id="keepHint">保活状态加载中…</span>
+    </div>
+    <div class="lg-bar-r">
+      <button class="btn sec mini" onclick="checkLogin()">检查全部</button>
+      <button class="btn sec mini" onclick="keepNow()">立即续期</button>
+      <a class="btn ghost mini" href="/login">账号与登录 →</a>
+    </div>
+  </div>
+  <div class="lg-chips" id="loginChips"></div>
 </div>
 
 <div class="card" style="margin-top:18px">
@@ -679,20 +693,27 @@ function fmtAgo(ts){{
   if(s<86400) return Math.floor(s/3600)+' 小时前';
   return Math.floor(s/86400)+' 天前';
 }}
+function accShortTag(a){{
+  var ps = Array.isArray(a.purposes) && a.purposes.length ? a.purposes : [a.loginType || 'jzt'];
+  var m = {{jzt:'京准通', pop:'POP', union:'联盟'}};
+  var tags = ps.filter(function(p){{ return p !== 'jzt'; }}).map(function(p){{ return m[p] || p; }});
+  if(!tags.length && a.showInReports === false) return '隐藏';
+  return tags.join('·');
+}}
 function renderLogin(j){{
   var val=document.getElementById('loginVal'), chips=document.getElementById('loginChips');
   if(!val) return;
   var allAccs=j.accounts||[];
-  var accs=allAccs.filter(function(a){{ return a.showInReports !== false; }});
-  var hidden=allAccs.filter(function(a){{ return a.showInReports === false; }});
+  var shown=allAccs.filter(function(a){{ return a.showInReports !== false; }});
+  var extra=allAccs.filter(function(a){{ return a.showInReports === false; }});
   var okN=0, badN=0, chkN=0, unkN=0;
-  accs.forEach(function(a){{
+  allAccs.forEach(function(a){{
     if(a.state==='logged_in') okN++;
     else if(a.state==='logged_out'||a.state==='error') badN++;
     else if(a.state==='checking') chkN++;
     else unkN++;
   }});
-  var total=accs.length;
+  var total=allAccs.length;
   var head='';
   if(j.checkState==='checking' || chkN>0){{
     head='<span class="badge b-warn">检查中</span><span class="lg-ratio">'+okN+'/'+total+'</span>';
@@ -710,26 +731,21 @@ function renderLogin(j){{
   val.innerHTML=head;
 
   if(chips){{
-    var html=accs.map(function(a){{
+    function chipHtml(a, showTag){{
       var cls=a.state==='logged_in'?'ok':((a.state==='logged_out'||a.state==='error')?'bad':(a.state==='checking'?'warn':''));
       var tipParts=[a.label||a.key];
       if(a.message) tipParts.push(a.message);
       else tipParts.push(a.state==='logged_in'?'已登录':'尚未确认');
       if(a.source && srcLabel(a.source)) tipParts.push(srcLabel(a.source));
       if(a.at) tipParts.push(fmtAgo(a.at));
-      return '<a class="lg-chip '+cls+'" href="/login?account='+encodeURIComponent(a.key)+'" title="'+escHtml(tipParts.join(' · '))+'"><i></i>'+escHtml(a.label||a.key)+'</a>';
-    }});
-    if(hidden.length){{
-      var hBad=hidden.filter(function(a){{ return a.state==='logged_out'||a.state==='error'; }});
-      var hOk=hidden.filter(function(a){{ return a.state==='logged_in'; }});
-      var hCls='more'+(hBad.length?' bad':(hOk.length===hidden.length?' ok':''));
-      var hTxt=hBad.length?('+'+hBad.length+' 其余掉线'):(hOk.length===hidden.length?('+'+hidden.length+' 其余在线'):('+'+hidden.length+' 其余'));
-      var hTip=hidden.map(function(a){{
-        return (a.label||a.key)+'：'+(a.state==='logged_in'?'在线':(a.state==='logged_out'?'已掉线':'未确认'))+(a.at?'（'+fmtAgo(a.at)+'）':'');
-      }}).join('；');
-      html.push('<a class="lg-chip '+hCls+'" href="/login" title="'+escHtml(hTip)+'"><i></i>'+escHtml(hTxt)+'</a>');
+      var tag = showTag ? accShortTag(a) : '';
+      var tagHtml = tag ? '<em class="lg-tag">'+escHtml(tag)+'</em>' : '';
+      return '<a class="lg-chip '+cls+'" href="/login?account='+encodeURIComponent(a.key)+'" title="'+escHtml(tipParts.join(' · '))+'"><i></i>'+escHtml(a.label||a.key)+tagHtml+'</a>';
     }}
-    chips.innerHTML=html.join('');
+    var parts = shown.map(function(a){{ return chipHtml(a, false); }});
+    if(shown.length && extra.length) parts.push('<span class="lg-sep" aria-hidden="true"></span>');
+    extra.forEach(function(a){{ parts.push(chipHtml(a, true)); }});
+    chips.innerHTML=parts.join('');
   }}
   if(j.keepalive) renderKeep(j.keepalive);
 }}

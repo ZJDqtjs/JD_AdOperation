@@ -214,16 +214,18 @@ def main() -> int:
 
             # 控制台页
             p.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle", timeout=30000)
-            p.wait_for_function("() => document.querySelectorAll('#loginChips .lg-chip').length >= 5", timeout=10000)
+            p.wait_for_function("() => document.querySelectorAll('#loginChips .lg-chip').length === 7", timeout=10000)
             val_txt = p.inner_text("#loginVal").strip()
+            chips_txt = p.inner_text("#loginChips")
             chip_cnt = p.locator("#loginChips .lg-chip").count()
             bad_cnt = p.locator("#loginChips .lg-chip.bad").count()
-            card_box = p.locator("#loginVal").locator("xpath=..").bounding_box()
-            check_true("控制台汇总显示掉线提醒", "1 个掉线" in val_txt and "4/5" in val_txt, val_txt)
-            check("控制台渲染 5 报表账号 + 1 其余汇总胶囊", chip_cnt, 6)
+            strip_box = p.locator("#loginStrip").bounding_box()
+            check_true("控制台全量汇总显示掉线提醒", "1 个掉线" in val_txt and "6/7" in val_txt, val_txt)
+            check("控制台直接展开全部 7 个账号（含 POP 与联盟）", chip_cnt, 7)
+            check_true("沛沛佳pop 与 ZJD京东联盟均直接可见", "沛沛佳pop" in chips_txt and "ZJD京东联盟" in chips_txt)
             check("掉线账号胶囊标红", bad_cnt, 1)
-            check_true("控制台登录卡片高度紧凑 (< 260px)", bool(card_box and card_box["height"] < 260),
-                       f"height={card_box['height'] if card_box else None}")
+            check_true("通栏登录状态条高度紧凑 (< 130px)", bool(strip_box and strip_box["height"] < 130),
+                       f"height={strip_box['height'] if strip_box else None}")
 
             # 截图留作视觉复核（写到临时目录，随后自动清理或可选查看）
             if os.environ.get("KEEP_TEST_SHOTS"):
