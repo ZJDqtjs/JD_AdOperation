@@ -25,6 +25,7 @@ import datetime as dt
 import io
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -37,6 +38,8 @@ KIND = "pop_order"
 ORDER_PAGE_URL = "https://shop.jd.com/jdm/trade/orders/order-list?tabType=allOrders"
 _QUERY_RE = re.compile(r".*orderListBffService\.queryOrderPage.*")
 PAGE_SIZE = 50                 # 接口最多 50 条/页（再大直接返回 201）
+CONSIGNEE_DELAY_MS = 400       # 逐单拉取收件人/绑定虚拟号基准间隔（毫秒）
+CONSIGNEE_JITTER_MS = 100      # ±100ms 随机抖动（实际 300~500ms）
 SFF_APP_ID = "COCX0HBWR4BA7RDVDBIQ"
 H5ST_APP_ID = "0248a"
 SENSITIVE_API = "dsm.order.bff.orderSensitiveInfoBffService.getSensitiveInfo"
@@ -887,6 +890,14 @@ def _has_usable_phone(entry: dict | None) -> bool:
     return bool(p) and "*" not in p
 
 
+def _consignee_delay_ms(base_ms: int = CONSIGNEE_DELAY_MS,
+                        jitter_ms: int = CONSIGNEE_JITTER_MS) -> int:
+    """收件人敏感信息/虚拟号接口请求间隔（默认 400ms ± 100ms 随机抖动，降低固定节奏风控特征）。"""
+    lo = max(0, int(base_ms) - max(0, int(jitter_ms)))
+    hi = max(lo, int(base_ms) + max(0, int(jitter_ms)))
+    return random.randint(lo, hi)
+
+
 def fetch_consignees(acc: dict, order_ids: list[str],
                      bind_virtual: bool = True,
                      log: Callable[[str], None] = print) -> dict:
@@ -1000,7 +1011,7 @@ def fetch_consignees(acc: dict, order_ids: list[str],
                 except Exception as exc:  # noqa: BLE001
                     log(f"[{label}] 订单 {oid} 明文请求异常（第 {attempt + 1}/{max_attempts} 次）：{exc}")
                     if attempt + 1 < max_attempts:
-                        page.wait_for_timeout(400 * (attempt + 1))
+                        page.wait_for_timeout(_consignee_delay_ms(400 * (attempt + 1), CONSIGNEE_JITTER_MS))
                         continue
                     break
                 code = resp.get("code")
@@ -1010,7 +1021,7 @@ def fetch_consignees(acc: dict, order_ids: list[str],
                     if code in (302, 401, 403) or "登录" in msg:
                         raise RuntimeError(f"「{label}」登录态已失效，请先到 /login 重新扫码登录")
                     if attempt + 1 < max_attempts:
-                        page.wait_for_timeout(400 * (attempt + 1))
+                        page.wait_for_timeout(_consignee_delay_ms(400 * (attempt + 1), CONSIGNEE_JITTER_MS))
                         continue
                     break
                 data = resp.get("data") or {}
@@ -1062,7 +1073,7 @@ def fetch_consignees(acc: dict, order_ids: list[str],
                     break
                 if attempt + 1 < max_attempts:
                     log(f"[{label}] 订单 {oid} 仍为脱敏/空号（{cur_phone or '空'}），第 {attempt + 2}/{max_attempts} 次重试…")
-                    page.wait_for_timeout(500 * (attempt + 1))
+                    page.wait_for_timeout(_consignee_delay_ms(500 * (attempt + 1), CONSIGNEE_JITTER_MS))
 
             if hit_limit:
                 break
@@ -1084,7 +1095,7 @@ def fetch_consignees(acc: dict, order_ids: list[str],
             if bind_virtual and (not phone or "*" in phone):
                 incomplete_oids.append(oid)
             if idx < len(missing):
-                page.wait_for_timeout(200)
+                page.wait_for_timeout(_consignee_delay_ms())
 
         if incomplete_oids and not warning:
             sample = "、".join(incomplete_oids[:5]) + ("…" if len(incomplete_oids) > 5 else "")

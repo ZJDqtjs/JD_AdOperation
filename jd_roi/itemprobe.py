@@ -527,22 +527,39 @@ def _say(msg: str) -> None:
     print(f"[itemprobe] {msg}", flush=True)
 
 
+def _is_probe_allowed(acc: dict | str | None) -> bool:
+    """判断账号是否允许参与商品前台价探寻（排除 POP 订单账号与纯联盟账号）。"""
+    if not acc:
+        return False
+    obj = acc if isinstance(acc, dict) else settings.get_account(str(acc))
+    if not obj:
+        return False
+    lbl = str(obj.get("label") or "")
+    if settings.is_order_account(obj) or not settings.has_purpose(obj, "jzt"):
+        return False
+    if "联盟" in lbl:
+        return False
+    return True
+
+
 def _pick_idle_account(preferred: str) -> str:
-    """商品页探寻只需任一已登录账号：首选账号正被抓取占用时，自动挑一个空闲账号，避免干等。"""
+    """商品页探寻只需任一已登录广告账号：首选账号正被抓取占用时，自动挑一个空闲账号，避免干等。"""
     from . import profile_lock
-    if not profile_lock.is_locked(preferred):
+    if _is_probe_allowed(preferred) and not profile_lock.is_locked(preferred):
         return preferred
-    candidates = [a.get("key") for a in settings.ad_accounts() if a.get("key")]
-    for extra in ("acct4", settings.MAIN_ACCOUNT):
-        if extra and extra not in candidates:
-            candidates.append(extra)
+    candidates = [a.get("key") for a in settings.ad_accounts()
+                  if a.get("key") and _is_probe_allowed(a)]
+    if settings.MAIN_ACCOUNT and settings.MAIN_ACCOUNT not in candidates and _is_probe_allowed(settings.MAIN_ACCOUNT):
+        candidates.append(settings.MAIN_ACCOUNT)
     for k in candidates:
         if k == preferred or profile_lock.is_locked(k):
             continue
         pdir = Path(settings.default_profile_dir(k))
         if pdir.exists():
             return k
-    return preferred
+    if _is_probe_allowed(preferred):
+        return preferred
+    return candidates[0] if candidates else settings.MAIN_ACCOUNT
 
 
 def _worker_loop(account: str, log=None) -> None:
@@ -893,7 +910,7 @@ def save_top_config(enabled: bool | None = None, batch_size: int | None = None,
 
 
 def _probe_pool_accounts() -> list[tuple[str, str]]:
-    """返回可用于商品页分片查价的已配置账号列表 [(key, label), ...]（排除纯联盟专用账号）。"""
+    """返回可用于商品页分片查价的已配置账号列表 [(key, label), ...]（排除 POP 订单账号与纯联盟账号）。"""
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     try:
@@ -905,7 +922,7 @@ def _probe_pool_accounts() -> list[tuple[str, str]]:
         lbl = str(a.get("label") or k).strip()
         if not k or k in seen:
             continue
-        if "联盟" in lbl:
+        if not _is_probe_allowed(a):
             continue
         pdir = Path(a.get("user_data_dir") or settings.default_profile_dir(k))
         if not pdir.exists():

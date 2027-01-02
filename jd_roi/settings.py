@@ -97,6 +97,8 @@ COSTS_CACHE_DIR = Path(_env("JD_COSTS_CACHE_DIR", str(DATA_DIR / "costs")) or ".
 KEEPALIVE_ENABLED = _env_bool("JD_KEEPALIVE", True)
 KEEPALIVE_INTERVAL = _env_int("JD_KEEPALIVE_INTERVAL", 20 * 60)   # 秒；默认 20 分钟（< 30 分钟账期）
 KEEPALIVE_JITTER = _env_int("JD_KEEPALIVE_JITTER", 120)           # 每次随机抖动，避免固定节奏被风控
+# POP 订单账号不依赖京准通 30 分钟 sdtoken，过频打开无头浏览器反而增加风控暴露面，放宽到独立保活周期
+KEEPALIVE_POP_INTERVAL = _env_int("JD_KEEPALIVE_POP_INTERVAL", 120 * 60)  # 秒；默认 120 分钟（2 小时）
 
 # AI 解读层：夜间抓取完成后自动生成「最近 N 天」的 AI 运营解读，报表页展示。
 AI_ENABLED = _env_bool("JD_AI_ENABLED", True)

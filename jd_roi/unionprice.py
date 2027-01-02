@@ -765,12 +765,15 @@ def _union_account_list() -> list[dict]:
 
 
 def _default_union_account() -> tuple[str, str]:
-    """优先取带「京东联盟」用途的账号（标签含「联盟」优先，其次账号列表顺序）。"""
+    """优先取带「京东联盟」用途的账号（非 POP 且标签含「联盟」优先，其次账号列表顺序）。"""
     union_ps = _union_account_list()
     for a in union_ps:
         lbl = str(a.get("label") or "")
-        if "联盟" in lbl:
+        if "联盟" in lbl and not settings.is_order_account(a):
             return str(a["key"]), lbl
+    for a in union_ps:
+        if not settings.is_order_account(a):
+            return str(a["key"]), str(a.get("label") or a["key"])
     if union_ps:
         a = union_ps[0]
         return str(a["key"]), str(a.get("label") or a["key"])
@@ -778,9 +781,9 @@ def _default_union_account() -> tuple[str, str]:
         accts = settings.ACCOUNTS or settings.load_accounts() or []
     except Exception:  # noqa: BLE001
         accts = []
-    for key in ("acct5", "acct4", settings.MAIN_ACCOUNT):
+    for key in ("acct5", settings.MAIN_ACCOUNT):
         for a in accts:
-            if a.get("key") == key:
+            if a.get("key") == key and not settings.is_order_account(a):
                 return str(key), str(a.get("label") or key)
     return settings.MAIN_ACCOUNT, settings.MAIN_ACCOUNT
 

@@ -687,8 +687,11 @@ function renderKeep(j){{
   if(!el) return;
   if(!j.enabled){{ el.textContent='保活：已关闭（JD_KEEPALIVE=0）'; return; }}
   var mins=Math.round((j.intervalSec||0)/60);
+  var popMins=Math.round((j.popIntervalSec||0)/60);
   var st={{running:'运行中', stopped:'已停止', error:'异常'}}[j.state]||j.state;
-  el.textContent='保活：'+st+' · 每 '+mins+' 分钟自动续期 · 上次 '+fmtAgo(j.lastAt)
+  el.textContent='保活：'+st+' · 每 '+mins+' 分钟自动续期'
+    + (popMins>mins? '（POP 每 '+popMins+' 分钟）':'')
+    + ' · 上次 '+fmtAgo(j.lastAt)
     + (j.count? ' · 已续 '+j.count+' 次':'');
 }}
 function loadKeep(){{
@@ -10858,6 +10861,7 @@ class LoginSession:
         self.keep_state = "idle"          # idle | running | stopped | error
         self.keep_message = ""
         self.keep_last_at = 0.0           # 最近一次保活时间
+        self.keep_last_at_by_account = {} # {accountKey: float} 按账号记录最近一次保活时间
         self.keep_last_ok = {}            # {accountKey: bool}
         self.keep_last_requests = {}      # {accountKey: [保活类请求 URL]} 用于确认模仿生效
         self.keep_count = 0               # 累计保活次数
@@ -11002,10 +11006,20 @@ class LoginSession:
             return {"enabled": settings.KEEPALIVE_ENABLED,
                     "state": self.keep_state, "message": self.keep_message,
                     "intervalSec": settings.KEEPALIVE_INTERVAL,
+                    "popIntervalSec": settings.KEEPALIVE_POP_INTERVAL,
                     "lastAt": self.keep_last_at, "count": self.keep_count,
+                    "accountLastAt": {k: float(v) for k, v in self.keep_last_at_by_account.items()},
                     "pages": list(settings.KEEPALIVE_PAGES) or ["（默认：京准通首页）"],
                     "accounts": {k: bool(v) for k, v in self.keep_last_ok.items()},
                     "requests": {k: list(v) for k, v in self.keep_last_requests.items()}}
+
+    @staticmethod
+    def _account_keepalive_interval(acc: dict) -> int:
+        """按账号类型返回保活间隔（秒）：POP 订单账号不依赖京准通 30 分钟 sdtoken，放宽保活频率。"""
+        base = max(settings.KEEPALIVE_INTERVAL, 60)
+        if settings.is_order_account(acc) and not settings.has_purpose(acc, "jzt"):
+            return max(settings.KEEPALIVE_POP_INTERVAL, base)
+        return base
 
     def start_keepalive(self) -> bool:
         """启动保活线程（幂等：已在跑则不重复启动）。"""
@@ -11061,8 +11075,11 @@ class LoginSession:
         pages = list(settings.KEEPALIVE_PAGES) or [config.JZT_HOME]
         return pages
 
-    def _keepalive_once(self) -> int:
+    def _keepalive_once(self, force: bool = False) -> int:
         """逐个账号「像真人一样」打开业务页并停留，让页面自发心跳续期会话。
+
+        POP 订单账号在非手动触发（force=False）时遵循更宽松的 KEEPALIVE_POP_INTERVAL，
+        未到周期自动跳过并保留上次有效状态，避免每 20 分钟启动无头浏览器触发风控。
 
         返回仍有效的账号数。同时把本次实际发出的保活类请求记进 last_requests，
         便于在控制台确认模仿是否生效。
@@ -11072,12 +11089,23 @@ class LoginSession:
                               session_ok, union_session_ok)
         pages = self._keepalive_pages()
         dwell = max(int(settings.KEEPALIVE_DWELL_MS), 1500)
+        base_interval = max(settings.KEEPALIVE_INTERVAL, 60)
         n_ok = 0
         keys = [a["key"] for a in settings.ACCOUNTS]
         for key in keys:
             if self._keep_stop.is_set():
                 break
             acc = settings.get_account(key)
+            if not force:
+                acc_interval = self._account_keepalive_interval(acc)
+                if acc_interval > base_interval:
+                    with self._lock:
+                        prev_at = float(self.keep_last_at_by_account.get(key) or 0.0)
+                        prev_ok = bool(self.keep_last_ok.get(key))
+                    if prev_at > 0 and (time.time() - prev_at) < acc_interval:
+                        if prev_ok:
+                            n_ok += 1
+                        continue
             # 多用途账号按用途打开各自业务页续期（如 POP订单店 + 京东联盟：两个页面都访问）
             groups: list[tuple[str, list[str]]] = []
             for p in _account_purpose_order(acc):
@@ -11117,6 +11145,7 @@ class LoginSession:
                 if not has_login(ctx):
                     with self._lock:
                         self.keep_last_ok[key] = False
+                        self.keep_last_at_by_account[key] = time.time()
                     continue
                 # 按用途依次打开业务页并停留，让页面 JS 把三层心跳都发完（模仿京麦）
                 ok_by: dict[str, bool] = {}
@@ -11140,6 +11169,7 @@ class LoginSession:
                 ok = bool(ok_by) and all(ok_by.values())
                 with self._lock:
                     self.keep_last_ok[key] = bool(ok)
+                    self.keep_last_at_by_account[key] = time.time()
                     self.keep_last_requests[key] = seen[:20]
                 if ok:
                     n_ok += 1
@@ -11148,6 +11178,7 @@ class LoginSession:
             except Exception:  # noqa: BLE001  单账号失败不影响其他账号与后续循环
                 with self._lock:
                     self.keep_last_ok[key] = False
+                    self.keep_last_at_by_account[key] = time.time()
                     self.keep_last_requests[key] = seen[:20]
             finally:
                 try:
@@ -11590,6 +11621,9 @@ class LoginSession:
             state_msg = f"已登录（{plabel}{(' · ' + who) if who else ''}）"
             done_msg += f"（账号用途：{plabel}，已同步访问各用途页面）"
         self._set_account_state(account, "logged_in", state_msg)
+        with self._lock:
+            self.keep_last_at_by_account[account] = time.time()
+            self.keep_last_ok[account] = True
         self._set(state="logged_in", message=done_msg, qr_png=None)
 
     def _loop_password(self, account: str, username: str, password: str,
@@ -13017,7 +13051,7 @@ def api_login_keepalive_stop():
 @app.post("/api/login/keepalive/now")
 def api_login_keepalive_now():
     """立刻续一次（不想等下一个周期时用），同步执行、可能耗时数十秒。"""
-    n = _login._keepalive_once()
+    n = _login._keepalive_once(force=True)
     with _login._lock:
         _login.keep_last_at = time.time()
         _login.keep_message = f"手动续期：{n} 个账号会话有效"
@@ -13490,7 +13524,8 @@ def _startup():
     settings.ensure_dirs()
     if settings.KEEPALIVE_ENABLED:
         _login.start_keepalive()
-        print(f"[webapp] 登录态保活已启动：每 {settings.KEEPALIVE_INTERVAL // 60} 分钟续一次会话",
+        print(f"[webapp] 登录态保活已启动：每 {settings.KEEPALIVE_INTERVAL // 60} 分钟续一次会话"
+              f"（POP 账号每 {settings.KEEPALIVE_POP_INTERVAL // 60} 分钟）",
               flush=True)
     if settings.POP_ORDER_ENABLED and settings.order_accounts():
         # 首次部署/缓存为空时，启动后自动补一段历史订单；有缓存时也只回刷最近几天
