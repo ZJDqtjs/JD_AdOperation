@@ -41,6 +41,7 @@ SUITES = [
     ("容器契约（Dockerfile ENV + 目录约定 + 该布局下跑 Web）", "tests/test_container_layout.py"),
     ("扫码登录流程（真实浏览器 + 打桩登录页）", "tests/test_login_flow.py"),
     ("账号密码交互登录（Xvfb 真有头 + CDP 画面/拖拽 + HTTP/WS 双通道）", "tests/test_login_password_live.py"),
+    ("保活在线状态同步、持久化恢复与卡片紧凑展示", "tests/test_keepalive_status.py"),
 ]
 
 FAILS = []

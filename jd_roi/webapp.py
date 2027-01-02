@@ -413,6 +413,24 @@ tbody .det td{background:var(--soft);padding:12px 11px}
 .qrbox img{display:block;max-width:320px;image-rendering:pixelated}
 .warn{background:var(--amberbg);border-left:3px solid var(--amber);padding:12px 16px;
   border-radius:0 var(--r-sm) var(--r-sm) 0;font-size:12.5px;color:var(--amberink);margin:12px 0;line-height:1.75}
+/* 控制台登录状态卡片（紧凑状态点胶囊） */
+.lg-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;line-height:1.2}
+.lg-ratio{font-size:13px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
+.lg-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}
+.lg-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 6px;border-radius:999px;
+  font-size:11.5px;line-height:1.45;background:var(--canvas);border:1px solid var(--hair);
+  color:var(--strong);text-decoration:none;transition:border-color .15s,background .15s;max-width:100%}
+.lg-chip:hover{border-color:var(--primary);text-decoration:none}
+.lg-chip i{width:6px;height:6px;border-radius:50%;flex:none;background:#c2bbb0}
+.lg-chip.ok i{background:var(--green)}
+.lg-chip.bad{border-color:#e8b9b2;background:#fdf2f0;color:var(--red);font-weight:600}
+.lg-chip.bad i{background:var(--red)}
+.lg-chip.warn{border-color:#e3cf9d;background:var(--amberbg);color:var(--amberink)}
+.lg-chip.warn i{background:var(--amber)}
+.lg-chip.more{background:transparent;border-style:dashed;color:var(--muted)}
+.lg-chip.more.bad{border-style:solid;border-color:#e8b9b2;background:#fdf2f0;color:var(--red)}
+.lg-meta{margin-top:8px;font-size:11.5px;color:var(--muted);line-height:1.5}
+.lg-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 details>summary{cursor:pointer}
 """
 
@@ -559,12 +577,12 @@ def dashboard(request: Request):
   </div>
   <div class="kpi">
     <div class="lbl">登录状态</div>
-    <div class="val" style="font-size:17px" id="loginVal"><span class="badge b-idle">未检查</span></div>
-    <div class="sub" id="loginHint">点击「检查登录」确认落盘登录态是否有效</div>
-    <div class="sub" id="keepHint">保活：—</div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
-      <button class="btn sec mini" onclick="checkLogin()">检查登录</button>
-      <button class="btn sec mini" onclick="keepNow()">立即续期</button>
+    <div class="val lg-head" style="font-size:17px" id="loginVal"><span class="badge b-idle">未检查</span></div>
+    <div class="lg-chips" id="loginChips"></div>
+    <div class="lg-meta" id="keepHint">保活状态加载中…</div>
+    <div class="lg-acts">
+      <button class="btn sec mini" onclick="checkLogin()">检查</button>
+      <button class="btn sec mini" onclick="keepNow()">续期</button>
       <a class="btn ghost mini" href="/login">登录 →</a>
     </div>
   </div>
@@ -645,27 +663,75 @@ def dashboard(request: Request):
   </div>
 </div>
 <script>
-function loginBadge(st){{
-  if(st==='logged_in') return ['<span class="badge b-ok">已登录</span>','ok'];
-  if(st==='logged_out') return ['<span class="badge b-bad">未登录</span>','bad'];
-  if(st==='checking') return ['<span class="badge b-warn">检查中…</span>','warn'];
-  if(st==='error') return ['<span class="badge b-bad">检查失败</span>','bad'];
-  return ['<span class="badge b-idle">未检查</span>','idle'];
+function escHtml(s){{
+  return String(s==null?'':s).replace(/[&<>"']/g,function(c){{
+    return ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}})[c];
+  }});
+}}
+function srcLabel(src){{
+  return ({{keepalive:'自动保活', check:'手动检查', login:'刚登录'}})[src] || '';
+}}
+function fmtAgo(ts){{
+  if(!ts) return '—';
+  var s=Math.max(0, Math.floor(Date.now()/1000 - ts));
+  if(s<60) return s+' 秒前';
+  if(s<3600) return Math.floor(s/60)+' 分钟前';
+  if(s<86400) return Math.floor(s/3600)+' 小时前';
+  return Math.floor(s/86400)+' 天前';
 }}
 function renderLogin(j){{
-  var val=document.getElementById('loginVal'), hint=document.getElementById('loginHint');
+  var val=document.getElementById('loginVal'), chips=document.getElementById('loginChips');
   if(!val) return;
   var allAccs=j.accounts||[];
   var accs=allAccs.filter(function(a){{ return a.showInReports !== false; }});
-  var hiddenCnt=allAccs.length - accs.length;
-  var parts=accs.map(function(a){{
-    var b=loginBadge(a.state)[0];
-    return (accs.length>1 ? '<span class="mini" style="color:var(--muted)">'+(a.label||a.key)+' </span>' : '')+b;
+  var hidden=allAccs.filter(function(a){{ return a.showInReports === false; }});
+  var okN=0, badN=0, chkN=0, unkN=0;
+  accs.forEach(function(a){{
+    if(a.state==='logged_in') okN++;
+    else if(a.state==='logged_out'||a.state==='error') badN++;
+    else if(a.state==='checking') chkN++;
+    else unkN++;
   }});
-  if(!accs.length){{ val.innerHTML=loginBadge(j.checkState==='checking'?'checking':'idle')[0]; }}
-  else {{ val.innerHTML=parts.join('　'); }}
-  var baseHint = j.message || (j.checkState==='checking' ? '正在检查登录态…' : '点击「检查登录」确认落盘登录态是否有效');
-  hint.textContent = baseHint + (hiddenCnt > 0 ? ('（已隐藏 ' + hiddenCnt + ' 个非报表账号，见登录页）') : '');
+  var total=accs.length;
+  var head='';
+  if(j.checkState==='checking' || chkN>0){{
+    head='<span class="badge b-warn">检查中</span><span class="lg-ratio">'+okN+'/'+total+'</span>';
+  }} else if(!total){{
+    head='<span class="badge b-idle">无账号</span>';
+  }} else if(badN>0){{
+    head='<span class="badge b-bad">'+badN+' 个掉线</span><span class="lg-ratio">'+okN+'/'+total+' 在线</span>';
+  }} else if(okN===total){{
+    head='<span class="badge b-ok">全部在线</span><span class="lg-ratio">'+okN+'/'+total+'</span>';
+  }} else if(okN>0){{
+    head='<span class="badge b-ok">在线</span><span class="lg-ratio">'+okN+'/'+total+'（'+unkN+' 待确认）</span>';
+  }} else {{
+    head='<span class="badge b-idle">待首次保活</span><span class="lg-ratio">0/'+total+'</span>';
+  }}
+  val.innerHTML=head;
+
+  if(chips){{
+    var html=accs.map(function(a){{
+      var cls=a.state==='logged_in'?'ok':((a.state==='logged_out'||a.state==='error')?'bad':(a.state==='checking'?'warn':''));
+      var tipParts=[a.label||a.key];
+      if(a.message) tipParts.push(a.message);
+      else tipParts.push(a.state==='logged_in'?'已登录':'尚未确认');
+      if(a.source && srcLabel(a.source)) tipParts.push(srcLabel(a.source));
+      if(a.at) tipParts.push(fmtAgo(a.at));
+      return '<a class="lg-chip '+cls+'" href="/login?account='+encodeURIComponent(a.key)+'" title="'+escHtml(tipParts.join(' · '))+'"><i></i>'+escHtml(a.label||a.key)+'</a>';
+    }});
+    if(hidden.length){{
+      var hBad=hidden.filter(function(a){{ return a.state==='logged_out'||a.state==='error'; }});
+      var hOk=hidden.filter(function(a){{ return a.state==='logged_in'; }});
+      var hCls='more'+(hBad.length?' bad':(hOk.length===hidden.length?' ok':''));
+      var hTxt=hBad.length?('+'+hBad.length+' 其余掉线'):(hOk.length===hidden.length?('+'+hidden.length+' 其余在线'):('+'+hidden.length+' 其余'));
+      var hTip=hidden.map(function(a){{
+        return (a.label||a.key)+'：'+(a.state==='logged_in'?'在线':(a.state==='logged_out'?'已掉线':'未确认'))+(a.at?'（'+fmtAgo(a.at)+'）':'');
+      }}).join('；');
+      html.push('<a class="lg-chip '+hCls+'" href="/login" title="'+escHtml(hTip)+'"><i></i>'+escHtml(hTxt)+'</a>');
+    }}
+    chips.innerHTML=html.join('');
+  }}
+  if(j.keepalive) renderKeep(j.keepalive);
 }}
 function loadLogin(){{
   fetch('/api/login/accounts').then(r=>r.json()).then(function(j){{
@@ -674,45 +740,36 @@ function loadLogin(){{
   }}).catch(function(e){{}});
 }}
 function checkLogin(){{
-  var hint=document.getElementById('loginHint');
-  if(hint) hint.textContent='正在检查登录态…（需打开浏览器，约 10~30 秒）';
+  var el=document.getElementById('keepHint');
+  if(el) el.textContent='正在检查全部登录态（约 10~30 秒）…';
   fetch('/api/login/check', {{method:'POST'}}).then(r=>r.json()).then(function(j){{
-    if(!j.ok && hint) hint.textContent = j.error||'检查未能开始';
+    if(!j.ok && el) el.textContent = j.error||'检查未能开始';
     setTimeout(loadLogin, 1500);
-  }}).catch(function(e){{ if(hint) hint.textContent='请求失败 '+e; }});
-}}
-function fmtAgo(ts){{
-  if(!ts) return '—';
-  var s=Math.max(0, Math.floor(Date.now()/1000 - ts));
-  if(s<60) return s+' 秒前';
-  if(s<3600) return Math.floor(s/60)+' 分钟前';
-  return Math.floor(s/3600)+' 小时前';
+  }}).catch(function(e){{ if(el) el.textContent='请求失败 '+e; }});
 }}
 function renderKeep(j){{
   var el=document.getElementById('keepHint');
   if(!el) return;
-  if(!j.enabled){{ el.textContent='保活：已关闭（JD_KEEPALIVE=0）'; return; }}
+  if(!j.enabled){{ el.textContent='自动保活已关闭（JD_KEEPALIVE=0）'; return; }}
   var mins=Math.round((j.intervalSec||0)/60);
   var popMins=Math.round((j.popIntervalSec||0)/60);
-  var st={{running:'运行中', stopped:'已停止', error:'异常'}}[j.state]||j.state;
-  el.textContent='保活：'+st+' · 每 '+mins+' 分钟自动续期'
-    + (popMins>mins? '（POP 每 '+popMins+' 分钟）':'')
-    + ' · 上次 '+fmtAgo(j.lastAt)
-    + (j.count? ' · 已续 '+j.count+' 次':'');
+  var st={{running:'自动保活', stopped:'保活已停', error:'保活异常'}}[j.state]||'保活';
+  var freq='每'+mins+'分'+(popMins>mins?('/POP '+Math.round(popMins/60)+'小时'):'');
+  var ago=j.lastAt ? ('上次 '+fmtAgo(j.lastAt)) : '等待首次保活';
+  el.textContent=st+' · '+ago+'（'+freq+'）';
 }}
 function loadKeep(){{
   fetch('/api/login/keepalive').then(r=>r.json()).then(renderKeep).catch(function(e){{}});
 }}
 function keepNow(){{
   var el=document.getElementById('keepHint');
-  if(el) el.textContent='正在续期…（需打开浏览器，约 10~40 秒）';
+  if(el) el.textContent='正在发包续期并确认在线状态…';
   fetch('/api/login/keepalive/now', {{method:'POST'}}).then(r=>r.json()).then(function(j){{
     renderKeep(j); loadLogin();
   }}).catch(function(e){{ if(el) el.textContent='续期失败 '+e; }});
 }}
 loadLogin();
-loadKeep();
-setInterval(loadKeep, 30000);
+setInterval(function(){{ if(!document.hidden) loadLogin(); }}, 30000);
 function doRun(force, s, e){{
   var qs = new URLSearchParams();
   qs.set('start', s || document.getElementById('runStart').value);
@@ -10877,6 +10934,96 @@ class LoginSession:
         # 按账号 Profile 锁管理器：同一个 user_data_dir 严格串行，不同账号可并发
         # （登录/检查/保活/抓取/查价/团长/POP 全部共用这一个全局管理器）
         self._profile_lock = profile_lock.MANAGER
+        # 启动时恢复上次持久化的账号在线状态（不存任何 Cookie/凭据），避免重启后满屏「未检查」
+        self._load_status_cache()
+
+    @staticmethod
+    def _status_cache_path() -> Path:
+        return Path(settings.DATA_DIR) / "login_status.json"
+
+    def _load_status_cache(self) -> None:
+        p = self._status_cache_path()
+        try:
+            if not p.exists():
+                return
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(data, dict):
+            return
+        raw_accs = data.get("accounts") or {}
+        raw_at = data.get("keepLastAt") or {}
+        raw_ok = data.get("keepLastOk") or {}
+        with self._lock:
+            if isinstance(raw_accs, dict):
+                for k, v in raw_accs.items():
+                    if not isinstance(v, dict):
+                        continue
+                    st = str(v.get("state") or "")
+                    if st not in ("logged_in", "logged_out", "error"):
+                        continue
+                    self.accounts_state[str(k)] = {
+                        "state": st,
+                        "message": str(v.get("message") or ""),
+                        "at": float(v.get("at") or 0.0),
+                        "source": str(v.get("source") or "keepalive"),
+                    }
+            if isinstance(raw_at, dict):
+                for k, ts in raw_at.items():
+                    try:
+                        val = float(ts or 0.0)
+                        if val > 0:
+                            self.keep_last_at_by_account[str(k)] = val
+                    except (TypeError, ValueError):
+                        pass
+            if isinstance(raw_ok, dict):
+                for k, ok in raw_ok.items():
+                    self.keep_last_ok[str(k)] = bool(ok)
+            try:
+                last_at = float(data.get("keepLastAtGlobal") or 0.0)
+                if last_at > 0:
+                    self.keep_last_at = last_at
+            except (TypeError, ValueError):
+                pass
+
+    def _save_status_cache(self) -> None:
+        p = self._status_cache_path()
+        with self._lock:
+            accs = {}
+            for k, v in self.accounts_state.items():
+                st = str(v.get("state") or "")
+                if st not in ("logged_in", "logged_out", "error"):
+                    continue
+                accs[k] = {
+                    "state": st,
+                    "message": str(v.get("message") or ""),
+                    "at": float(v.get("at") or 0.0),
+                    "source": str(v.get("source") or "check"),
+                }
+            payload = {
+                "version": 1,
+                "updatedAt": time.time(),
+                "keepLastAtGlobal": float(self.keep_last_at or 0.0),
+                "accounts": accs,
+                "keepLastAt": {k: float(v) for k, v in self.keep_last_at_by_account.items() if v},
+                "keepLastOk": {k: bool(v) for k, v in self.keep_last_ok.items()},
+            }
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def forget_account(self, key: str) -> None:
+        """账号删除后同步清理内存与落盘的在线状态记录。"""
+        with self._lock:
+            self.accounts_state.pop(key, None)
+            self.keep_last_at_by_account.pop(key, None)
+            self.keep_last_ok.pop(key, None)
+            self.keep_last_requests.pop(key, None)
+        self._save_status_cache()
 
     def snapshot(self) -> dict:
         live = self._live.snapshot()
@@ -10912,9 +11059,17 @@ class LoginSession:
             self.__dict__.update(kv)
             self.check_updated_at = time.time()
 
-    def _set_account_state(self, key: str, state: str, message: str) -> None:
+    def _set_account_state(self, key: str, state: str, message: str,
+                           source: str = "check", *, persist: bool = True) -> None:
         with self._lock:
-            self.accounts_state[key] = {"state": state, "message": message, "at": time.time()}
+            self.accounts_state[key] = {
+                "state": state,
+                "message": message,
+                "at": time.time(),
+                "source": source,
+            }
+        if persist and state != "checking":
+            self._save_status_cache()
 
     def start_check(self, account: str | None = None, force: bool = False) -> bool:
         """检查落盘登录态是否仍然有效（真实请求京准通接口，不是只看内存状态）。"""
@@ -10941,7 +11096,7 @@ class LoginSession:
             for key in keys:
                 if self._check_stop.is_set():
                     break
-                self._set_account_state(key, "checking", "检查中…")
+                self._set_account_state(key, "checking", "检查中…", source="check", persist=False)
                 # 按账号加锁，避免与保活/登录/抓取抢同一个 Profile（不同账号互不阻塞）
                 if not self._profile_lock.acquire(account=key, timeout=180, name="login-check"):
                     self._set_account_state(key, "error", self._profile_lock.busy_reason(key))
@@ -11082,6 +11237,10 @@ class LoginSession:
                 self.keep_count += 1
                 self.keep_last_at = time.time()
                 self.keep_message = f"最近一次保活：{n_ok} 个账号会话有效"
+                if self.check_state != "checking":
+                    self.check_message = f"自动保活已确认：{n_ok}/{len(settings.ACCOUNTS)} 个账号在线"
+                    self.check_updated_at = self.keep_last_at
+            self._save_status_cache()
             wait = interval + random.randint(0, jitter) if jitter else interval
             if self._keep_stop.wait(wait):
                 break
@@ -11108,8 +11267,8 @@ class LoginSession:
         便于在控制台确认模仿是否生效。
         """
         from . import config
-        from .browser import (has_login, launch_persistent, pop_session_ok,
-                              session_ok, union_session_ok)
+        from .browser import (has_login, jd_cookie_pin, launch_persistent,
+                              pop_session_ok, session_ok, union_session_ok)
         pages = self._keepalive_pages()
         dwell = max(int(settings.KEEPALIVE_DWELL_MS), 1500)
         base_interval = max(settings.KEEPALIVE_INTERVAL, 60)
@@ -11144,10 +11303,12 @@ class LoginSession:
             if busy:
                 time.sleep(2)
                 continue
-            # 按账号加锁，避免与「检查登录 / 导出 / 抓取」抢同一个 user_data_dir
+            # 按账号加锁，避免与「检查登录 / 导出 / 抓取」抢同一个 user_data_dir；
+            # 若正被抓取任务占用，保留上一次已知状态，不误判为掉线。
             if not self._profile_lock.acquire(account=key, timeout=120, name="keepalive"):
                 with self._lock:
-                    self.keep_last_ok[key] = False
+                    if self.keep_last_ok.get(key):
+                        n_ok += 1
                 continue
             pw = ctx = None
             seen = []          # 本次观察到的保活类请求
@@ -11169,9 +11330,14 @@ class LoginSession:
                     with self._lock:
                         self.keep_last_ok[key] = False
                         self.keep_last_at_by_account[key] = time.time()
+                    self._set_account_state(
+                        key, "logged_out", "未登录：Profile 里没有登录票据", source="keepalive")
                     continue
-                # 按用途依次打开业务页并停留，让页面 JS 把三层心跳都发完（模仿京麦）
+                # 按用途依次打开业务页并停留，让页面 JS 把三层心跳都发完（模仿京麦），
+                # 同时顺带把各用途的真实在线情况同步回 accounts_state，免去人工重复点「检查」。
                 ok_by: dict[str, bool] = {}
+                notes: list[str] = []
+                bad: list[str] = []
                 for p, urls in groups:
                     if self._keep_stop.is_set():
                         break
@@ -11184,25 +11350,53 @@ class LoginSession:
                         except Exception:  # noqa: BLE001  单页失败不影响整体
                             pass
                     if p == "union":
-                        ok_by[p] = union_session_ok(ctx, page)
+                        u_ok = union_session_ok(ctx, page)
+                        ok_by[p] = u_ok
+                        if u_ok:
+                            who = jd_cookie_pin(ctx)
+                            notes.append(f"京东联盟{(' · ' + who) if who else ''}")
+                        else:
+                            bad.append("京东联盟")
                     elif p == "pop":
-                        ok_by[p] = pop_session_ok(ctx, page)
+                        p_ok = pop_session_ok(ctx, page)
+                        ok_by[p] = p_ok
+                        if p_ok:
+                            notes.append("商家后台订单")
+                        else:
+                            bad.append("POP订单店")
                     else:
-                        ok_by[p] = session_ok(page)
+                        j_ok = session_ok(page)
+                        ok_by[p] = j_ok
+                        if j_ok:
+                            notes.append("京准通")
+                            _autofill_account_id(page, key)
+                        else:
+                            bad.append("京准通")
                 ok = bool(ok_by) and all(ok_by.values())
+                now_ts = time.time()
                 with self._lock:
                     self.keep_last_ok[key] = bool(ok)
-                    self.keep_last_at_by_account[key] = time.time()
+                    self.keep_last_at_by_account[key] = now_ts
                     self.keep_last_requests[key] = seen[:20]
                 if ok:
                     n_ok += 1
+                    self._set_account_state(
+                        key, "logged_in", "已登录（" + " / ".join(notes) + "）", source="keepalive")
                     if settings.KEEPALIVE_EXPORT_STATE:
                         self._save_state_snapshot(ctx, key)
-            except Exception:  # noqa: BLE001  单账号失败不影响其他账号与后续循环
+                elif not self._keep_stop.is_set():
+                    self._set_account_state(
+                        key, "logged_out",
+                        "登录态已失效：" + "、".join(bad or ["会话"]) + " 未登录，需要重新登录",
+                        source="keepalive",
+                    )
+            except Exception as exc:  # noqa: BLE001  单账号失败不影响其他账号与后续循环
                 with self._lock:
                     self.keep_last_ok[key] = False
                     self.keep_last_at_by_account[key] = time.time()
                     self.keep_last_requests[key] = seen[:20]
+                self._set_account_state(
+                    key, "error", f"保活检查异常：{type(exc).__name__}", source="keepalive")
             finally:
                 try:
                     ctx and ctx.close()
@@ -11553,10 +11747,10 @@ class LoginSession:
         if multi:
             state_msg = f"已登录（{plabel}{(' · ' + who) if who else ''}）"
             done_msg += f"（账号用途：{plabel}，已同步访问各用途页面）"
-        self._set_account_state(account, "logged_in", state_msg)
         with self._lock:
             self.keep_last_at_by_account[account] = time.time()
             self.keep_last_ok[account] = True
+        self._set_account_state(account, "logged_in", state_msg, source="login")
         self._live.deactivate()
         self._set(state="logged_in", _has_creds=False, message=done_msg, qr_png=None)
 
@@ -12026,6 +12220,13 @@ LOGIN_CSS = DASH_CSS + """
 /* 表格行内控件 */
 .acc-name{font-weight:600;color:var(--ink);font-size:14px}
 .acc-key{font-size:11.5px;color:var(--muted2);font-family:var(--mono);margin-top:2px}
+.st-meta{font-size:11.5px;color:var(--muted);margin-top:3px;line-height:1.45}
+.st-meta.bad{color:var(--red)}
+.st-meta.stale{color:var(--amberink)}
+.keep-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  font-size:12px;color:var(--body);background:var(--soft);border:1px solid var(--hair);white-space:nowrap}
+.keep-pill i{width:7px;height:7px;border-radius:50%;background:var(--green);flex:none}
+.keep-pill.off i{background:#c2bbb0}
 .acc-row-hidden td{opacity:.78}
 .acc-row-hidden:hover td{opacity:1}
 .type-sel{padding:5px 8px;border-radius:var(--r-sm);border:1px solid var(--hair);font-size:12px;
@@ -12074,8 +12275,9 @@ LOGIN_CSS = DASH_CSS + """
 
 LOGIN_ACC_JS = r"""
 (function(){
-  var ST_LBL = {logged_in:'已登录', logged_out:'未登录', checking:'检查中…', error:'异常', unknown:'未检查'};
+  var ST_LBL = {logged_in:'已登录', logged_out:'已掉线', checking:'检查中…', error:'异常', unknown:'未检查'};
   var ST_CLS = {logged_in:'b-ok', logged_out:'b-bad', checking:'b-warn', error:'b-bad', unknown:'b-idle'};
+  var SRC_LBL = {keepalive:'自动保活', check:'手动检查', login:'刚登录'};
   var TYPE_LBL = {jzt:'京准通商家', pop:'POP订单店', union:'普通京东/联盟'};
   var TYPE_CLS = {jzt:'b-info', pop:'b-warn', union:'b-vio'};
   var PURP_LBL = {jzt:'京准通', pop:'POP订单店', union:'京东联盟'};
@@ -12172,6 +12374,31 @@ LOGIN_ACC_JS = r"""
     if($('tblCounter')) $('tblCounter').textContent = '控制台/报表展示 ' + shown + ' / ' + total;
   }
 
+  function fmtAgo(ts){
+    if(!ts) return '';
+    var s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if(s < 60) return s + ' 秒前';
+    if(s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if(s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+  function renderKeepPill(k){
+    var el = $('loginKeepPill');
+    if(!el || !k) return;
+    if(!k.enabled){
+      el.className = 'keep-pill off';
+      el.innerHTML = '<i></i>保活已关闭';
+      return;
+    }
+    var running = (k.state === 'running');
+    el.className = 'keep-pill' + (running ? '' : ' off');
+    var mins = Math.round((k.intervalSec || 0) / 60);
+    var ago = k.lastAt ? fmtAgo(k.lastAt) : '等待首次';
+    el.innerHTML = '<i></i>' + (running ? '自动保活' : '保活未跑') + ' · ' + esc(ago);
+    var popMins = Math.round((k.popIntervalSec || 0) / 60);
+    el.title = '每 ' + mins + ' 分钟自动发包续期并更新在线状态'
+      + (popMins > mins ? ('（POP 账号每 ' + Math.round(popMins / 60) + ' 小时）') : '');
+  }
   function renderTable(){
     var list = ACCOUNTS.filter(function(a){
       if(FILTER === 'shown') return !!a.show_in_reports;
@@ -12183,8 +12410,31 @@ LOGIN_ACC_JS = r"""
       var stBadge = '<span class="badge ' + (ST_CLS[a.state] || 'b-idle') + '">'
                   + (ST_LBL[a.state] || a.state) + '</span>';
       var mainBadge = a.isMain ? ' <span class="badge b-warn">主账号</span>' : '';
-      var msg = a.message ? '<div class="acc-key" style="font-family:var(--sans);margin-top:3px">' + esc(a.message) + '</div>'
-              : (!a.profileExists ? '<div class="acc-key" style="font-family:var(--sans);margin-top:3px">还没登录过</div>' : '');
+      var metaText = '', metaCls = 'st-meta', metaTip = a.message || '';
+      var srcTxt = SRC_LBL[a.source] || '';
+      var agoTxt = fmtAgo(a.at);
+      if(a.state === 'logged_in'){
+        var psParts = [];
+        if(srcTxt) psParts.push(srcTxt);
+        if(agoTxt) psParts.push(agoTxt);
+        if(a.stale){ psParts.push('较久未确认'); metaCls = 'st-meta stale'; }
+        metaText = psParts.join(' · ') || a.message || '';
+      } else if(a.state === 'logged_out' || a.state === 'error'){
+        metaCls = 'st-meta bad';
+        var shortMsg = (a.message || '')
+          .replace(/^登录态已失效：/, '')
+          .replace(/，需要重新登录$/, '')
+          .replace(/^未登录：Profile 里没有登录票据$/, '无登录票据');
+        metaText = [shortMsg, srcTxt, agoTxt].filter(Boolean).join(' · ');
+      } else if(a.state === 'checking'){
+        metaText = '正在请求服务端校验…';
+      } else if(!a.profileExists){
+        metaText = '还没登录过';
+      } else {
+        var mins = Math.round((a.keepaliveIntervalSec || 1200) / 60);
+        metaText = '等待自动保活（每 ' + (mins >= 60 ? (Math.round(mins / 60) + ' 小时') : (mins + ' 分钟')) + '）';
+      }
+      var msg = metaText ? '<div class="' + metaCls + '" title="' + esc(metaTip || metaText) + '">' + esc(metaText) + '</div>' : '';
 
       var ps = accPurposes(a);
       var hasJzt = ps.indexOf('jzt') >= 0;
@@ -12250,11 +12500,27 @@ LOGIN_ACC_JS = r"""
       syncSelects(preferKey);
       updateSummary();
       renderTable();
+      if(j.keepalive) renderKeepPill(j.keepalive);
       if(j.checkState === 'checking'){
         clearTimeout(CHECK_TIMER);
         CHECK_TIMER = setTimeout(function(){ loadAccounts(); }, 2500);
       }
     }).catch(function(){});
+  }
+  function keepNowLogin(){
+    var btn = $('loginKeepBtn');
+    if(btn) btn.disabled = true;
+    tip('正在执行一次全量保活并更新各账号在线状态（约 15~45 秒）…');
+    post('/api/login/keepalive/now').then(function(j){
+      if(btn) btn.disabled = false;
+      if(!j.ok){ tip('保活失败：' + (j.error || ''), 'bad'); return; }
+      tip('保活完成：' + (j.alive || 0) + ' 个账号在线', 'ok');
+      renderKeepPill(j);
+      loadAccounts();
+    }).catch(function(e){
+      if(btn) btn.disabled = false;
+      tip('保活请求失败：' + e, 'bad');
+    });
   }
 
   function updateAccount(key, patch, okText){
@@ -12908,6 +13174,7 @@ LOGIN_ACC_JS = r"""
   window.sendQuickText = sendQuickText;
   window.sendSpecialKey = sendSpecialKey;
   window.checkAllLogin = function(){ checkAccounts(''); };
+  window.keepNowLogin = keepNowLogin;
   window.LOGIN_UI = {LIVE: LIVE, switchTab: switchTab, startLogin: startLogin, startPwdLogin: startPwdLogin};
 
   $('acc').addEventListener('change', function(){
@@ -13028,6 +13295,7 @@ LOGIN_ACC_JS = r"""
   syncNewAccFields();
   loadAccounts(INIT_ACC);
   poll();
+  setInterval(function(){ if(!document.hidden) loadAccounts(); }, 30000);
 })();
 """
 
@@ -13167,6 +13435,8 @@ def login_page(request: Request):
   <div class="sec-head">
     <h2>账号管理与报表展示 <span class="tagline" id="tblCounter">控制台/报表展示 {shown_cnt} / {total_cnt}</span></h2>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span class="keep-pill off" id="loginKeepPill"><i></i>保活：—</span>
+      <button type="button" class="btn ghost mini" id="loginKeepBtn" onclick="keepNowLogin()">立即保活</button>
       <div class="filter-chips">
         <button type="button" class="fchip on" data-filter="all">全部</button>
         <button type="button" class="fchip" data-filter="shown">控制台展示中</button>
@@ -13269,32 +13539,36 @@ def api_login_check(account: str | None = None, force: int = 0):
 
 @app.get("/api/login/accounts")
 def api_login_accounts():
-    """各账号的落盘登录态快照。"""
+    """各账号的落盘登录态快照（整合自动保活 / 手动检查 / 刚登录结果）。"""
     snap = _login.accounts_snapshot()
-    by_key = {a["key"]: a for a in settings.ACCOUNTS}
+    states = snap.get("accounts") or {}
+    now = time.time()
     ordered = []
     seen = set()
     for a in settings.ACCOUNTS:
         k = a["key"]
-        if k in snap["accounts"]:
-            v = snap["accounts"][k]
-            ordered.append(dict(
-                v, key=k, label=a.get("label") or k,
-                loginType=settings.account_login_type(a),
-                purposes=settings.account_purposes(a),
-                showInReports=settings.is_report_account(a),
-            ))
-            seen.add(k)
-    for k, v in snap["accounts"].items():
-        if k not in seen:
-            a = by_key.get(k) or {}
-            ordered.append(dict(
-                v, key=k, label=a.get("label") or k,
-                loginType=settings.account_login_type(a) if a else "jzt",
-                purposes=settings.account_purposes(a) if a else [],
-                showInReports=settings.is_report_account(a) if a else True,
-            ))
+        v = states.get(k) or {}
+        at = float(v.get("at") or 0.0)
+        interval = _login._account_keepalive_interval(a)
+        stale = bool(at > 0 and (now - at) > max(interval * 2.5, 3600))
+        prof = Path(a.get("user_data_dir") or "")
+        ordered.append({
+            "key": k,
+            "label": a.get("label") or k,
+            "state": v.get("state") or "unknown",
+            "message": v.get("message") or "",
+            "at": at,
+            "source": v.get("source") or "",
+            "stale": stale,
+            "keepaliveIntervalSec": interval,
+            "profileExists": bool(prof and prof.exists()),
+            "loginType": settings.account_login_type(a),
+            "purposes": settings.account_purposes(a),
+            "showInReports": settings.is_report_account(a),
+        })
+        seen.add(k)
     snap["accounts"] = ordered
+    snap["keepalive"] = _login.keepalive_snapshot()
     return {"ok": True, **snap}
 
 
@@ -13315,6 +13589,9 @@ def _serialize_account(a: dict, states: dict | None = None) -> dict:
     prof = Path(a.get("user_data_dir") or "")
     lt = settings.account_login_type(a)
     ps = settings.account_purposes(a)
+    at = float(st.get("at") or 0.0)
+    interval = _login._account_keepalive_interval(a)
+    stale = bool(at > 0 and (time.time() - at) > max(interval * 2.5, 3600))
     return {
         "key": a["key"],
         "label": a.get("label") or a["key"],
@@ -13329,18 +13606,23 @@ def _serialize_account(a: dict, states: dict | None = None) -> dict:
         "profileExists": bool(prof and prof.exists()),
         "state": st.get("state") or "unknown",
         "message": st.get("message") or "",
+        "at": at,
+        "source": st.get("source") or "",
+        "stale": stale,
+        "keepaliveIntervalSec": interval,
     }
 
 
 @app.get("/api/accounts")
 def api_accounts():
-    """账号列表（含登录态快照、账号类型、控制台报表展示开关），供登录页的账号管理表格使用。"""
+    """账号列表（含登录态快照、保活状态、账号类型、控制台报表展示开关），供登录页表格使用。"""
     snap = _login.accounts_snapshot()
     states = _account_state_map()
     out = [_serialize_account(a, states) for a in settings.ACCOUNTS]
     return {"ok": True, "accounts": out, "main": settings.MAIN_ACCOUNT,
             "checkState": snap.get("checkState") or "idle",
             "checkMessage": snap.get("message") or "",
+            "keepalive": _login.keepalive_snapshot(),
             "file": str(settings.ACCOUNTS_FILE)}
 
 
@@ -13477,6 +13759,7 @@ def api_accounts_delete(key: str = "", remove_profile: int = 0):
         settings.delete_account(key)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
+    _login.forget_account(key)
 
     removed = False
     if remove_profile:
@@ -13563,6 +13846,10 @@ def api_login_keepalive_now():
     with _login._lock:
         _login.keep_last_at = time.time()
         _login.keep_message = f"手动续期：{n} 个账号会话有效"
+        if _login.check_state != "checking":
+            _login.check_message = f"手动续期已确认：{n}/{len(settings.ACCOUNTS)} 个账号在线"
+            _login.check_updated_at = _login.keep_last_at
+    _login._save_status_cache()
     return {"ok": True, "alive": n, **_login.keepalive_snapshot()}
 
 
