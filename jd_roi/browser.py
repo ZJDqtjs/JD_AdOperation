@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from pathlib import Path
@@ -140,6 +141,12 @@ def launch_persistent(headless: bool | None = None, account: str | None = None):
                 "Sec-CH-UA": ", ".join(f'"{b["brand"]}";v="{b["version"]}"'
                                        for b in fp["brands"]),
             }
+    launch_args = ["--disable-blink-features=AutomationControlled"]
+    if not headless:
+        # 容器内以 root 跑有头 Chromium（Xvfb）时需关闭 sandbox，并把窗口对齐到虚拟屏左上角
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            launch_args.append("--no-sandbox")
+        launch_args.extend(["--window-position=0,0", "--window-size=1280,860"])
     context = pw.chromium.launch_persistent_context(
         user_data_dir=str(user_data_dir),
         headless=headless,
@@ -148,7 +155,7 @@ def launch_persistent(headless: bool | None = None, account: str | None = None):
         # 容器里 TZ 已是 Asia/Shanghai，但浏览器上下文时区默认跟随系统，
         # 可能变成 Etc/GMT-8 这种异常名字，显式钉死更稳
         timezone_id=settings.TZ,
-        args=["--disable-blink-features=AutomationControlled"],
+        args=launch_args,
         **extra,
     )
     if headless and _FP_CACHE.get("brands"):

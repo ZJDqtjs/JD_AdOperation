@@ -43,12 +43,18 @@ API：
     POST /api/tasks/{id}/rerun  按原参数重跑
     POST /api/tasks/clear       清空历史任务
     POST /api/login/start       开始扫码登录
+    POST /api/login/password    账号密码 / 交互式浏览器登录（容器内 Xvfb + CDP 画面中继）
     GET  /api/login/qr          登录二维码 PNG
+    GET  /api/login/screen      交互式登录实时画面 JPEG（HTTP 长轮询，兼容 nginx 反代）
+    POST /api/login/input       交互式登录鼠标拖拽与键盘输入转发
+    POST /api/login/action      交互式登录快捷操作（刷新 / 重填 / 切密码框）
+    WS   /api/login/live        交互式登录 WebSocket 实时画面与输入通道
     GET  /api/login/status      登录状态
     POST /api/login/cancel      取消登录
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import html
 import io
@@ -59,14 +65,14 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
                                RedirectResponse, Response, StreamingResponse)
 
 from . import (activity, activity_ui, aijobs, ai_page, analyze2, analyze_ai, cashflow, compete, config,
-               dailystore as ds, gmv_spend, industry, itemprobe, llm, maobao, mc_compete, mc_compete_ui,
-               midmonth, mobile_api, paycomm, plan_review, pop_orders, pricewatch, profile_lock, profit,
-               report2, scrape_day, settings, unionprice, vs)
+               dailystore as ds, gmv_spend, industry, itemprobe, llm, login_live, maobao, mc_compete,
+               mc_compete_ui, midmonth, mobile_api, paycomm, plan_review, pop_orders, pricewatch,
+               profile_lock, profit, report2, scrape_day, settings, unionprice, vs)
 
 settings.ensure_dirs()
 app = FastAPI(title="京东广告运营分析服务", docs_url="/api/docs", redoc_url=None)
@@ -10841,6 +10847,7 @@ class LoginSession:
         self._stop = threading.Event()
         self._thread = None
         self.state = "idle"
+        self.mode = ""                    # qr | password | ""
         self.account = None
         self.login_type = "jzt"
         self.error = None
@@ -10848,6 +10855,8 @@ class LoginSession:
         self.qr_at = 0.0
         self.message = ""
         self.updated_at = 0.0
+        self._has_creds = False
+        self._live = login_live.LiveBridge()
         # 登录态检查（落盘 Profile 的真实状态，与控制台展示 / 登录流程状态相互独立）
         self._check_thread = None
         self._check_stop = threading.Event()
@@ -10870,12 +10879,26 @@ class LoginSession:
         self._profile_lock = profile_lock.MANAGER
 
     def snapshot(self) -> dict:
+        live = self._live.snapshot()
         with self._lock:
-            return {"state": self.state, "account": self.account,
+            return {"state": self.state, "mode": self.mode, "account": self.account,
                     "loginType": self.login_type, "error": self.error,
                     "hasQr": self.qr_png is not None, "qrAt": self.qr_at,
+                    "hasCreds": bool(self._has_creds and live.get("liveActive")),
                     "message": self.message, "updatedAt": self.updated_at,
-                    "qrUrl": "/api/login/qr"}
+                    "qrUrl": "/api/login/qr", **live}
+
+    def wait_live_frame(self, since_seq: int = 0, timeout: float = 1.2):
+        return self._live.wait_frame(since_seq=since_seq, timeout=timeout)
+
+    def enqueue_live_input(self, events) -> int:
+        return self._live.enqueue(events)
+
+    def trigger_live_action(self, action: str) -> bool:
+        act = str(action or "").strip().lower()
+        if act not in ("reload", "refill", "switch_pwd"):
+            return False
+        return self._live.enqueue({"type": act}) > 0
 
     def accounts_snapshot(self) -> dict:
         """落盘登录态的真实快照（按账号），供控制台展示。"""
@@ -11115,9 +11138,9 @@ class LoginSession:
                     groups.append(("pop", [pop_orders.ORDER_PAGE_URL]))
                 else:
                     groups.append(("jzt", list(pages)))
-            # 如果正在给同一个账号跑登录流程（扫码/密码），跳过这个账号，其它账号照常保活
+            # 如果正在给同一个账号跑登录流程（扫码/密码/人工验证），跳过这个账号，其它账号照常保活
             with self._lock:
-                busy = self.state in ("starting", "waiting") and self.account == key
+                busy = self.state in ("starting", "waiting", "need_verify") and self.account == key
             if busy:
                 time.sleep(2)
                 continue
@@ -11288,7 +11311,7 @@ class LoginSession:
     def start(self, account: str | None = None, replace: bool = False,
               login_type: str | None = None) -> bool:
         with self._lock:
-            if self.state in ("starting", "waiting") and not replace:
+            if self.state in ("starting", "waiting", "need_verify") and not replace:
                 return False
         if replace:
             self._join_previous()
@@ -11296,6 +11319,8 @@ class LoginSession:
         mode = self._resolve_login_type(acc_key, login_type)
         with self._lock:
             self.state = "starting"
+            self.mode = "qr"
+            self._has_creds = False
             self.error = None
             self.qr_png = None
             self.login_type = mode
@@ -11308,23 +11333,28 @@ class LoginSession:
         self._thread.start()
         return True
 
-    def start_password(self, account: str | None, username: str, password: str,
+    def start_password(self, account: str | None, username: str = "", password: str = "",
                        show_window: bool = True, replace: bool = False,
                        login_type: str | None = None) -> bool:
-        """账号密码登录：凭据只在内存里传给后台线程，不落盘、不写日志。"""
+        """账号密码 / 交互式浏览器登录：凭据只在内存里传给后台线程，不落盘、不写日志。"""
         with self._lock:
-            if self.state in ("starting", "waiting") and not replace:
+            if self.state in ("starting", "waiting", "need_verify") and not replace:
                 return False
         if replace:
             self._join_previous()
         acc_key = account or settings.MAIN_ACCOUNT
         mode = self._resolve_login_type(acc_key, login_type)
+        has_creds = bool(username and password)
         with self._lock:
             self.state = "starting"
+            self.mode = "password"
+            self._has_creds = has_creds
             self.error = None
             self.qr_png = None
             self.login_type = mode
-            self.message = (f"正在用账号密码登录（{settings.LOGIN_TYPE_LABELS.get(mode, '京东')}）…")
+            label = settings.LOGIN_TYPE_LABELS.get(mode, "京东")
+            self.message = (f"正在启动实时浏览器并准备账号密码登录（{label}）…" if has_creds
+                            else f"正在启动实时浏览器（{label}）…")
             self.account = acc_key
             self.updated_at = time.time()
         self._stop.clear()
@@ -11337,7 +11367,8 @@ class LoginSession:
 
     def cancel(self) -> None:
         self._stop.set()
-        self._set(state="idle", message="已取消")
+        self._live.deactivate()
+        self._set(state="idle", mode="", _has_creds=False, message="已取消", qr_png=None)
 
     # 京麦/京东商家登录页：右上角 .scan-login 图标切到扫码模式，二维码多在 .qrcode 里；
     # 京东个人通用登录页（passport.jd.com/new/login.aspx）：首屏直接展示 #passport-main-qrcode-img
@@ -11440,104 +11471,6 @@ class LoginSession:
                         continue
         self._shot(page)
 
-    # ---- 账号密码登录：京东 passport 的表单 id 随版本/域名略有差异，按顺序探测 ----
-    _PWD_TAB_TEXTS = ("账户登录", "账号登录", "密码登录", "帐号登录", "普通登录")
-    _USER_SELECTORS = ("#loginname", "input[name='loginname']", "#username",
-                       "input[name='username']", "input[name='loginName']",
-                       "input[name='mobile']", "input[type='text']", "input[type='tel']")
-    _PWD_SELECTORS = ("#nloginpwd", "input[name='nloginpwd']", "input[name='password']",
-                      "#password", "input[type='password']")
-    _SUBMIT_SELECTORS = ("#loginsubmit", "button[type='submit']", ".login-btn",
-                         "a[class*='login-btn']", ".submit-btn", ".btn-login")
-
-    def _click_text(self, page, texts) -> bool:
-        """按可见文本点击（标签页/提交按钮的文案兜底）。"""
-        js = """(texts) => {
-          const els = Array.from(document.querySelectorAll('a,button,div,span,li,p'));
-          for (const t of texts) {
-            for (const el of els) {
-              const s = (el.textContent || '').trim();
-              if (s === t && el.offsetParent !== null) { el.click(); return t; }
-            }
-          }
-          return null;
-        }"""
-        try:
-            return bool(page.evaluate(js, list(texts)))
-        except Exception:  # noqa: BLE001
-            return False
-
-    def _enter_password_mode(self, page) -> bool:
-        """切到「账号/密码登录」标签（默认可能是扫码标签）。"""
-        return self._click_text(page, self._PWD_TAB_TEXTS)
-
-    def _visible(self, page, selectors):
-        for sel in selectors:
-            try:
-                el = page.query_selector(sel)
-                if el and el.is_visible():
-                    return el
-            except Exception:  # noqa: BLE001
-                continue
-        return None
-
-    def _agree(self, page) -> None:
-        """勾选「同意协议」类复选框，否则部分登录页不允许提交。"""
-        js = """() => {
-          const cbs = Array.from(document.querySelectorAll("input[type='checkbox']"));
-          for (const cb of cbs) {
-            const lab = ((cb.closest('label') || cb.parentElement || {}).textContent || '');
-            if (/协议|同意|已阅读/.test(lab) && !cb.checked) { cb.click(); return true; }
-          }
-          return false;
-        }"""
-        try:
-            page.evaluate(js)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _fill_credentials(self, page, username: str, password: str) -> bool:
-        user = self._visible(page, self._USER_SELECTORS)
-        if user is None:
-            return False
-        try:
-            user.click(timeout=2000)
-            user.fill(username)
-        except Exception:  # noqa: BLE001
-            return False
-        pwd = self._visible(page, self._PWD_SELECTORS)
-        if pwd is None:
-            # 分步登录：先填账号 → 下一步 → 密码框出现在下一页
-            self._submit(page)
-            page.wait_for_timeout(2500)
-            pwd = self._visible(page, self._PWD_SELECTORS)
-        if pwd is None:
-            return False
-        try:
-            pwd.click(timeout=2000)
-            pwd.fill(password)
-        except Exception:  # noqa: BLE001
-            return False
-        return True
-
-    def _submit(self, page) -> bool:
-        for sel in self._SUBMIT_SELECTORS:
-            try:
-                el = page.query_selector(sel)
-                if el and el.is_visible():
-                    el.click(timeout=3000)
-                    return True
-            except Exception:  # noqa: BLE001
-                continue
-        return self._click_text(page, ("登 录", "登录", "立即登录"))
-
-    def _needs_verify(self, page) -> bool:
-        try:
-            body = page.inner_text("body")
-        except Exception:  # noqa: BLE001
-            return False
-        return any(w in body for w in ("滑块", "拖动", "短信验证", "验证码", "安全验证"))
-
     def _open_login_portal(self, ctx, page, mode: str) -> bool:
         """按登录通道打开入口页；若当前登录态已有效直接返回 True。"""
         from . import config
@@ -11624,76 +11557,128 @@ class LoginSession:
         with self._lock:
             self.keep_last_at_by_account[account] = time.time()
             self.keep_last_ok[account] = True
-        self._set(state="logged_in", message=done_msg, qr_png=None)
+        self._live.deactivate()
+        self._set(state="logged_in", _has_creds=False, message=done_msg, qr_png=None)
 
     def _loop_password(self, account: str, username: str, password: str,
                        show_window: bool, mode: str = "jzt") -> None:
+        """容器内交互式账号密码登录：Xvfb 真有头 Chromium + CDP 画面/鼠标键盘中继。"""
         from .browser import launch_persistent
-        pw = ctx = None
-        # 按账号加锁：只与同一账号的保活/检查/抓取互斥，不影响其他账号并发
         if not self._profile_lock.acquire(account=account, timeout=60, name="login-pwd"):
             self._set(state="error",
                       message=self._profile_lock.busy_reason(account))
             return
         try:
-            # 容器里没有 X 显示：有头 Chromium 起不来（Playwright 只会抛一句难懂的
-            # "headed browser without having a XServer"），这里先给出可操作的提示。
-            if show_window and os.name != "nt" and not os.getenv("DISPLAY"):
-                self._set(state="error",
-                          message="当前环境没有图形界面（容器内没有 X 显示），勾选「显示浏览器窗口」"
-                                  "也弹不出窗口。请改用扫码登录；如果必须过滑块，在 WSL 终端执行 "
-                                  "./scripts/login_headed.sh <账号key>，窗口会出现在 Windows 桌面，"
-                                  "登录完这里刷新就是已登录")
-                return
-            # 有头模式：遇到滑块/短信验证时用户可在窗口里手动完成
-            pw, ctx = launch_persistent(headless=not show_window, account=account)
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            try:
-                page.set_viewport_size({"width": 1440, "height": 900})
-            except Exception:  # noqa: BLE001
-                pass
-            if self._open_login_portal(ctx, page, mode):
-                self._finish_login(ctx, page, account, mode, already=True)
-                return
-            self._set(state="waiting", message="正在切换到账号密码登录…")
-            self._enter_password_mode(page)
-            page.wait_for_timeout(1500)
-            self._agree(page)
-            filled = self._fill_credentials(page, username, password)
-            if not filled and not show_window:
-                self._set(state="error", message="未找到账号/密码输入框，请改用扫码登录")
-                return
-            if filled:
-                self._set(state="waiting", message="已填入账号密码，正在提交…")
-                self._submit(page)
-            else:
-                # 有头模式下留窗口给用户手动登录，别直接失败
-                self._set(state="need_verify",
-                          message="未能自动填入表单，请在弹出的浏览器窗口里手动完成登录")
-            deadline = time.time() + int(os.getenv("JD_LOGIN_TIMEOUT", "600"))
-            told_verify = False
-            while time.time() < deadline and not self._stop.is_set():
-                if self._check_login_done(ctx, page, mode):
-                    self._finish_login(ctx, page, account, mode, already=False)
-                    return
-                if not told_verify and self._needs_verify(page):
-                    told_verify = True
-                    self._set(state="need_verify",
-                              message="需要人工验证（滑块/短信验证码）：请在打开的浏览器窗口内完成后自动继续")
-                time.sleep(2)
-            self._set(state="idle" if self._stop.is_set() else "timeout",
-                      message="已取消" if self._stop.is_set() else "等待超时，请重试")
-        except Exception as exc:  # noqa: BLE001
-            self._set(state="error", error=str(exc)[:400], message="账号密码登录失败")
+            # 重要：VirtualDisplay 必须包在最外层，保证先关闭 Chromium/CDP 再退出 Xvfb
+            with login_live.VirtualDisplay() as vdisp:
+                pw = ctx = None
+                try:
+                    use_headless = not vdisp.headed
+                    pw, ctx = launch_persistent(headless=use_headless, account=account)
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    self._live.start_session(mode=vdisp.mode)
+                    self._live.attach(ctx, page)
+
+                    if self._open_login_portal(ctx, page, mode):
+                        self._finish_login(ctx, page, account, mode, already=True)
+                        return
+
+                    self._live.capture_once()
+                    has_creds = bool(username and password)
+
+                    def _do_switch_pwd():
+                        login_live.enter_password_mode(page)
+                        try:
+                            page.wait_for_timeout(1000)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        login_live.agree_checkboxes(page)
+
+                    def _do_refill():
+                        if not has_creds:
+                            return
+                        _do_switch_pwd()
+                        if login_live.fill_credentials(page, username, password):
+                            login_live.agree_checkboxes(page)
+                            login_live.submit_password_form(page)
+
+                    if has_creds:
+                        self._set(state="waiting", message="正在切换到账号密码登录并填入凭据…")
+                        _do_switch_pwd()
+                        filled = login_live.fill_credentials(page, username, password)
+                        self._live.capture_once()
+                        if filled:
+                            login_live.agree_checkboxes(page)
+                            self._set(state="waiting", message="已填入账号密码并点击登录，等待页面响应…")
+                            login_live.submit_password_form(page)
+                            try:
+                                page.wait_for_timeout(1200)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            self._live.capture_once()
+                            self._set(
+                                state="need_verify",
+                                message="请在右侧实时画面中拖动滑块或完成短信验证，通过后自动保存登录态",
+                            )
+                        else:
+                            self._set(
+                                state="need_verify",
+                                message="未自动定位到表单输入框，请直接在右侧实时画面中点击并输入账号密码登录",
+                            )
+                    else:
+                        _do_switch_pwd()
+                        self._live.capture_once()
+                        self._set(
+                            state="need_verify",
+                            message="实时浏览器已就绪，请直接在右侧画面中输入账号密码并完成滑块/短信验证",
+                        )
+
+                    deadline = time.time() + int(os.getenv("JD_LOGIN_TIMEOUT", "600"))
+                    last_check = 0.0
+                    last_keep_frame = time.time()
+                    while time.time() < deadline and not self._stop.is_set():
+                        page = self._live.ensure_active_page(ctx, page)
+                        self._live.drain_inputs(
+                            page,
+                            on_refill=_do_refill if has_creds else None,
+                            on_switch_pwd=_do_switch_pwd,
+                        )
+                        now = time.time()
+                        if now - last_check >= 2.0:
+                            last_check = now
+                            if self._check_login_done(ctx, page, mode):
+                                self._finish_login(ctx, page, account, mode, already=False)
+                                return
+                            if self.state == "waiting" and login_live.needs_verify(page):
+                                self._set(
+                                    state="need_verify",
+                                    message="检测到人工验证（滑块/短信验证码）：请直接在右侧画面中拖动或输入",
+                                )
+                        if now - last_keep_frame >= 4.0 and (now - self._live._frame_at) >= 3.5:
+                            last_keep_frame = now
+                            self._live.capture_once()
+                        try:
+                            page.wait_for_timeout(25)
+                        except Exception:  # noqa: BLE001
+                            time.sleep(0.025)
+
+                    self._set(state="idle" if self._stop.is_set() else "timeout",
+                              message="已取消" if self._stop.is_set() else "等待超时，请重试")
+                except Exception as exc:  # noqa: BLE001
+                    self._set(state="error", error=str(exc)[:400], message="账号密码登录失败")
+                finally:
+                    self._live.close()
+                    with self._lock:
+                        self._has_creds = False
+                    try:
+                        ctx and ctx.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        pw and pw.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
         finally:
-            try:
-                ctx and ctx.close()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                pw and pw.stop()
-            except Exception:  # noqa: BLE001
-                pass
             try:
                 self._profile_lock.release(account)
             except Exception:  # noqa: BLE001
@@ -11936,9 +11921,48 @@ LOGIN_CSS = DASH_CSS + """
 .stat-pill b{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
 .stat-pill i{width:7px;height:7px;border-radius:50%;display:inline-block}
 
-/* 登录工作台：左右双栏 */
+/* 登录工作台：左右双栏；打开交互式浏览器画面时自动展开为通栏便于拖拽滑块 */
 .login-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,0.85fr);gap:24px;align-items:stretch}
+.login-grid.live-open{grid-template-columns:1fr}
 @media(max-width:900px){.login-grid{grid-template-columns:1fr}}
+
+/* 实时交互浏览器画布 */
+.live-stage{display:none;width:100%;max-width:1120px;margin:0 auto;text-align:left}
+.live-stage.on{display:block}
+.live-stage.live-zoom{position:fixed;inset:16px;z-index:999;max-width:none;background:var(--canvas);
+  border:1px solid var(--hair);border-radius:var(--r-md);box-shadow:0 24px 64px rgba(0,0,0,.35);
+  padding:14px;display:flex;flex-direction:column;justify-content:center}
+.live-backdrop{display:none;position:fixed;inset:0;z-index:998;background:rgba(20,20,19,.58);backdrop-filter:blur(2px)}
+.live-backdrop.on{display:block}
+.live-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:8px 12px;background:var(--canvas);border:1px solid var(--hair);border-bottom:none;
+  border-radius:var(--r-md) var(--r-md) 0 0}
+.live-bar-l,.live-bar-r{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.live-viewport{position:relative;width:100%;aspect-ratio:1280/800;background:#181817;
+  border:1px solid var(--hair);overflow:hidden;cursor:pointer;touch-action:none;user-select:none;outline:none}
+.live-stage.live-zoom .live-viewport{flex:1;min-height:0;aspect-ratio:auto;display:flex;
+  align-items:center;justify-content:center}
+.live-viewport:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(204,120,92,.25)}
+.live-viewport.dragging{cursor:grabbing}
+.live-viewport canvas{display:block;width:100%;height:100%;touch-action:none}
+.live-stage.live-zoom .live-viewport canvas{width:auto;height:auto;max-width:100%;max-height:100%}
+.live-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;background:rgba(24,24,23,.78);color:#f3f1ed;font-size:13px;gap:8px;
+  pointer-events:none;transition:opacity .2s}
+.live-overlay.hide{opacity:0}
+.live-keybar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:8px 12px;background:var(--canvas);border:1px solid var(--hair);border-top:none;
+  border-radius:0 0 var(--r-md) var(--r-md)}
+.live-keybar-tip{font-size:11.5px;color:var(--muted)}
+.live-keybar-in{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.live-keybar-in input{padding:5px 9px;border-radius:var(--r-sm);border:1px solid var(--hair);
+  background:var(--soft);color:var(--ink);font-size:12.5px;width:210px;max-width:56vw;font-family:inherit}
+.live-keybar-in input:focus{outline:none;border-color:var(--primary);background:var(--canvas)}
+.pwd-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;max-width:560px;margin-bottom:12px}
+@media(max-width:600px){.pwd-row{grid-template-columns:1fr}}
+.pwd-row input{width:100%;padding:9px 12px;border-radius:var(--r-sm);border:1px solid var(--hair);
+  background:var(--canvas);color:var(--ink);font-size:13.5px;font-family:inherit;box-sizing:border-box}
+.pwd-row input:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(204,120,92,.14)}
 .tabs{display:inline-flex;gap:4px;padding:4px;background:var(--soft);border:1px solid var(--hair);
   border-radius:var(--r-md);margin:0 0 18px}
 .tabs button{background:none;border:1px solid transparent;padding:7px 16px;cursor:pointer;font-size:13px;
@@ -12125,7 +12149,7 @@ LOGIN_ACC_JS = r"""
   }
 
   function syncSelects(preferKey){
-    var selQr = $('acc'), selPwd = $('accPwd');
+    var selQr = $('acc');
     var keep = preferKey || (selQr && selQr.value) || INIT_ACC;
     var opts = ACCOUNTS.map(function(a){
       return '<option value="' + esc(a.key) + '">' + esc(a.label) + ' · ' + esc(accPurpLabel(a)) + '</option>';
@@ -12133,10 +12157,6 @@ LOGIN_ACC_JS = r"""
     if(selQr){
       selQr.innerHTML = opts;
       if(keep && findAcc(keep)) selQr.value = keep;
-    }
-    if(selPwd){
-      selPwd.innerHTML = opts;
-      if(keep && findAcc(keep)) selPwd.value = keep;
     }
     var cur = findAcc(selQr ? selQr.value : '');
     if(cur) setPortal(cur.login_type, false);
@@ -12320,6 +12340,430 @@ LOGIN_ACC_JS = r"""
     });
   }
 
+  // ---- 交互式远程浏览器视图（WebSocket 优先，nginx 未配 WS 时自动无缝切换 HTTP 长轮询）----
+  var LIVE = {
+    active: false,
+    sessionId: '',
+    transport: '',     // 'ws' | 'http'
+    width: 1280,
+    height: 800,
+    seq: 0,
+    ws: null,
+    wsTimer: null,
+    httpAbort: null,
+    httpLoopRunning: false,
+    pending: [],
+    flushTimer: null,
+    sendingHttp: false,
+    dragging: false,
+    lastMoveAt: 0,
+    lastHoverAt: 0,
+    hasFrame: false,
+    zoomed: false,
+    bound: false
+  };
+  var LIVE_WS_PATH = '/api/login/live';
+  var LIVE_SCREEN_PATH = '/api/login/screen';
+  var LIVE_INPUT_PATH = '/api/login/input';
+  var LIVE_ACTION_PATH = '/api/login/action';
+
+  function updateTransportBadge(){
+    var el = $('liveNetBadge');
+    if(!el) return;
+    if(!LIVE.active){ el.textContent = ''; return; }
+    if(LIVE.transport === 'ws'){
+      el.className = 'badge b-ok';
+      el.textContent = '实时画面 · WS';
+    } else if(LIVE.transport === 'http'){
+      el.className = 'badge b-info';
+      el.textContent = '实时画面 · HTTP';
+    } else {
+      el.className = 'badge b-warn';
+      el.textContent = '连接画面中…';
+    }
+  }
+
+  function drawFrameBlob(blob){
+    var canvas = $('liveCanvas');
+    if(!canvas || !blob) return;
+    var ctx = canvas.getContext('2d');
+    if(!ctx) return;
+    function afterDraw(w, h){
+      if(w && h && (canvas.width !== w || canvas.height !== h)){
+        canvas.width = w;
+        canvas.height = h;
+      }
+      LIVE.hasFrame = true;
+      var ov = $('liveOverlay');
+      if(ov) ov.classList.add('hide');
+    }
+    if(window.createImageBitmap){
+      createImageBitmap(blob).then(function(bmp){
+        afterDraw(LIVE.width, LIVE.height);
+        ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+        if(bmp.close) bmp.close();
+      }).catch(function(){});
+      return;
+    }
+    var url = URL.createObjectURL(blob);
+    var img = new Image();
+    img.onload = function(){
+      afterDraw(LIVE.width, LIVE.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = function(){ URL.revokeObjectURL(url); };
+    img.src = url;
+  }
+
+  function flushHttpInputs(){
+    if(LIVE.flushTimer){ clearTimeout(LIVE.flushTimer); LIVE.flushTimer = null; }
+    if(LIVE.sendingHttp || !LIVE.pending.length || !LIVE.active) return;
+    var batch = LIVE.pending.splice(0, 64);
+    LIVE.sendingHttp = true;
+    fetch(LIVE_INPUT_PATH, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({events: batch})
+    }).then(function(){
+      LIVE.sendingHttp = false;
+      if(LIVE.pending.length && LIVE.active) flushHttpInputs();
+    }).catch(function(){
+      LIVE.sendingHttp = false;
+      if(LIVE.pending.length && LIVE.active){
+        LIVE.flushTimer = setTimeout(flushHttpInputs, 120);
+      }
+    });
+  }
+
+  function sendLiveEvent(ev, urgent){
+    if(!LIVE.active) return;
+    if(LIVE.transport === 'ws' && LIVE.ws && LIVE.ws.readyState === 1){
+      try {
+        LIVE.ws.send(JSON.stringify(ev));
+        return;
+      } catch(e){}
+    }
+    LIVE.pending.push(ev);
+    if(urgent || LIVE.pending.length >= 24){
+      flushHttpInputs();
+    } else if(!LIVE.flushTimer){
+      LIVE.flushTimer = setTimeout(flushHttpInputs, 35);
+    }
+  }
+
+  function startHttpScreenLoop(sid){
+    if(LIVE.httpLoopRunning) return;
+    LIVE.transport = 'http';
+    LIVE.httpLoopRunning = true;
+    updateTransportBadge();
+    function step(){
+      if(!LIVE.active || LIVE.sessionId !== sid || LIVE.transport !== 'http'){
+        LIVE.httpLoopRunning = false;
+        return;
+      }
+      var ac = window.AbortController ? new AbortController() : null;
+      LIVE.httpAbort = ac;
+      var url = LIVE_SCREEN_PATH + '?since=' + encodeURIComponent(LIVE.seq) + '&wait=1.2';
+      fetch(url, {cache: 'no-store', signal: ac ? ac.signal : undefined}).then(function(r){
+        if(!LIVE.active || LIVE.sessionId !== sid) { LIVE.httpLoopRunning = false; return; }
+        if(r.status === 404){ LIVE.httpLoopRunning = false; return; }
+        if(r.status === 204){
+          setTimeout(step, 15);
+          return;
+        }
+        if(!r.ok){
+          setTimeout(step, 400);
+          return;
+        }
+        var seq = parseInt(r.headers.get('X-Frame-Seq') || '0', 10);
+        var fw = parseInt(r.headers.get('X-Frame-W') || '0', 10);
+        var fh = parseInt(r.headers.get('X-Frame-H') || '0', 10);
+        if(fw > 0 && fh > 0){ LIVE.width = fw; LIVE.height = fh; }
+        if(seq > LIVE.seq) LIVE.seq = seq;
+        return r.blob().then(function(blob){
+          drawFrameBlob(blob);
+          setTimeout(step, 15);
+        });
+      }).catch(function(err){
+        if(err && err.name === 'AbortError'){ LIVE.httpLoopRunning = false; return; }
+        if(LIVE.active && LIVE.sessionId === sid && LIVE.transport === 'http'){
+          setTimeout(step, 450);
+        } else {
+          LIVE.httpLoopRunning = false;
+        }
+      });
+    }
+    step();
+  }
+
+  function connectLive(sid, w, h){
+    if(LIVE.active && LIVE.sessionId === sid) return;
+    disconnectLive();
+    LIVE.active = true;
+    LIVE.sessionId = sid;
+    LIVE.width = w || 1280;
+    LIVE.height = h || 800;
+    LIVE.seq = 0;
+    LIVE.hasFrame = false;
+    LIVE.transport = '';
+    var canvas = $('liveCanvas');
+    if(canvas){ canvas.width = LIVE.width; canvas.height = LIVE.height; }
+    var ov = $('liveOverlay');
+    if(ov) ov.classList.remove('hide');
+    updateTransportBadge();
+    bindLiveCanvas();
+    var st = $('liveStage');
+    if(st && st.scrollIntoView){
+      setTimeout(function(){ try { st.scrollIntoView({behavior: 'smooth', block: 'nearest'}); } catch(e){} }, 80);
+    }
+
+    if(!window.WebSocket){
+      startHttpScreenLoop(sid);
+      return;
+    }
+    var proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
+    var wsUrl = proto + location.host + LIVE_WS_PATH;
+    var opened = false;
+    var ws = null;
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = 'blob';
+    } catch(e){
+      startHttpScreenLoop(sid);
+      return;
+    }
+    LIVE.ws = ws;
+    LIVE.wsTimer = setTimeout(function(){
+      if(!opened && LIVE.active && LIVE.sessionId === sid){
+        try { ws.close(); } catch(e){}
+        LIVE.ws = null;
+        startHttpScreenLoop(sid);
+      }
+    }, 1800);
+
+    ws.onmessage = function(evt){
+      if(!LIVE.active || LIVE.sessionId !== sid) return;
+      if(typeof evt.data === 'string'){
+        try {
+          var msg = JSON.parse(evt.data);
+          if(msg.type === 'hello'){
+            opened = true;
+            if(LIVE.wsTimer){ clearTimeout(LIVE.wsTimer); LIVE.wsTimer = null; }
+            LIVE.transport = 'ws';
+            if(msg.width && msg.height){ LIVE.width = msg.width; LIVE.height = msg.height; }
+            updateTransportBadge();
+          } else if(msg.type === 'closed'){
+            disconnectLive();
+          }
+        } catch(e){}
+        return;
+      }
+      opened = true;
+      if(LIVE.wsTimer){ clearTimeout(LIVE.wsTimer); LIVE.wsTimer = null; }
+      if(LIVE.transport !== 'ws'){ LIVE.transport = 'ws'; updateTransportBadge(); }
+      drawFrameBlob(evt.data);
+    };
+    ws.onerror = function(){
+      if(LIVE.wsTimer){ clearTimeout(LIVE.wsTimer); LIVE.wsTimer = null; }
+      if(LIVE.active && LIVE.sessionId === sid && LIVE.transport !== 'http'){
+        try { ws.close(); } catch(e){}
+        LIVE.ws = null;
+        startHttpScreenLoop(sid);
+      }
+    };
+    ws.onclose = function(){
+      if(LIVE.wsTimer){ clearTimeout(LIVE.wsTimer); LIVE.wsTimer = null; }
+      if(LIVE.ws === ws) LIVE.ws = null;
+      if(LIVE.active && LIVE.sessionId === sid && LIVE.transport !== 'http'){
+        startHttpScreenLoop(sid);
+      }
+    };
+  }
+
+  function disconnectLive(){
+    LIVE.active = false;
+    LIVE.sessionId = '';
+    LIVE.transport = '';
+    LIVE.dragging = false;
+    LIVE.pending = [];
+    LIVE.sendingHttp = false;
+    if(LIVE.wsTimer){ clearTimeout(LIVE.wsTimer); LIVE.wsTimer = null; }
+    if(LIVE.flushTimer){ clearTimeout(LIVE.flushTimer); LIVE.flushTimer = null; }
+    if(LIVE.ws){
+      try { LIVE.ws.onclose = null; LIVE.ws.onerror = null; LIVE.ws.close(); } catch(e){}
+      LIVE.ws = null;
+    }
+    if(LIVE.httpAbort){
+      try { LIVE.httpAbort.abort(); } catch(e){}
+      LIVE.httpAbort = null;
+    }
+    LIVE.httpLoopRunning = false;
+    setLiveZoom(false);
+    updateTransportBadge();
+  }
+
+  function fitZoomCanvas(){
+    var canvas = $('liveCanvas'), vp = $('liveViewport');
+    if(!canvas || !vp) return;
+    if(!LIVE.zoomed){
+      canvas.style.width = '';
+      canvas.style.height = '';
+      return;
+    }
+    var vw = vp.clientWidth || 1, vh = vp.clientHeight || 1;
+    var ratio = (LIVE.width || 1280) / (LIVE.height || 800);
+    var w = vw, h = vw / ratio;
+    if(h > vh){ h = vh; w = vh * ratio; }
+    canvas.style.width = Math.max(1, Math.floor(w)) + 'px';
+    canvas.style.height = Math.max(1, Math.floor(h)) + 'px';
+  }
+
+  function setLiveZoom(on){
+    LIVE.zoomed = !!on;
+    var st = $('liveStage'), bd = $('liveBackdrop'), btn = $('liveZoomBtn');
+    if(st) st.classList.toggle('live-zoom', LIVE.zoomed);
+    if(bd) bd.classList.toggle('on', LIVE.zoomed);
+    if(btn) btn.textContent = LIVE.zoomed ? '还原大小' : '放大操作';
+    setTimeout(fitZoomCanvas, 0);
+  }
+  window.addEventListener('resize', fitZoomCanvas);
+
+  function liveCoords(e){
+    var canvas = $('liveCanvas');
+    var rect = canvas.getBoundingClientRect();
+    if(!rect.width || !rect.height) return {x: 0, y: 0};
+    var x = Math.round((e.clientX - rect.left) * LIVE.width / rect.width);
+    var y = Math.round((e.clientY - rect.top) * LIVE.height / rect.height);
+    x = Math.max(0, Math.min(LIVE.width - 1, x));
+    y = Math.max(0, Math.min(LIVE.height - 1, y));
+    return {x: x, y: y};
+  }
+
+  function bindLiveCanvas(){
+    if(LIVE.bound) return;
+    var vp = $('liveViewport'), canvas = $('liveCanvas');
+    if(!vp || !canvas) return;
+    LIVE.bound = true;
+
+    vp.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+    vp.addEventListener('pointerdown', function(e){
+      if(!LIVE.active) return;
+      e.preventDefault();
+      vp.focus();
+      try { vp.setPointerCapture(e.pointerId); } catch(err){}
+      var pt = liveCoords(e);
+      LIVE.dragging = true;
+      LIVE.lastMoveAt = performance.now();
+      LIVE.lastDragPt = pt;
+      vp.classList.add('dragging');
+      sendLiveEvent({
+        type: 'mousedown', x: pt.x, y: pt.y,
+        button: e.button, buttons: e.buttons || 1,
+        clickCount: e.detail || 1,
+        ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey
+      }, true);
+    });
+    vp.addEventListener('pointermove', function(e){
+      if(!LIVE.active) return;
+      var now = performance.now();
+      if(LIVE.dragging){
+        e.preventDefault();
+        var pt = liveCoords(e);
+        var elapsed = now - LIVE.lastMoveAt;
+        var prev = LIVE.lastDragPt || pt;
+        var dist = Math.abs(pt.x - prev.x) + Math.abs(pt.y - prev.y);
+        if(elapsed < 8 && dist < 12) return;
+        var dt = Math.max(0, Math.min(25, Math.round(elapsed)));
+        LIVE.lastMoveAt = now;
+        LIVE.lastDragPt = pt;
+        sendLiveEvent({
+          type: 'mousemove', x: pt.x, y: pt.y,
+          buttons: e.buttons || 1, dt: dt
+        }, false);
+      } else if(now - LIVE.lastHoverAt >= 90){
+        LIVE.lastHoverAt = now;
+        var pt2 = liveCoords(e);
+        sendLiveEvent({type: 'mousemove', x: pt2.x, y: pt2.y, buttons: 0}, false);
+      }
+    });
+    function endDrag(e){
+      if(!LIVE.dragging) return;
+      e.preventDefault();
+      LIVE.dragging = false;
+      vp.classList.remove('dragging');
+      try { vp.releasePointerCapture(e.pointerId); } catch(err){}
+      var pt = liveCoords(e);
+      var prev = LIVE.lastDragPt;
+      if(!prev || prev.x !== pt.x || prev.y !== pt.y){
+        sendLiveEvent({type: 'mousemove', x: pt.x, y: pt.y, buttons: 1, dt: 4}, false);
+      }
+      LIVE.lastDragPt = null;
+      sendLiveEvent({
+        type: 'mouseup', x: pt.x, y: pt.y,
+        button: e.button, buttons: 0, clickCount: 1
+      }, true);
+    }
+    vp.addEventListener('pointerup', endDrag);
+    vp.addEventListener('pointercancel', endDrag);
+    vp.addEventListener('wheel', function(e){
+      if(!LIVE.active) return;
+      e.preventDefault();
+      var pt = liveCoords(e);
+      sendLiveEvent({type: 'wheel', x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY}, true);
+    }, {passive: false});
+    vp.addEventListener('keydown', function(e){
+      if(!LIVE.active) return;
+      if(e.key === 'Escape' && LIVE.zoomed){ setLiveZoom(false); return; }
+      if((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) return; // 交给 paste 事件
+      e.preventDefault();
+      if(e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey){
+        sendLiveEvent({type: 'text', text: e.key}, true);
+      } else if(e.key){
+        sendLiveEvent({
+          type: 'keydown', key: e.key, code: e.code || '',
+          ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey
+        }, true);
+      }
+    });
+    vp.addEventListener('keyup', function(e){
+      if(!LIVE.active) return;
+      if(e.key && (e.key.length > 1 || e.ctrlKey || e.metaKey)){
+        sendLiveEvent({
+          type: 'keyup', key: e.key, code: e.code || '',
+          ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey
+        }, true);
+      }
+    });
+    vp.addEventListener('paste', function(e){
+      if(!LIVE.active) return;
+      var txt = (e.clipboardData && e.clipboardData.getData('text')) || '';
+      if(!txt) return;
+      e.preventDefault();
+      sendLiveEvent({type: 'text', text: txt}, true);
+    });
+  }
+
+  function liveAction(act){
+    if(!LIVE.active) return;
+    postJson(LIVE_ACTION_PATH, {action: act}).catch(function(){});
+  }
+
+  function sendQuickText(){
+    var inp = $('liveQuickText');
+    if(!inp || !LIVE.active) return;
+    var txt = inp.value || '';
+    if(!txt) return;
+    sendLiveEvent({type: 'text', text: txt}, true);
+    inp.value = '';
+  }
+
+  function sendSpecialKey(key){
+    if(!LIVE.active) return;
+    sendLiveEvent({type: 'keydown', key: key, code: key}, true);
+    sendLiveEvent({type: 'keyup', key: key, code: key}, true);
+  }
+
   // ---- 登录流程控制 ----
   function switchTab(t){
     var qr = (t === 'qr');
@@ -12327,8 +12771,6 @@ LOGIN_ACC_JS = r"""
     $('panePwd').style.display = qr ? 'none' : '';
     $('tabQr').className = qr ? 'active' : '';
     $('tabPwd').className = qr ? '' : 'active';
-    if(qr && $('accPwd') && $('acc')) $('acc').value = $('accPwd').value;
-    if(!qr && $('acc') && $('accPwd')) $('accPwd').value = $('acc').value;
   }
 
   function startLogin(overrideKey, overridePortal){
@@ -12336,37 +12778,41 @@ LOGIN_ACC_JS = r"""
     var mode = overridePortal || CUR_PORTAL || 'jzt';
     if(!key){ tip('请先选择要登录的账号', 'bad'); return; }
     if($('acc')) $('acc').value = key;
-    if($('accPwd')) $('accPwd').value = key;
     setPortal(mode, false);
     switchTab('qr');
-    renderStage({state:'starting', account:key, loginType:mode, message:'正在启动浏览器并打开登录页…'});
+    disconnectLive();
+    renderStage({state:'starting', mode:'qr', account:key, loginType:mode, message:'正在启动浏览器并打开登录页…'});
     post('/api/login/start?account=' + encodeURIComponent(key) + '&login_type=' + encodeURIComponent(mode))
       .then(function(j){
         if(!j.ok){
-          renderStage({state:'error', account:key, loginType:mode, message:'启动失败', error:j.error||''});
+          renderStage({state:'error', mode:'qr', account:key, loginType:mode, message:'启动失败', error:j.error||''});
           return;
         }
         poll();
       });
   }
 
-  function startPwdLogin(){
-    var key = ($('accPwd') && $('accPwd').value) || '';
-    var u = ($('pwdUser').value || '').trim();
-    var p = $('pwdPass').value || '';
-    if(!u || !p){
-      renderStage({state:'error', account:key, loginType:CUR_PORTAL, message:'请填写账号和密码'});
+  function startPwdLogin(manualOnly){
+    var key = ($('acc') && $('acc').value) || '';
+    if(!key){ tip('请先选择要登录的账号', 'bad'); return; }
+    var u = manualOnly ? '' : (($('pwdUser').value || '').trim());
+    var p = manualOnly ? '' : ($('pwdPass').value || '');
+    if(!manualOnly && (!u || !p)){
+      renderStage({state:'error', mode:'password', account:key, loginType:CUR_PORTAL,
+        message:'请填写账号和密码（或点击「直接打开交互浏览器」手动登录）'});
       return;
     }
     $('pwdPass').value = '';
-    renderStage({state:'starting', account:key, loginType:CUR_PORTAL, message:'正在提交账号密码登录…'});
+    switchTab('pwd');
+    renderStage({state:'starting', mode:'password', account:key, loginType:CUR_PORTAL,
+      message: manualOnly ? '正在打开实时交互浏览器…' : '正在启动实时浏览器并填入账号密码…'});
     postJson('/api/login/password', {
       account: key, username: u, password: p,
-      loginType: CUR_PORTAL,
-      showWindow: !!$('pwdWindow').checked
+      interactive: !!manualOnly,
+      loginType: CUR_PORTAL
     }).then(function(j){
       if(!j.ok){
-        renderStage({state:'error', account:key, loginType:CUR_PORTAL, message:'启动失败', error:j.error||''});
+        renderStage({state:'error', mode:'password', account:key, loginType:CUR_PORTAL, message:'启动失败', error:j.error||''});
         return;
       }
       poll();
@@ -12375,18 +12821,21 @@ LOGIN_ACC_JS = r"""
 
   function cancelLogin(){
     clearTimeout(POLL_TIMER);
+    disconnectLive();
     post('/api/login/cancel').then(function(){ poll(); });
   }
 
   function renderStage(j){
     var st = j.state || 'idle';
-    var frame = $('qrFrame'), stEl = $('status');
+    var grid = $('loginGrid');
+    var frame = $('qrFrame'), stEl = $('status'), liveStage = $('liveStage'), qrHint = $('qrStageHint');
+    var liveOn = !!(j.liveActive && j.liveSessionId);
     updateStageHead(j.account || ($('acc') && $('acc').value), j.loginType || CUR_PORTAL);
     var badge = {
       idle: '<span class="badge b-idle">未开始</span>',
       starting: '<span class="badge b-warn">启动中</span>',
-      waiting: '<span class="badge b-warn">等待扫码</span>',
-      need_verify: '<span class="badge b-warn">需人工验证</span>',
+      waiting: '<span class="badge b-warn">' + (j.mode === 'password' ? '登录中' : '等待扫码') + '</span>',
+      need_verify: '<span class="badge b-warn">请拖滑块 / 验证</span>',
       logged_in: '<span class="badge b-ok">登录成功</span>',
       timeout: '<span class="badge b-bad">已超时</span>',
       error: '<span class="badge b-bad">出错</span>'
@@ -12396,12 +12845,30 @@ LOGIN_ACC_JS = r"""
       stEl.innerHTML = badge + '<span>' + esc(j.message || (st==='idle' ? '请选择账号并开始登录' : ''))
         + (j.error ? (' —— ' + esc(j.error)) : '') + '</span>';
     }
+    if(grid) grid.classList.toggle('live-open', liveOn);
+    if(liveStage) liveStage.classList.toggle('on', liveOn);
+    if(frame) frame.style.display = liveOn ? 'none' : '';
+    if(qrHint) qrHint.style.display = liveOn ? 'none' : '';
+
+    if(liveOn){
+      var eng = $('liveEngBadge');
+      if(eng){
+        eng.textContent = j.liveMode === 'xvfb' ? '真Chrome · 虚拟屏'
+          : (j.liveMode === 'headed' ? '真Chrome' : '无头Chrome');
+      }
+      var refillBtn = $('liveRefillBtn');
+      if(refillBtn) refillBtn.style.display = j.hasCreds ? '' : 'none';
+      connectLive(j.liveSessionId, j.liveWidth || 1280, j.liveHeight || 800);
+      return;
+    }
+
+    if(LIVE.active) disconnectLive();
     if(!frame) return;
     if(j.hasQr){
       frame.innerHTML = '<img src="/api/login/qr?t=' + Date.now() + '" alt="登录二维码">';
     } else if(st === 'starting' || st === 'waiting' || st === 'need_verify'){
       frame.innerHTML = '<div class="qr-empty"><div class="qr-spin"></div>'
-        + esc(j.message || '正在加载二维码…') + '</div>';
+        + esc(j.message || '正在加载…') + '</div>';
     } else if(st === 'logged_in'){
       frame.innerHTML = '<div class="qr-empty" style="color:var(--greenink)">'
         + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="color:var(--green)">'
@@ -12412,7 +12879,7 @@ LOGIN_ACC_JS = r"""
         + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">'
         + '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>'
         + '<rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM19 14h2v2M14 19h2v2M19 19h2v2"/></svg>'
-        + '选择左侧账号与登录通道<br>点击「生成登录二维码」</div>';
+        + '选择账号与通道后，可扫码登录<br>或切到「账号密码登录」直接网页内过滑块</div>';
     }
   }
 
@@ -12436,18 +12903,29 @@ LOGIN_ACC_JS = r"""
   window.startLogin = startLogin;
   window.startPwdLogin = startPwdLogin;
   window.cancelLogin = cancelLogin;
+  window.liveAction = liveAction;
+  window.toggleLiveZoom = function(){ setLiveZoom(!LIVE.zoomed); };
+  window.sendQuickText = sendQuickText;
+  window.sendSpecialKey = sendSpecialKey;
   window.checkAllLogin = function(){ checkAccounts(''); };
+  window.LOGIN_UI = {LIVE: LIVE, switchTab: switchTab, startLogin: startLogin, startPwdLogin: startPwdLogin};
 
   $('acc').addEventListener('change', function(){
     var a = findAcc(this.value);
-    if($('accPwd')) $('accPwd').value = this.value;
     if(a) setPortal(a.login_type, false);
   });
-  $('accPwd').addEventListener('change', function(){
-    var a = findAcc(this.value);
-    if($('acc')) $('acc').value = this.value;
-    if(a) setPortal(a.login_type, false);
-  });
+  var qt = $('liveQuickText');
+  if(qt){
+    qt.addEventListener('keydown', function(e){
+      if(e.key === 'Enter'){ e.preventDefault(); sendQuickText(); }
+    });
+  }
+  var pwdPassEl = $('pwdPass');
+  if(pwdPassEl){
+    pwdPassEl.addEventListener('keydown', function(e){
+      if(e.key === 'Enter'){ e.preventDefault(); startPwdLogin(false); }
+    });
+  }
   var pBtns = document.querySelectorAll('.portal-opt');
   for(var i=0;i<pBtns.length;i++){
     pBtns[i].addEventListener('click', function(){
@@ -12594,36 +13072,36 @@ def login_page(request: Request):
 
 <div class="wrap loginwrap">
 <div class="card">
-  <div class="login-grid">
+  <div class="login-grid" id="loginGrid">
     <div>
+      <label class="field-lbl" for="acc">1. 选择要登录的账号</label>
+      <div style="margin-bottom:14px">
+        <select id="acc" class="sel-lg">{opts}</select>
+      </div>
+
+      <span class="field-lbl">2. 登录通道（自动跟随账号类型，也可手动切换）</span>
+      <div class="portal-row">
+        <button type="button" class="portal-opt on" data-portal="jzt">
+          <span class="pt-title">京准通 / 商家</span>
+          <span class="pt-sub">京麦商家登录 · 广告与商智</span>
+        </button>
+        <button type="button" class="portal-opt" data-portal="pop">
+          <span class="pt-title">POP 商家后台</span>
+          <span class="pt-sub">商家订单页 · 不要求京准通</span>
+        </button>
+        <button type="button" class="portal-opt" data-portal="union">
+          <span class="pt-title">普通京东 / 联盟</span>
+          <span class="pt-sub">passport.jd.com · 京东联盟</span>
+        </button>
+      </div>
+      <div id="portalHint" class="hint" style="margin:-6px 0 14px"></div>
+
       <div class="tabs">
         <button id="tabQr" class="active" onclick="switchTab('qr')">手机扫码登录</button>
-        <button id="tabPwd" onclick="switchTab('pwd')">账号密码登录</button>
+        <button id="tabPwd" onclick="switchTab('pwd')">账号密码登录（网页内过滑块）</button>
       </div>
 
       <div id="paneQr">
-        <label class="field-lbl" for="acc">1. 选择要登录的账号</label>
-        <div style="margin-bottom:14px">
-          <select id="acc" class="sel-lg">{opts}</select>
-        </div>
-
-        <span class="field-lbl">2. 登录通道（自动跟随账号类型，也可手动切换）</span>
-        <div class="portal-row">
-          <button type="button" class="portal-opt on" data-portal="jzt">
-            <span class="pt-title">京准通 / 商家</span>
-            <span class="pt-sub">京麦商家登录 · 广告与商智</span>
-          </button>
-          <button type="button" class="portal-opt" data-portal="pop">
-            <span class="pt-title">POP 商家后台</span>
-            <span class="pt-sub">商家订单页 · 不要求京准通</span>
-          </button>
-          <button type="button" class="portal-opt" data-portal="union">
-            <span class="pt-title">普通京东 / 联盟</span>
-            <span class="pt-sub">passport.jd.com · 京东联盟</span>
-          </button>
-        </div>
-        <div id="portalHint" class="hint" style="margin:-6px 0 16px"></div>
-
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <button class="btn" onclick="startLogin()">生成登录二维码</button>
           <button class="btn sec" onclick="cancelLogin()">取消</button>
@@ -12631,27 +13109,56 @@ def login_page(request: Request):
       </div>
 
       <div id="panePwd" style="display:none">
-        <p class="hint" style="margin-top:0">账号密码仅在本机内存中用于代填登录表单，<b>不会写入磁盘或日志</b>。通道跟随下方所选账号类型。</p>
-        <div class="fld">
-          <label class="field-lbl" for="accPwd">选择账号</label>
-          <select id="accPwd" class="sel-lg">{opts}</select>
+        <p class="hint" style="margin-top:0">账号密码仅在内存中用于自动填表，<b>不落盘、不写日志</b>。容器内会拉起真实 Chrome 并将画面实时投到网页中，遇到滑块或短信验证时直接用鼠标拖拽或键盘输入即可（兼容 nginx HTTP 反代）。</p>
+        <div class="pwd-row">
+          <input id="pwdUser" autocomplete="off" placeholder="京东 / 京麦账号、手机号或邮箱">
+          <input id="pwdPass" type="password" autocomplete="off" placeholder="密码">
         </div>
-        <div class="fld"><input id="pwdUser" autocomplete="off" placeholder="京东 / 京麦账号、手机号或邮箱"></div>
-        <div class="fld"><input id="pwdPass" type="password" autocomplete="off" placeholder="密码"></div>
-        <div class="fld"><label class="hint" style="margin:0"><input type="checkbox" id="pwdWindow" checked> 显示浏览器窗口（遇到滑块/短信验证时手动完成）</label></div>
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
-          <button class="btn" onclick="startPwdLogin()">开始登录</button>
-          <button class="btn sec" onclick="cancelLogin()">取消</button>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn" onclick="startPwdLogin(false)">账号密码登录</button>
+          <button class="btn sec" onclick="startPwdLogin(true)" title="不自动填表，直接把浏览器画面投到网页里手动输入登录">直接打开交互浏览器</button>
+          <button class="btn ghost" onclick="cancelLogin()">取消</button>
         </div>
-        <div class="warn" style="margin-bottom:0">线上 Docker 容器无图形界面，遇到滑块/短信验证时请优先使用左侧「手机扫码登录」，或在宿主机执行 <code>./scripts/login_headed.sh &lt;key&gt;</code>。</div>
       </div>
     </div>
 
     <div class="qr-stage">
       <div class="qr-stage-head" id="qrStageHead"></div>
       <div class="qr-frame" id="qrFrame"></div>
-      <div class="qr-status" id="status"><span class="badge b-idle">未开始</span><span>请选择账号并生成二维码</span></div>
-      <div class="hint" style="margin:8px 0 0;font-size:11.5px">每个账号独立浏览器 Profile · 二维码每 20 秒自动刷新</div>
+      <div class="live-backdrop" id="liveBackdrop" onclick="toggleLiveZoom()"></div>
+      <div class="live-stage" id="liveStage">
+        <div class="live-bar">
+          <div class="live-bar-l">
+            <span class="badge b-warn" id="liveNetBadge">连接画面中…</span>
+            <span class="badge b-idle" id="liveEngBadge">真Chrome · 虚拟屏</span>
+          </div>
+          <div class="live-bar-r">
+            <button type="button" class="btn ghost mini" id="liveRefillBtn" onclick="liveAction('refill')">重新填表</button>
+            <button type="button" class="btn ghost mini" onclick="liveAction('switch_pwd')">切密码框</button>
+            <button type="button" class="btn ghost mini" onclick="liveAction('reload')">刷新页面</button>
+            <button type="button" class="btn sec mini" id="liveZoomBtn" onclick="toggleLiveZoom()">放大操作</button>
+            <button type="button" class="btn danger mini" onclick="cancelLogin()">结束</button>
+          </div>
+        </div>
+        <div class="live-viewport" id="liveViewport" tabindex="0" title="点击聚焦输入，按住鼠标拖动滑块">
+          <canvas id="liveCanvas" width="1280" height="800"></canvas>
+          <div class="live-overlay" id="liveOverlay">
+            <div class="qr-spin"></div>
+            <span>正在加载远程浏览器实时画面…</span>
+          </div>
+        </div>
+        <div class="live-keybar">
+          <span class="live-keybar-tip">直接点击画面输入、按住鼠标拖滑块；粘贴短信码可用右侧发送框</span>
+          <div class="live-keybar-in">
+            <input id="liveQuickText" autocomplete="off" placeholder="输入或粘贴短信验证码后回车发送">
+            <button type="button" class="btn sec mini" onclick="sendQuickText()">发送</button>
+            <button type="button" class="btn ghost mini" onclick="sendSpecialKey('Enter')">回车</button>
+            <button type="button" class="btn ghost mini" onclick="sendSpecialKey('Backspace')">退格</button>
+          </div>
+        </div>
+      </div>
+      <div class="qr-status" id="status"><span class="badge b-idle">未开始</span><span>请选择账号并开始登录</span></div>
+      <div class="hint" id="qrStageHint" style="margin:8px 0 0;font-size:11.5px">每个账号独立浏览器 Profile · 二维码每 20 秒自动刷新</div>
     </div>
   </div>
 </div>
@@ -12733,19 +13240,20 @@ def api_login_start(account: str | None = None, login_type: str | None = None):
 
 @app.post("/api/login/password")
 async def api_login_password(request: Request):
-    """账号密码登录。凭据仅在内存中传递，不落盘、不写日志。"""
+    """账号密码 / 交互式浏览器登录。凭据仅在内存中传递，不落盘、不写日志。"""
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
         return {"ok": False, "error": "请求格式错误"}
     username = (body.get("username") or "").strip()
     password = body.get("password") or ""
-    if not username or not password:
-        return {"ok": False, "error": "账号和密码不能为空"}
+    interactive = bool(body.get("interactive", False))
+    if not interactive and (not username or not password):
+        return {"ok": False, "error": "账号和密码不能为空（或点击「直接打开交互浏览器」手动登录）"}
     ok = _login.start_password(
         (body.get("account") or "").strip() or None,
         username, password,
-        show_window=bool(body.get("showWindow", True)),
+        show_window=True,
         replace=True,
         login_type=(body.get("loginType") or body.get("login_type") or "").strip() or None,
     )
@@ -13082,6 +13590,124 @@ def api_login_qr():
         return Response(status_code=404)
     return Response(content=png, media_type="image/png",
                     headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/login/screen")
+async def api_login_screen(since: int = 0, wait: float = 1.2):
+    """交互式登录实时画面（HTTP 长轮询 JPEG，专为 nginx HTTP 反代零配置兜底）。"""
+    frame, seq, w, h, active = await asyncio.to_thread(_login.wait_live_frame, since, wait)
+    hdrs = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+    if not active:
+        return Response(status_code=404, headers=hdrs)
+    if frame is None or seq <= since:
+        return Response(status_code=204, headers=hdrs)
+    hdrs.update({"X-Frame-Seq": str(seq), "X-Frame-W": str(w), "X-Frame-H": str(h)})
+    return Response(content=frame, media_type="image/jpeg", headers=hdrs)
+
+
+@app.post("/api/login/input")
+async def api_login_input(request: Request):
+    """接收前端鼠标拖拽/点击/滚轮/键盘事件并转发给容器内 Chromium。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "请求格式错误"}, status_code=400)
+    events = body.get("events") if isinstance(body, dict) and "events" in body else body
+    if not isinstance(events, (list, dict)):
+        return JSONResponse({"ok": False, "error": "无效的事件数据"}, status_code=400)
+    snap = _login.snapshot()
+    if not snap.get("liveActive"):
+        return JSONResponse({"ok": False, "error": "当前没有活跃的交互登录会话"}, status_code=409)
+    n = _login.enqueue_live_input(events)
+    return {"ok": True, "queued": n}
+
+
+@app.post("/api/login/action")
+async def api_login_action(request: Request):
+    """交互式登录快捷指令：reload（刷新）/ refill（重填账号密码）/ switch_pwd（切到密码登录）。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    act = str((body or {}).get("action") or "").strip().lower()
+    if not _login.snapshot().get("liveActive"):
+        return JSONResponse({"ok": False, "error": "当前没有活跃的交互登录会话"}, status_code=409)
+    ok = _login.trigger_live_action(act)
+    return {"ok": ok, "error": None if ok else "不支持的操作"}
+
+
+@app.websocket("/api/login/live")
+async def ws_login_live(websocket: WebSocket):
+    """交互式登录 WebSocket 实时通道（nginx 未配 WS 转发时前端自动切回 HTTP 长轮询）。"""
+    await websocket.accept()
+    snap = _login.snapshot()
+    if not snap.get("liveActive"):
+        try:
+            await websocket.send_json({"type": "closed", "reason": "inactive"})
+            await websocket.close(code=1000)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+
+    await websocket.send_json({
+        "type": "hello",
+        "width": snap.get("liveWidth") or login_live.LIVE_WIDTH,
+        "height": snap.get("liveHeight") or login_live.LIVE_HEIGHT,
+        "sessionId": snap.get("liveSessionId") or "",
+        "mode": snap.get("liveMode") or "",
+    })
+    stop_ev = asyncio.Event()
+
+    async def _sender():
+        last_seq = 0
+        try:
+            while not stop_ev.is_set():
+                frame, seq, _w, _h, active = await asyncio.to_thread(
+                    _login.wait_live_frame, last_seq, 1.0)
+                if not active:
+                    try:
+                        await websocket.send_json({"type": "closed", "reason": "done"})
+                    except Exception:  # noqa: BLE001
+                        pass
+                    stop_ev.set()
+                    return
+                if frame is not None and seq > last_seq:
+                    last_seq = seq
+                    await websocket.send_bytes(frame)
+        except Exception:  # noqa: BLE001
+            stop_ev.set()
+
+    async def _receiver():
+        try:
+            while not stop_ev.is_set():
+                msg = await websocket.receive_json()
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("type") == "ping":
+                    await websocket.send_json({"type": "pong"})
+                    continue
+                events = msg.get("events") if "events" in msg else msg
+                _login.enqueue_live_input(events)
+        except WebSocketDisconnect:
+            stop_ev.set()
+        except Exception:  # noqa: BLE001
+            stop_ev.set()
+
+    send_task = asyncio.create_task(_sender())
+    recv_task = asyncio.create_task(_receiver())
+    try:
+        done, pending = await asyncio.wait(
+            {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+        stop_ev.set()
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*done, return_exceptions=True)
+    finally:
+        try:
+            await websocket.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ================================================================ 调度
